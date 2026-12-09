@@ -289,6 +289,7 @@ export class WorkspaceRuntimeService {
     repositoryId: string;
     controller: AbortController;
     completion: Promise<void>;
+    settled: Promise<void>;
   }>();
   readonly #deferredFetchRefreshes = new Map<string, RepositoryTarget>();
   readonly #operationControllers = new Map<
@@ -320,6 +321,7 @@ export class WorkspaceRuntimeService {
   #snapshotPersistenceRevision = 0;
   #snapshotPersistenceDirty = false;
   #workspaceTransitionTail: Promise<void> = Promise.resolve();
+  #workspaceFetchDrainReadController = new AbortController();
   #repositoryRefreshController = new AbortController();
   #monitorGeneration = 0;
   #workspaceGeneration = 0;
@@ -394,12 +396,12 @@ export class WorkspaceRuntimeService {
   }
 
   async getCurrent(): Promise<Workspace> {
-    await this.#ensureReady();
+    await this.#ensureReady(true);
     return this.#workspace as Workspace;
   }
 
   async getState(): Promise<WorkspaceRuntimeState> {
-    await this.#ensureReady();
+    await this.#ensureReady(true);
     const state = this.#createState();
 
     if (
@@ -810,7 +812,10 @@ export class WorkspaceRuntimeService {
     );
     if (options.background) {
       this.#backgroundFetches.set(operation.id, {
-        repositoryId: target.repositoryId, controller, completion: tail
+        repositoryId: target.repositoryId,
+        controller,
+        completion: tail,
+        settled: runSettled
       });
     }
     this.#emit();
@@ -818,7 +823,9 @@ export class WorkspaceRuntimeService {
       this.#operationControllers.delete(operation.id);
     });
     void tail.finally(() => {
-      this.#backgroundFetches.delete(operation.id);
+      if (this.#backgroundFetches.get(operation.id)?.completion === tail) {
+        this.#backgroundFetches.delete(operation.id);
+      }
       if (
         this.#repositoryMutationTails.get(
           target.repositoryId
@@ -1002,9 +1009,20 @@ export class WorkspaceRuntimeService {
     }
   }
 
-  async #ensureReady(): Promise<void> {
+  async #ensureReady(
+    readCurrentDuringFetchDrain = false
+  ): Promise<void> {
     await this.#ensureInitialized();
-    await this.#workspaceTransitionTail;
+    if (readCurrentDuringFetchDrain) {
+      // A cancelling Fetch may read the current Workspace before it exits.
+      // Release reads during this drain while keeping new work serialized.
+      await waitForCompletionOrAbort(
+        this.#workspaceTransitionTail,
+        this.#workspaceFetchDrainReadController.signal
+      );
+    } else {
+      await this.#workspaceTransitionTail;
+    }
     this.#assertAcceptingWork();
   }
 
@@ -1148,6 +1166,7 @@ export class WorkspaceRuntimeService {
     action: () => Promise<Workspace>,
     deletedWorkspaceId?: string
   ): Promise<WorkspaceRuntimeState> {
+    await this.#yieldBackgroundFetchesForWorkspaceTransition();
     this.#assertWorkspaceTransitionAllowed();
     this.#workspaceGeneration += 1;
     this.#workspaceRefreshController?.abort();
@@ -1236,21 +1255,61 @@ export class WorkspaceRuntimeService {
     return this.#createState();
   }
 
-  #assertWorkspaceTransitionAllowed(): void {
+  async #yieldBackgroundFetchesForWorkspaceTransition(): Promise<void> {
+    this.#assertWorkspaceTransitionAllowed(true);
+    const fetches = [...this.#backgroundFetches.entries()];
+    if (fetches.length === 0) {
+      return;
+    }
+
+    this.#workspaceFetchDrainReadController.abort();
+    try {
+      for (const repositoryId of new Set(
+        fetches.map(([, fetch]) => fetch.repositoryId)
+      )) {
+        void this.yieldBackgroundFetch(repositoryId);
+      }
+      // Wait for Git to exit, but not for status reads that a cancelled,
+      // queued Fetch never used. The transition supersedes those reads.
+      await Promise.all(fetches.map(([, fetch]) => fetch.settled));
+      for (const [operationId, fetch] of fetches) {
+        if (this.#backgroundFetches.get(operationId) === fetch) {
+          this.#backgroundFetches.delete(operationId);
+        }
+        if (this.#repositoryMutationTails.get(fetch.repositoryId) === fetch.completion) {
+          this.#repositoryMutationTails.delete(fetch.repositoryId);
+        }
+      }
+    } finally {
+      this.#workspaceFetchDrainReadController = new AbortController();
+    }
+  }
+
+  #assertWorkspaceTransitionAllowed(
+    allowBackgroundFetches = false
+  ): void {
+    const backgroundTails = new Set(
+      allowBackgroundFetches
+        ? [...this.#backgroundFetches.values()].map(fetch => fetch.completion)
+        : []
+    );
+    const isBackgroundFetch = (operationId: string) =>
+      allowBackgroundFetches && this.#backgroundFetches.has(operationId);
     if (
       this.#worktreeMutationTails.size > 0 ||
-      this.#repositoryMutationTails.size > 0 ||
-      this.#operationControllers.size > 0 ||
+      [...this.#repositoryMutationTails.values()].some(tail => !backgroundTails.has(tail)) ||
+      [...this.#operationControllers.keys()].some(id => !isBackgroundFetch(id)) ||
       this.#operations.some(
         (operation) =>
-          operation.state === "queued" ||
-          operation.state === "running" ||
-          operation.state === "cancelling"
+          !isBackgroundFetch(operation.id) &&
+          (operation.state === "queued" ||
+            operation.state === "running" ||
+            operation.state === "cancelling")
       )
     ) {
       throw new WorkspaceError(
         "INVALID_REQUEST",
-        "Wait for the current Workspace operation to finish before switching."
+        "请等待当前 Workspace 操作完成后再切换。"
       );
     }
   }

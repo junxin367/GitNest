@@ -812,6 +812,304 @@ describe("WorkspaceRuntimeService", () => {
     await runtime.dispose();
   });
 
+  it("stops automatic Fetch and waits for its process to exit before switching Workspace", async () => {
+    const first = createWorkspace(1);
+    first.id = "workspace-first";
+    const second = { ...structuredClone(first), id: "workspace-second" };
+    const configuration = new SwitchingConfiguration([first, second]);
+    const switchWorkspace = vi.spyOn(configuration, "switchWorkspace");
+    const operationStore = new WorkspaceScopedMemoryOperationStore({});
+    const runtime = new WorkspaceRuntimeService(
+      configuration,
+      new TrackingGitClient(),
+      new WorkspaceScopedMemorySnapshotStore({}),
+      new FakeWatcher(),
+      { autoRefresh: false, operationStore }
+    );
+    let releaseProcess!: () => void;
+    const processExit = new Promise<void>(resolve => { releaseProcess = resolve; });
+    let markStopped!: () => void;
+    const stopRequested = new Promise<void>(resolve => { markStopped = resolve; });
+    let fetchSignal: AbortSignal | undefined;
+    let switching: Promise<WorkspaceRuntimeState> | undefined;
+
+    try {
+      await runtime.getState();
+      const fetch = await runtime.queueRepositoryOperation(
+        first.selectedTarget!,
+        "fetch",
+        async (_path, signal) => {
+          fetchSignal = signal;
+          signal.addEventListener("abort", markStopped, { once: true });
+          await processExit;
+          if (signal.aborted) {
+            throw new GitError("COMMAND_CANCELLED", "自动 Fetch 已停止。");
+          }
+        },
+        { background: true }
+      );
+      await waitForCondition(() => fetchSignal !== undefined);
+      switching = runtime.switchWorkspace(second.id);
+      await resolveWithin(Promise.race([stopRequested, switching]), 500);
+
+      expect(fetchSignal?.aborted).toBe(true);
+      expect(switchWorkspace).not.toHaveBeenCalled();
+      expect((await runtime.getCurrent()).id).toBe(first.id);
+
+      releaseProcess();
+      const switched = await resolveWithin(switching, 500);
+      expect(switched.workspace.id).toBe(second.id);
+      expect(switched.operations).toEqual([]);
+      expect(await operationStore.load(first.id)).toContainEqual(
+        expect.objectContaining({
+          id: fetch.operationId,
+          background: true,
+          state: "cancelled"
+        })
+      );
+    } finally {
+      releaseProcess();
+      await switching?.catch(() => undefined);
+      await runtime.dispose();
+    }
+  });
+
+  it("cancels queued automatic Fetch without waiting for superseded reads or releasing the next Workspace's Fetch", async () => {
+    const first = createWorkspace(1);
+    first.id = "workspace-first";
+    const second = { ...structuredClone(first), id: "workspace-second" };
+    const readGate = new DeferredGate();
+    const git = new TrackingGitClient(() => readGate.wait());
+    const runtime = new WorkspaceRuntimeService(
+      new SwitchingConfiguration([first, second]),
+      git,
+      new WorkspaceScopedMemorySnapshotStore({}),
+      new FakeWatcher(),
+      {
+        autoRefresh: false,
+        operationStore: new WorkspaceScopedMemoryOperationStore({}),
+        clock: () => "2026-11-11T04:00:00.000Z"
+      }
+    );
+    let queuedFetchStarted = false;
+    let nextFetchSignal: AbortSignal | undefined;
+    let releaseNextFetch!: () => void;
+    const nextFetchExit = new Promise<void>(resolve => { releaseNextFetch = resolve; });
+
+    try {
+      await runtime.getState();
+      await runtime.rescan();
+      await readGate.started;
+      const queued = await runtime.queueRepositoryOperation(
+        first.selectedTarget!,
+        "fetch",
+        async () => { queuedFetchStarted = true; },
+        { background: true }
+      );
+      expect((await runtime.getState()).operations[0]?.state).toBe("queued");
+
+      const switched = await resolveWithin(runtime.switchWorkspace(second.id), 500);
+      expect(switched.workspace.id).toBe(second.id);
+      expect(switched.operations).toEqual([]);
+      expect(queuedFetchStarted).toBe(false);
+
+      const next = await runtime.queueRepositoryOperation(
+        second.selectedTarget!,
+        "fetch",
+        async (_path, signal) => {
+          nextFetchSignal = signal;
+          signal.addEventListener("abort", releaseNextFetch, { once: true });
+          await nextFetchExit;
+          if (signal.aborted) {
+            throw new GitError("COMMAND_CANCELLED", "自动 Fetch 已停止。");
+          }
+        },
+        { background: true }
+      );
+      expect(next.operationId).toBe(queued.operationId);
+      await waitForCondition(() => nextFetchSignal !== undefined);
+
+      readGate.release();
+      await waitForCondition(() => git.active === 0);
+      const restored = await resolveWithin(runtime.switchWorkspace(first.id), 500);
+      expect(restored.workspace.id).toBe(first.id);
+      expect(nextFetchSignal?.aborted).toBe(true);
+      expect(restored.snapshots.every(snapshot => snapshot.stale)).toBe(true);
+      expect(restored.operations[0]).toMatchObject({
+        id: queued.operationId,
+        state: "cancelled"
+      });
+    } finally {
+      readGate.release();
+      releaseNextFetch();
+      await runtime.dispose();
+    }
+  });
+
+  it.each(["getCurrent", "getState"] as const)(
+    "unblocks automatic Fetch's %s read that is already waiting on a queued Workspace switch",
+    async readMethod => {
+      const first = createWorkspace(1);
+      first.id = "workspace-first";
+      const second = { ...structuredClone(first), id: "workspace-second" };
+      const configuration = new SwitchingConfiguration([first, second]);
+      const selectionGate = new DeferredGate();
+      const selectTarget = configuration.selectTarget.bind(configuration);
+      vi.spyOn(configuration, "selectTarget").mockImplementation(async target => {
+        await selectionGate.wait();
+        return selectTarget(target);
+      });
+      const runtime = new WorkspaceRuntimeService(
+        configuration,
+        new TrackingGitClient(),
+        new WorkspaceScopedMemorySnapshotStore({}),
+        new FakeWatcher(),
+        { autoRefresh: false }
+      );
+      const actionGate = new DeferredGate();
+      let markReading!: () => void;
+      const reading = new Promise<void>(resolve => { markReading = resolve; });
+      let actionWorkspaceId: string | undefined;
+      let selecting: Promise<Workspace> | undefined;
+      let switching: Promise<WorkspaceRuntimeState> | undefined;
+
+      try {
+        await runtime.getState();
+        await runtime.queueRepositoryOperation(
+          first.selectedTarget!,
+          "fetch",
+          async (_path, signal) => {
+            await actionGate.wait();
+            markReading();
+            actionWorkspaceId = readMethod === "getCurrent"
+              ? (await runtime.getCurrent()).id
+              : (await runtime.getState()).workspace.id;
+            if (signal.aborted) {
+              throw new GitError("COMMAND_CANCELLED", "自动 Fetch 已停止。");
+            }
+          },
+          { background: true }
+        );
+        await actionGate.started;
+        selecting = runtime.selectTarget(first.selectedTarget!);
+        await selectionGate.started;
+        switching = runtime.switchWorkspace(second.id);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        actionGate.release();
+        await reading;
+        await new Promise(resolve => setTimeout(resolve, 0));
+        selectionGate.release();
+
+        const switched = await resolveWithin(switching, 500);
+        expect(switched.workspace.id).toBe(second.id);
+        expect(actionWorkspaceId).toBe(first.id);
+      } finally {
+        actionGate.release();
+        selectionGate.release();
+        await selecting?.catch(() => undefined);
+        await switching?.catch(() => undefined);
+        await runtime.dispose();
+      }
+    }
+  );
+
+  it("keeps automatic Fetch running when a foreground write prevents switching Workspace", async () => {
+    const first = createWorkspace(2);
+    first.id = "workspace-first";
+    const second = { ...structuredClone(first), id: "workspace-second" };
+    const runtime = new WorkspaceRuntimeService(
+      new SwitchingConfiguration([first, second]),
+      new TrackingGitClient(),
+      new WorkspaceScopedMemorySnapshotStore({}),
+      new FakeWatcher(),
+      { autoRefresh: false }
+    );
+    const fetchGate = new DeferredGate();
+    const writeGate = new DeferredGate();
+    let fetchSignal: AbortSignal | undefined;
+
+    try {
+      await runtime.getState();
+      await runtime.queueRepositoryOperation(
+        first.selectedTarget!,
+        "fetch",
+        async (_path, signal) => {
+          fetchSignal = signal;
+          await fetchGate.wait();
+        },
+        { background: true }
+      );
+      await fetchGate.started;
+      await runtime.queueRepositoryOperation(
+        listWorkspaceTargets(first)[1]!,
+        "push",
+        async () => { await writeGate.wait(); }
+      );
+      await writeGate.started;
+
+      await expect(runtime.switchWorkspace(second.id)).rejects.toMatchObject({
+        code: "INVALID_REQUEST",
+        message: "请等待当前 Workspace 操作完成后再切换。"
+      });
+      expect(fetchSignal?.aborted).toBe(false);
+      expect((await runtime.getCurrent()).id).toBe(first.id);
+
+      fetchGate.release();
+      writeGate.release();
+      await waitForState(runtime, state =>
+        state.operations.every(operation => operation.state === "succeeded")
+      );
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect((await runtime.switchWorkspace(second.id)).workspace.id).toBe(second.id);
+    } finally {
+      fetchGate.release();
+      writeGate.release();
+      await runtime.dispose();
+    }
+  });
+
+  it("preserves queued Workspace switch order while automatic Fetch is stopping", async () => {
+    const first = createWorkspace(1);
+    first.id = "workspace-first";
+    const second = { ...structuredClone(first), id: "workspace-second" };
+    const runtime = new WorkspaceRuntimeService(
+      new SwitchingConfiguration([first, second]),
+      new TrackingGitClient(),
+      new WorkspaceScopedMemorySnapshotStore({}),
+      new FakeWatcher(),
+      { autoRefresh: false }
+    );
+    let releaseFetch!: () => void;
+    const fetchExit = new Promise<void>(resolve => { releaseFetch = resolve; });
+    const started = new DeferredGate();
+
+    try {
+      await runtime.getState();
+      await runtime.queueRepositoryOperation(
+        first.selectedTarget!,
+        "fetch",
+        async (_path, signal) => {
+          signal.addEventListener("abort", releaseFetch, { once: true });
+          started.release();
+          await fetchExit;
+          if (signal.aborted) {
+            throw new GitError("COMMAND_CANCELLED", "自动 Fetch 已停止。");
+          }
+        },
+        { background: true }
+      );
+      await started.wait();
+      const switching = runtime.switchWorkspace(second.id);
+      const restoring = runtime.switchWorkspace(first.id);
+      expect((await resolveWithin(switching, 500)).workspace.id).toBe(second.id);
+      expect((await resolveWithin(restoring, 500)).workspace.id).toBe(first.id);
+      expect((await runtime.getCurrent()).id).toBe(first.id);
+    } finally {
+      releaseFetch();
+      await runtime.dispose();
+    }
+  });
+
   it("switches without waiting for superseded background status reads", async () => {
     const first = createWorkspace(5);
     first.id = "workspace_first";
