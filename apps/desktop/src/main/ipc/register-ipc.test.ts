@@ -2,40 +2,16 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   createDefaultAppSettings,
-  LANGUAGE_SERVER_LANGUAGES,
-  MAX_CODE_ANALYSIS_PERIODIC_REFRESH_MINUTES,
-  MAX_CODE_ANALYSIS_DIAGNOSTICS,
-  MAX_CODE_ANALYSIS_GRAPH_EDGES,
-  MAX_CODE_ANALYSIS_GRAPH_NODES,
-  MAX_CODE_ANALYSIS_REQUEST_CHAINS,
-  MAX_CODE_ANALYSIS_TOTAL_SOURCE_MB,
-  MAX_LSP_DOCUMENTS,
-  MAX_LSP_REFERENCES_PER_SYMBOL,
-  MAX_LSP_REQUESTS,
-  MAX_LSP_SYMBOLS_PER_DOCUMENT,
   MAX_DIFF_COMMIT_PANEL_HEIGHT,
   MAX_DIFF_COMMIT_DETAIL_WIDTH,
-  MAX_MCP_MAX_STALE_AGE_DAYS,
-  MIN_CODE_ANALYSIS_PERIODIC_REFRESH_MINUTES,
-  MIN_CODE_ANALYSIS_DIAGNOSTICS,
-  MIN_CODE_ANALYSIS_GRAPH_EDGES,
-  MIN_CODE_ANALYSIS_GRAPH_NODES,
-  MIN_CODE_ANALYSIS_REQUEST_CHAINS,
-  MIN_CODE_ANALYSIS_TOTAL_SOURCE_MB,
-  MIN_LSP_DOCUMENTS,
-  MIN_LSP_REFERENCES_PER_SYMBOL,
-  MIN_LSP_REQUESTS,
-  MIN_LSP_SYMBOLS_PER_DOCUMENT,
   MIN_DIFF_COMMIT_PANEL_HEIGHT,
   MIN_DIFF_COMMIT_DETAIL_WIDTH,
-  MIN_MCP_MAX_STALE_AGE_DAYS,
   type AppSettingsDto
 } from "@gitnest/contracts";
 
 import {
   broadcastAppSettingsChanged,
   captureAppSettingsMutation,
-  formatLanguageServerLaunchApprovalDetail,
   isTrustedSenderUrl,
   validateAcknowledgeApplicationUpdatePromptRequest,
   validateCancelRepositoryOperationRequest,
@@ -43,17 +19,13 @@ import {
   validateAddWorkspaceDirectoryRequest,
   validateCreateWorkspaceRequest,
   validateGenerateAiCommitMessageRequest,
-  validateGetCodeAnalysisSnapshotRequest,
-  validateInstallLanguageServerRequest,
   validateOpenDirectoryRequest,
   validateOpenDiffViewerRequest,
   validateOpenExternalApplicationRequest,
   validateOpenExternalTerminalRequest,
   validateOpenFileLocationRequest,
   validateReadAiApiKeyRequest,
-  validateReadCodeAnalysisFileRequest,
   validateRemoveWorkspaceRepositoryRequest,
-  validateRestoreCodeAnalysisSnapshotRequest,
   validateRepositoryCommandExecuteRequest,
   validateRepositoryCommandPreflightRequest,
   validateRepositoryChangesRequest,
@@ -71,7 +43,6 @@ import {
   validateWorktreeCommandExecuteRequest,
   validateWorktreeCommandPreflightRequest
 } from "./register-ipc";
-import { McpRegistrationService } from "../code-analysis/mcp-registration";
 
 describe("Discard confirmation IPC validation", () => {
   const input = {
@@ -101,24 +72,6 @@ describe("Discard confirmation IPC validation", () => {
     expect(() => validateRepositoryDiscardRequest({
       ...input, expectedUntrackedPaths
     })).toThrow();
-  });
-});
-
-describe("MCP registration availability", () => {
-  it("does not register a development build without a bundled entry", async () => {
-    const registration = new McpRegistrationService({
-      executablePath: "C:\\GitNest\\electron.exe",
-      entryScriptPath: "C:\\GitNest\\resources\\mcp\\gitnest-mcp.mjs",
-      dataDirectory: "C:\\GitNest\\user-data",
-      packaged: false,
-      codexCommand: "missing-codex.exe"
-    });
-    const status = await registration.setRegistered(true);
-
-    expect(status.serverAvailable).toBe(false);
-    expect(status.registered).toBe(false);
-    expect(status.message).toContain("开发版");
-    expect(status.message).not.toContain("注册失败");
   });
 });
 
@@ -626,124 +579,6 @@ describe("repository command IPC validation", () => {
           scope: "repository"
         },
         kind: "cursor"
-      })
-    ).toThrowError(
-      expect.objectContaining({ code: "INVALID_REQUEST" })
-    );
-  });
-
-});
-
-describe("Language Server installation IPC validation", () => {
-  it("accepts every supported Language Server language", () => {
-    for (const language of LANGUAGE_SERVER_LANGUAGES) {
-      expect(
-        validateInstallLanguageServerRequest({
-          language
-        })
-      ).toEqual({ language });
-    }
-    expect(() =>
-      validateInstallLanguageServerRequest({
-        language: "ruby",
-        command: "powershell.exe"
-      })
-    ).toThrowError(
-      expect.objectContaining({ code: "INVALID_REQUEST" })
-    );
-  });
-
-  it("never approves Language Server arguments that cannot be shown in full", () => {
-    expect(
-      formatLanguageServerLaunchApprovalDetail([
-        {
-          language: "typescript",
-          command: "custom-language-server",
-          args: ["--stdio", "--reviewed"]
-        }
-      ])
-    ).toContain(
-      '参数：["--stdio","--reviewed"]'
-    );
-
-    expect(() =>
-      formatLanguageServerLaunchApprovalDetail([
-        {
-          language: "typescript",
-          command: "custom-language-server",
-          args: ["x".repeat(8_000)]
-        }
-      ])
-    ).toThrowError(
-      expect.objectContaining({ code: "INVALID_REQUEST" })
-    );
-  });
-});
-
-describe("code analysis file IPC validation", () => {
-  it("accepts supported snapshot detail levels", () => {
-    expect(
-      validateGetCodeAnalysisSnapshotRequest(undefined)
-    ).toEqual({ detail: "full" });
-    expect(
-      validateGetCodeAnalysisSnapshotRequest({
-        detail: "navigation"
-      })
-    ).toEqual({ detail: "navigation" });
-    expect(validateGetCodeAnalysisSnapshotRequest({
-      detail: "nodes", query: "save", focusNodeId: "method:save", inspectedNodeId: "caller"
-    })).toEqual({
-      detail: "nodes", query: "save", focusNodeId: "method:save", inspectedNodeId: "caller"
-    });
-    for (const request of [
-      { detail: "nodes", query: 123 },
-      { detail: "nodes", query: "x".repeat(257) },
-      { detail: "nodes", focusNodeId: {} },
-      { detail: "nodes", inspectedNodeId: "x".repeat(4097) },
-      { detail: "navigation", query: "save" }
-    ]) {
-      expect(() => validateGetCodeAnalysisSnapshotRequest(request)).toThrowError(
-        expect.objectContaining({ code: "INVALID_REQUEST" })
-      );
-    }
-    expect(() =>
-      validateGetCodeAnalysisSnapshotRequest({
-        detail: "summary"
-      })
-    ).toThrowError(
-      expect.objectContaining({ code: "INVALID_REQUEST" })
-    );
-  });
-
-  it("accepts only supported snapshot scopes", () => {
-    expect(
-      validateRestoreCodeAnalysisSnapshotRequest({
-        scope: "changed"
-      })
-    ).toEqual({ scope: "changed" });
-    expect(() =>
-      validateRestoreCodeAnalysisSnapshotRequest({
-        scope: "repository"
-      })
-    ).toThrowError(
-      expect.objectContaining({ code: "INVALID_REQUEST" })
-    );
-  });
-
-  it("accepts only a bounded non-empty node id", () => {
-    expect(
-      validateReadCodeAnalysisFileRequest({
-        nodeId: " function_123 "
-      })
-    ).toEqual({ nodeId: "function_123" });
-    expect(() =>
-      validateReadCodeAnalysisFileRequest({ nodeId: "" })
-    ).toThrowError(
-      expect.objectContaining({ code: "INVALID_REQUEST" })
-    );
-    expect(() =>
-      validateReadCodeAnalysisFileRequest({
-        nodeId: "x".repeat(513)
       })
     ).toThrowError(
       expect.objectContaining({ code: "INVALID_REQUEST" })
@@ -1352,16 +1187,6 @@ describe("application settings and AI IPC validation", () => {
     );
   });
 
-  it.each([
-    { typescript: { enabled: false, command: "" } },
-    { typescript: { command: "   " } },
-    { typescript: { args: [""] } },
-    { ignoreDirectories: [" "] }
-  ])("rejects settings strings that persisted validation rejects: %j", (codeAnalysis) => {
-    expect(() => validateUpdateAppSettingsRequest({ codeAnalysis }))
-      .toThrowError(expect.objectContaining({ code: "INVALID_REQUEST" }));
-  });
-
   it("validates repository browsing patches independently of workspace and worktree", () => {
     expect(validateUpdateAppSettingsRequest({
       repositoryFileBrowsing: { repositoryId: "repo-a", fileView: "tree", treeDirectoriesCollapsed: true }
@@ -1537,182 +1362,6 @@ describe("application settings and AI IPC validation", () => {
         expect.objectContaining({ code: "INVALID_REQUEST" })
       );
     }
-  });
-
-  it("validates the configurable relationship graph node limit", () => {
-    for (const maxGraphNodes of [
-      MIN_CODE_ANALYSIS_GRAPH_NODES,
-      MAX_CODE_ANALYSIS_GRAPH_NODES
-    ]) {
-      expect(
-        validateUpdateAppSettingsRequest({
-          codeAnalysis: { maxGraphNodes }
-        })
-      ).toEqual({
-        codeAnalysis: { maxGraphNodes }
-      });
-    }
-
-    for (const maxGraphNodes of [
-      MIN_CODE_ANALYSIS_GRAPH_NODES - 1,
-      MAX_CODE_ANALYSIS_GRAPH_NODES + 1,
-      30_000.5,
-      Number.NaN,
-      Number.POSITIVE_INFINITY
-    ]) {
-      expect(() =>
-        validateUpdateAppSettingsRequest({
-          codeAnalysis: { maxGraphNodes }
-        })
-      ).toThrowError(
-        expect.objectContaining({ code: "INVALID_REQUEST" })
-      );
-    }
-  });
-
-  it("validates configurable analysis and language-server budgets", () => {
-    const codeAnalysis = {
-      maxTotalSourceMb: MIN_CODE_ANALYSIS_TOTAL_SOURCE_MB,
-      maxGraphEdges: MAX_CODE_ANALYSIS_GRAPH_EDGES,
-      maxRequestChains: MIN_CODE_ANALYSIS_REQUEST_CHAINS,
-      maxDiagnostics: MAX_CODE_ANALYSIS_DIAGNOSTICS,
-      java: {
-        maxDocuments: MAX_LSP_DOCUMENTS,
-        maxSymbolsPerDocument:
-          MIN_LSP_SYMBOLS_PER_DOCUMENT,
-        maxCallHierarchyRequests: MIN_LSP_REQUESTS,
-        maxTypeHierarchyRequests: MAX_LSP_REQUESTS,
-        maxReferenceRequests: MAX_LSP_REQUESTS,
-        maxDocumentationRequests: MIN_LSP_REQUESTS,
-        maxReferencesPerSymbol:
-          MIN_LSP_REFERENCES_PER_SYMBOL
-      }
-    };
-
-    expect(
-      validateUpdateAppSettingsRequest({ codeAnalysis })
-    ).toEqual({ codeAnalysis });
-
-    const invalidPatches = [
-      {
-        maxTotalSourceMb:
-          MAX_CODE_ANALYSIS_TOTAL_SOURCE_MB + 1
-      },
-      { maxGraphEdges: MIN_CODE_ANALYSIS_GRAPH_EDGES - 1 },
-      {
-        maxRequestChains:
-          MAX_CODE_ANALYSIS_REQUEST_CHAINS + 1
-      },
-      { maxDiagnostics: MIN_CODE_ANALYSIS_DIAGNOSTICS - 1 },
-      { java: { maxDocuments: MIN_LSP_DOCUMENTS - 1 } },
-      {
-        java: {
-          maxSymbolsPerDocument:
-            MAX_LSP_SYMBOLS_PER_DOCUMENT + 1
-        }
-      },
-      {
-        java: {
-          maxTypeHierarchyRequests: MAX_LSP_REQUESTS + 1
-        }
-      },
-      {
-        java: {
-          maxReferenceRequests: MAX_LSP_REQUESTS + 1
-        }
-      },
-      {
-        java: {
-          maxReferencesPerSymbol:
-            MAX_LSP_REFERENCES_PER_SYMBOL + 1
-        }
-      }
-    ];
-
-    for (const patch of invalidPatches) {
-      expect(() =>
-        validateUpdateAppSettingsRequest({
-          codeAnalysis: patch
-        })
-      ).toThrowError(
-        expect.objectContaining({ code: "INVALID_REQUEST" })
-      );
-    }
-  });
-
-  it("validates periodic refresh and MCP stale-age boundaries", () => {
-    for (const periodicIntervalMinutes of [
-      MIN_CODE_ANALYSIS_PERIODIC_REFRESH_MINUTES,
-      MAX_CODE_ANALYSIS_PERIODIC_REFRESH_MINUTES
-    ]) {
-      for (const maxStaleAgeDays of [
-        MIN_MCP_MAX_STALE_AGE_DAYS,
-        MAX_MCP_MAX_STALE_AGE_DAYS
-      ]) {
-        const codeAnalysis = {
-          autoRefresh: {
-            periodicEnabled: true,
-            periodicIntervalMinutes
-          },
-          mcp: {
-            maxStaleAgeDays
-          }
-        };
-        expect(
-          validateUpdateAppSettingsRequest({
-            codeAnalysis
-          })
-        ).toEqual({ codeAnalysis });
-      }
-    }
-
-    for (const periodicIntervalMinutes of [
-      MIN_CODE_ANALYSIS_PERIODIC_REFRESH_MINUTES - 1,
-      MAX_CODE_ANALYSIS_PERIODIC_REFRESH_MINUTES + 1,
-      30.5,
-      Number.NaN,
-      Number.POSITIVE_INFINITY
-    ]) {
-      expect(() =>
-        validateUpdateAppSettingsRequest({
-          codeAnalysis: {
-            autoRefresh: { periodicIntervalMinutes }
-          }
-        })
-      ).toThrowError(
-        expect.objectContaining({ code: "INVALID_REQUEST" })
-      );
-    }
-
-    for (const maxStaleAgeDays of [
-      MIN_MCP_MAX_STALE_AGE_DAYS - 1,
-      MAX_MCP_MAX_STALE_AGE_DAYS + 1,
-      7.5,
-      Number.NaN,
-      Number.POSITIVE_INFINITY
-    ]) {
-      expect(() =>
-        validateUpdateAppSettingsRequest({
-          codeAnalysis: {
-            mcp: { maxStaleAgeDays }
-          }
-        })
-      ).toThrowError(
-        expect.objectContaining({ code: "INVALID_REQUEST" })
-      );
-    }
-
-    expect(() =>
-      validateUpdateAppSettingsRequest({
-        codeAnalysis: {
-          autoRefresh: {
-            periodicEnabled: "true"
-          }
-        }
-      })
-    ).toThrowError(
-      expect.objectContaining({ code: "INVALID_REQUEST" })
-    );
   });
 });
 

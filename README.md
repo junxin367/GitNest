@@ -1,10 +1,10 @@
 <div align="center">
   <img src="apps/desktop/build/icon.png" alt="GitNest 图标" width="72" />
   <h1>GitNest</h1>
-  <p>Windows 本地优先的多 Workspace、多仓库 Git 工作台与代码关系分析工具</p>
+  <p>Windows 本地优先的多 Workspace、多仓库 Git 工作台</p>
 </div>
 
-GitNest 面向需要同时维护多个项目和仓库的开发者。它把多个 Workspace、目录中的 Git 仓库以及 Git Worktree 放进一个桌面工作台，集中处理日常 Git 操作；还可以从变更或整个项目中建立代码关系图，把前端请求与后端处理链路串起来。
+GitNest 面向需要同时维护多个项目和仓库的开发者。它把多个 Workspace、目录中的 Git 仓库以及 Git Worktree 放进一个桌面工作台，集中处理日常 Git 操作。
 
 ## 核心特色
 
@@ -42,22 +42,6 @@ GitNest 面向需要同时维护多个项目和仓库的开发者。它把多个
 ### 完整管理 Git Worktree
 
 GitNest 将仓库和 Worktree 作为不同目标追踪。同一仓库的多个工作目录可以分别查看分支、变更和状态，减少对错目录操作的风险。界面支持创建、锁定/解锁、移动、修复登记、Prune 和移除 linked Worktree，并在执行前检查目标和影响。
-
-### 从代码变更追踪跨层调用链
-
-- 可分析当前项目的 Git 变更，也可按需分析整个 Workspace；变更分析优先复用已有索引。
-- 内置解析支持 JavaScript、TypeScript、Vue 和 Java，可将前端 `fetch`/Axios 请求与 Java Spring 路由及后续调用关系关联起来。
-- 可按协议符号关联 Java RPC 客户端与服务端入口，并在图中保留中间调用节点。
-- 关系图支持按请求、符号和语言查找；节点详情包含源码位置、关系来源及置信度。多候选关系会保留为候选，不会静默猜测。
-- 可配置 Language Server Protocol（LSP）为支持的语言补充符号和调用层级信息；LSP 不可用时可使用内置静态分析结果。
-
-![跨层代码关系图原型截图](docs/assets/gitnest-code-analysis-prototype.png)
-
-<p align="center"><sub>代码分析原型：从前端 HTTP 请求查看后端 Spring 路由及后续服务调用。</sub></p>
-
-### 通过只读 MCP 把代码关系提供给 Codex
-
-GitNest 提供本机 MCP 服务，可让 Codex 查询已生成的分析快照，包括可用项目、快照状态和函数/路由调用链。MCP 查询只读取现有快照，不会修改仓库、重新运行分析或启动 LSP；结果会附带新鲜度和完整性信息。是否向 MCP 客户端提供源码片段可在设置中控制。
 
 ### 本地优先，辅助能力由你选择
 

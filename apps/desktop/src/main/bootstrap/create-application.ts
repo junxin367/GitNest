@@ -1,7 +1,6 @@
 import { app, BrowserWindow } from "electron";
 
 import { registerIpcHandlers } from "../ipc/register-ipc";
-import { runCodeAnalysisCacheMaintenance } from "../storage/cache-maintenance";
 import { createApplicationTray } from "../windows/application-tray";
 import { createMainWindow } from "../windows/main-window";
 import { registerServices } from "./register-services";
@@ -83,27 +82,6 @@ export async function createApplication(): Promise<void> {
         void services.applicationUpdate.check("startup");
       }, 10_000)
     : undefined;
-  void services.workspace
-    .getCurrent()
-    .then((workspace) =>
-      runCodeAnalysisCacheMaintenance({
-        registry: services.dataRegistry,
-        workspaceId: workspace.id
-      })
-    )
-    .then((result) =>
-      services.diagnostics.info(
-        "code-analysis.cache-maintenance",
-        result
-      )
-    )
-    .catch((error) =>
-      services.diagnostics.warning(
-        "code-analysis.cache-maintenance-failed",
-        { error }
-      )
-    )
-    .catch(() => undefined);
   void services.diagnostics
     .info("application.ready", {
       appVersion: app.getVersion(),
@@ -166,22 +144,13 @@ export async function createApplication(): Promise<void> {
     }
     services.applicationUpdate.dispose();
     services.repositoryAutoFetch.dispose();
-    services.codeAnalysisRefresh.dispose();
     void (async () => {
       try {
-        const [codeAnalysisResult, workspaceResult, repositoryCreationResult] =
+        const [workspaceResult, repositoryCreationResult] =
           await Promise.allSettled([
-            services.codeAnalysis.dispose(),
             services.workspace.dispose(),
             services.repositoryManagement.dispose()
           ]);
-        if (codeAnalysisResult.status === "rejected") {
-          await services.diagnostics
-            .warning("code-analysis.dispose-failed", {
-              error: codeAnalysisResult.reason
-            })
-            .catch(() => undefined);
-        }
         if (workspaceResult.status === "rejected") {
           await services.diagnostics
             .warning("workspace.dispose-failed", {

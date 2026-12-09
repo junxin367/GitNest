@@ -10,12 +10,9 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
-  DEFAULT_CODE_ANALYSIS_PERIODIC_REFRESH_MINUTES,
   DEFAULT_DIFF_COMMIT_DETAIL_WIDTH,
   DEFAULT_DIFF_COMMIT_PANEL_HEIGHT,
-  DEFAULT_MCP_MAX_STALE_AGE_DAYS,
-  createDefaultAppSettings,
-  type UpdateAppSettingsRequest
+  createDefaultAppSettings
 } from "@gitnest/contracts";
 
 import {
@@ -68,43 +65,6 @@ describe("AppSettingsService", () => {
     );
     expect(initial.settings.appearance.uiColor).toBeNull();
     expect(initial.settings.ai.apiKeyConfigured).toBe(false);
-    expect(initial.settings.codeAnalysis.defaultScope).toBe(
-      "changed"
-    );
-    expect(initial.settings.codeAnalysis.maxGraphNodes).toBe(
-      50_000
-    );
-    expect(initial.settings.codeAnalysis.maxGraphEdges).toBe(
-      100_000
-    );
-    expect(initial.settings.codeAnalysis.maxTotalSourceMb).toBe(
-      128
-    );
-    expect(initial.settings.codeAnalysis.readConcurrency).toBe(4);
-    expect(initial.settings.codeAnalysis.graphDepth).toBe(8);
-    expect(
-      initial.settings.codeAnalysis.java.maxDocuments
-    ).toBe(80);
-    expect(
-      initial.settings.codeAnalysis.java.maxReferenceRequests
-    ).toBe(1_000);
-    expect(
-      initial.settings.codeAnalysis.java
-        .maxTypeHierarchyRequests
-    ).toBe(80);
-    expect(
-      initial.settings.codeAnalysis.autoRefresh
-        .periodicEnabled
-    ).toBe(true);
-    expect(
-      initial.settings.codeAnalysis.autoRefresh
-        .periodicIntervalMinutes
-    ).toBe(
-      DEFAULT_CODE_ANALYSIS_PERIODIC_REFRESH_MINUTES
-    );
-    expect(
-      initial.settings.codeAnalysis.mcp.maxStaleAgeDays
-    ).toBe(DEFAULT_MCP_MAX_STALE_AGE_DAYS);
     await expect(service.readAiApiKey(false)).resolves.toEqual({
       apiKey: null,
       length: 0
@@ -114,22 +74,6 @@ describe("AppSettingsService", () => {
       appearance: { theme: "light" },
       general: { closeBehavior: "tray" },
       git: { pushStrategy: "merge" },
-      codeAnalysis: {
-        maxGraphNodes: 45_000,
-        maxGraphEdges: 120_000,
-        autoRefresh: {
-          periodicEnabled: false,
-          periodicIntervalMinutes: 180
-        },
-        mcp: {
-          maxStaleAgeDays: 30
-        },
-        java: {
-          maxDocuments: 500,
-          maxTypeHierarchyRequests: 160,
-          maxReferenceRequests: 2_000
-        }
-      },
       ai: {
         enabled: true,
         apiUrl: "https://ai.example.test/v1",
@@ -149,18 +93,6 @@ describe("AppSettingsService", () => {
       length: 19
     });
     expect(updated.git.pushStrategy).toBe("merge");
-    expect(updated.codeAnalysis.maxGraphNodes).toBe(45_000);
-    expect(updated.codeAnalysis.maxGraphEdges).toBe(120_000);
-    expect(updated.codeAnalysis.autoRefresh).toMatchObject({
-      periodicEnabled: false,
-      periodicIntervalMinutes: 180
-    });
-    expect(updated.codeAnalysis.mcp.maxStaleAgeDays).toBe(30);
-    expect(updated.codeAnalysis.java).toMatchObject({
-      maxDocuments: 500,
-      maxTypeHierarchyRequests: 160,
-      maxReferenceRequests: 2_000
-    });
     expect(updated).not.toHaveProperty("ai.apiKey");
     const document = JSON.parse(
       await readFile(filePath, "utf8")
@@ -170,22 +102,6 @@ describe("AppSettingsService", () => {
         apiKeyCredentialRef?: string;
         apiKey?: string;
       };
-      codeAnalysis: {
-        maxGraphNodes: number;
-        maxGraphEdges: number;
-        autoRefresh: {
-          periodicEnabled: boolean;
-          periodicIntervalMinutes: number;
-        };
-        mcp: {
-          maxStaleAgeDays: number;
-        };
-        java: {
-          maxDocuments: number;
-          maxTypeHierarchyRequests: number;
-          maxReferenceRequests: number;
-        };
-      };
     };
     expect(document.schemaVersion).toBe(
       APP_SETTINGS_SCHEMA_VERSION
@@ -194,18 +110,6 @@ describe("AppSettingsService", () => {
     expect(document.ai.apiKeyCredentialRef).toBe(
       "settings_ai_api_key_test"
     );
-    expect(document.codeAnalysis.maxGraphNodes).toBe(45_000);
-    expect(document.codeAnalysis.maxGraphEdges).toBe(120_000);
-    expect(document.codeAnalysis.autoRefresh).toMatchObject({
-      periodicEnabled: false,
-      periodicIntervalMinutes: 180
-    });
-    expect(document.codeAnalysis.mcp.maxStaleAgeDays).toBe(30);
-    expect(document.codeAnalysis.java).toMatchObject({
-      maxDocuments: 500,
-      maxTypeHierarchyRequests: 160,
-      maxReferenceRequests: 2_000
-    });
     await expect(
       vault.read("settings_ai_api_key_test")
     ).resolves.toBe("plain-text-test-key");
@@ -262,80 +166,6 @@ describe("AppSettingsService", () => {
     await expect(new AppSettingsService(filePath, vault).get()).rejects.toMatchObject({
       code: "INVALID_PERSISTED_DATA"
     });
-  });
-
-  it("merges partial periodic refresh and MCP updates without resetting sibling settings", async () => {
-    const filePath = await createSettingsPath();
-    const service = new AppSettingsService(
-      filePath,
-      new MemorySecretVault()
-    );
-
-    await service.update({
-      codeAnalysis: {
-        autoRefresh: {
-          enabled: false,
-          debounceMs: 2_500,
-          periodicEnabled: false,
-          periodicIntervalMinutes: 120
-        },
-        mcp: {
-          enabled: false,
-          allowSourceSnippets: false,
-          maxResponseKb: 512,
-          maxStaleAgeDays: 14
-        }
-      }
-    });
-
-    const updated = await service.update({
-      codeAnalysis: {
-        autoRefresh: {
-          periodicIntervalMinutes: 240
-        },
-        mcp: {
-          maxStaleAgeDays: 21
-        }
-      }
-    });
-
-    expect(updated.codeAnalysis.autoRefresh).toEqual({
-      enabled: false,
-      debounceMs: 2_500,
-      periodicEnabled: false,
-      periodicIntervalMinutes: 240
-    });
-    expect(updated.codeAnalysis.mcp).toEqual({
-      enabled: false,
-      allowSourceSnippets: false,
-      maxResponseKb: 512,
-      maxStaleAgeDays: 21
-    });
-
-    const persisted = JSON.parse(
-      await readFile(filePath, "utf8")
-    ) as {
-      codeAnalysis: {
-        autoRefresh: {
-          enabled: boolean;
-          debounceMs: number;
-          periodicEnabled: boolean;
-          periodicIntervalMinutes: number;
-        };
-        mcp: {
-          enabled: boolean;
-          allowSourceSnippets: boolean;
-          maxResponseKb: number;
-          maxStaleAgeDays: number;
-        };
-      };
-    };
-    expect(persisted.codeAnalysis.autoRefresh).toEqual(
-      updated.codeAnalysis.autoRefresh
-    );
-    expect(persisted.codeAnalysis.mcp).toEqual(
-      updated.codeAnalysis.mcp
-    );
   });
 
   it("preserves an omitted key and requires explicit confirmation before clearing it", async () => {
@@ -446,155 +276,6 @@ describe("AppSettingsService", () => {
     });
   });
 
-  it("requires an explicit main-process approval for custom Language Server launches", async () => {
-    const filePath = await createSettingsPath();
-    const service = new AppSettingsService(
-      filePath,
-      new MemorySecretVault()
-    );
-    const patch: UpdateAppSettingsRequest = {
-      codeAnalysis: {
-        typescript: {
-          enabled: true,
-          command: "custom-language-server",
-          args: ["--stdio", "--custom"]
-        }
-      }
-    };
-
-    await expect(
-      service.languageServerLaunchesRequiringApproval(patch)
-    ).resolves.toEqual([
-      {
-        language: "typescript",
-        command: "custom-language-server",
-        args: ["--stdio", "--custom"]
-      }
-    ]);
-
-    const unapproved = await service.update(patch);
-    await expect(
-      service.assertLanguageServerLaunchesApproved(
-        unapproved.codeAnalysis
-      )
-    ).rejects.toMatchObject({
-      code: "INVALID_REQUEST"
-    });
-
-    const approved = await service.update(patch, {
-      approvedLanguageServerLaunches: [
-        {
-          language: "typescript",
-          command: "custom-language-server",
-          args: ["--stdio", "--custom"]
-        }
-      ]
-    });
-    await expect(
-      service.assertLanguageServerLaunchesApproved(
-        approved.codeAnalysis
-      )
-    ).resolves.toBeUndefined();
-
-    const restarted = new AppSettingsService(
-      filePath,
-      new MemorySecretVault()
-    );
-    const restored = (await restarted.get()).settings;
-    await expect(
-      restarted.assertLanguageServerLaunchesApproved(
-        restored.codeAnalysis
-      )
-    ).resolves.toBeUndefined();
-
-    await expect(
-      restarted.languageServerLaunchesRequiringApproval({
-        codeAnalysis: {
-          typescript: {
-            maxDocuments: 400,
-            maxReferenceRequests: 800
-          }
-        }
-      })
-    ).resolves.toEqual([]);
-    const budgetChanged = await restarted.update({
-      codeAnalysis: {
-        typescript: {
-          maxDocuments: 400,
-          maxReferenceRequests: 800
-        }
-      }
-    });
-    await expect(
-      restarted.assertLanguageServerLaunchesApproved(
-        budgetChanged.codeAnalysis
-      )
-    ).resolves.toBeUndefined();
-
-    const changed = await restarted.update({
-      codeAnalysis: {
-        typescript: {
-          args: ["--stdio", "--changed"]
-        }
-      }
-    });
-    await expect(
-      restarted.assertLanguageServerLaunchesApproved(
-        changed.codeAnalysis
-      )
-    ).rejects.toMatchObject({
-      code: "INVALID_REQUEST"
-    });
-  });
-
-  it("rejects a stale Language Server approval when the command changes before persistence", async () => {
-    const filePath = await createSettingsPath();
-    const service = new AppSettingsService(
-      filePath,
-      new MemorySecretVault()
-    );
-    const approvalPatch: UpdateAppSettingsRequest = {
-      codeAnalysis: {
-        typescript: {
-          enabled: true,
-          command: "reviewed-language-server",
-          args: ["--stdio"]
-        }
-      }
-    };
-    const approvals =
-      await service.languageServerLaunchesRequiringApproval(
-        approvalPatch
-      );
-
-    await service.update({
-      codeAnalysis: {
-        typescript: {
-          command: "changed-language-server",
-          args: ["--stdio", "--changed"]
-        }
-      }
-    });
-
-    await expect(
-      service.update(
-        {
-          codeAnalysis: {
-            typescript: {
-              enabled: true
-            }
-          }
-        },
-        {
-          approvedLanguageServerLaunches: approvals
-        }
-      )
-    ).rejects.toMatchObject({
-      code: "INVALID_REQUEST",
-      message: expect.stringContaining("发生了变化")
-    });
-  });
-
   it("can clear a credential reference when the protected secret is already missing", async () => {
     const filePath = await createSettingsPath();
     const vault = new MemorySecretVault();
@@ -672,7 +353,6 @@ describe("AppSettingsService", () => {
           apiKeyCredentialRef: "credential_account_token",
           prompt: defaults.ai.prompt
         },
-        codeAnalysis: defaults.codeAnalysis,
         navigation: defaults.navigation,
         updatedAt: "2026-09-19T00:00:00.000Z"
       }),
@@ -714,8 +394,11 @@ describe("AppSettingsService", () => {
           prompt: defaults.ai.prompt
         },
         codeAnalysis: {
-          ...defaults.codeAnalysis,
+          enabled: true,
           credential: secret
+        },
+        languageServerLaunchApprovals: {
+          typescript: "a".repeat(64)
         },
         navigation: defaults.navigation,
         updatedAt: "2026-09-19T00:00:00.000Z",
@@ -741,7 +424,8 @@ describe("AppSettingsService", () => {
     const parsed = JSON.parse(persisted) as {
       ai: Record<string, unknown>;
       general: Record<string, unknown>;
-      codeAnalysis: Record<string, unknown>;
+      codeAnalysis?: unknown;
+      languageServerLaunchApprovals?: unknown;
       token?: string;
     };
     expect(parsed.token).toBeUndefined();
@@ -749,7 +433,8 @@ describe("AppSettingsService", () => {
     expect(parsed.ai.apiKey).toBeUndefined();
     expect(parsed.ai.token).toBeUndefined();
     expect(parsed.ai.credential).toBeUndefined();
-    expect(parsed.codeAnalysis.credential).toBeUndefined();
+    expect(parsed.codeAnalysis).toBeUndefined();
+    expect(parsed.languageServerLaunchApprovals).toBeUndefined();
     expect(parsed.ai.apiKeyCredentialRef).toBe(
       "settings_ai_api_key_legacy"
     );
@@ -776,7 +461,6 @@ describe("AppSettingsService", () => {
           model: defaults.ai.model,
           prompt: defaults.ai.prompt
         },
-        codeAnalysis: defaults.codeAnalysis,
         navigation: defaults.navigation,
         updatedAt: "2026-09-24T00:00:00.000Z"
       }),
@@ -843,7 +527,6 @@ describe("AppSettingsService", () => {
     expect(loaded.settings.diff.commitDetailWidth).toBe(
       DEFAULT_DIFF_COMMIT_DETAIL_WIDTH
     );
-    expect(loaded.settings.codeAnalysis.enabled).toBe(true);
     expect(loaded.settings.git.autoFetch).toBe(true);
 
     await service.update({
@@ -888,7 +571,7 @@ describe("AppSettingsService", () => {
           apiKey: "legacy-plain-text-key",
           prompt: defaults.ai.prompt
         },
-        codeAnalysis: defaults.codeAnalysis,
+        codeAnalysis: { enabled: true },
         navigation: defaults.navigation,
         updatedAt: "2026-09-19T00:00:00.000Z"
       }),
@@ -910,6 +593,7 @@ describe("AppSettingsService", () => {
       await readFile(filePath, "utf8")
     ) as {
       schemaVersion: number;
+      codeAnalysis?: unknown;
       ai: {
         apiKey?: string;
         apiKeyCredentialRef?: string;
@@ -918,6 +602,7 @@ describe("AppSettingsService", () => {
     expect(persisted.schemaVersion).toBe(
       APP_SETTINGS_SCHEMA_VERSION
     );
+    expect(persisted.codeAnalysis).toBeUndefined();
     expect(persisted.ai.apiKey).toBeUndefined();
     expect(persisted.ai.apiKeyCredentialRef).toBe(
       "settings_ai_api_key_legacy"
@@ -925,207 +610,6 @@ describe("AppSettingsService", () => {
     await expect(
       vault.read("settings_ai_api_key_legacy")
     ).resolves.toBe("legacy-plain-text-key");
-  });
-
-  it("backfills analysis budgets and optional language-server settings for existing documents", async () => {
-    const filePath = await createSettingsPath();
-    const defaults = createDefaultAppSettings();
-    const legacyCodeAnalysis = structuredClone(
-      defaults.codeAnalysis
-    ) as unknown as Record<string, unknown>;
-    for (const language of [
-      "vue",
-      "python",
-      "go",
-      "kotlin",
-      "csharp",
-      "rust"
-    ]) {
-      delete legacyCodeAnalysis[language];
-    }
-    delete legacyCodeAnalysis.maxGraphNodes;
-    delete legacyCodeAnalysis.maxTotalSourceMb;
-    delete legacyCodeAnalysis.maxGraphEdges;
-    delete legacyCodeAnalysis.maxRequestChains;
-    delete legacyCodeAnalysis.maxDiagnostics;
-    for (const language of ["typescript", "java"]) {
-      const server = legacyCodeAnalysis[language] as Record<
-        string,
-        unknown
-      >;
-      delete server.maxDocuments;
-      delete server.maxSymbolsPerDocument;
-      delete server.maxCallHierarchyRequests;
-      delete server.maxTypeHierarchyRequests;
-      delete server.maxReferenceRequests;
-      delete server.maxDocumentationRequests;
-      delete server.maxReferencesPerSymbol;
-    }
-    await writeFile(
-      filePath,
-      JSON.stringify({
-        schemaVersion: APP_SETTINGS_SCHEMA_VERSION,
-        general: defaults.general,
-        appearance: defaults.appearance,
-        diff: defaults.diff,
-        git: defaults.git,
-        ai: {
-          enabled: defaults.ai.enabled,
-          apiUrl: defaults.ai.apiUrl,
-          model: defaults.ai.model,
-          prompt: defaults.ai.prompt
-        },
-        codeAnalysis: legacyCodeAnalysis,
-        navigation: defaults.navigation,
-        updatedAt: "2026-09-19T00:00:00.000Z"
-      }),
-      "utf8"
-    );
-    const service = new AppSettingsService(
-      filePath,
-      new MemorySecretVault()
-    );
-
-    const loaded = await service.get();
-
-    expect(loaded.settings.codeAnalysis.vue).toEqual(
-      defaults.codeAnalysis.vue
-    );
-    expect(loaded.settings.codeAnalysis.python).toEqual(
-      defaults.codeAnalysis.python
-    );
-    expect(loaded.settings.codeAnalysis.rust).toEqual(
-      defaults.codeAnalysis.rust
-    );
-    expect(loaded.settings.codeAnalysis.maxGraphNodes).toBe(
-      50_000
-    );
-    expect(loaded.settings.codeAnalysis.maxGraphEdges).toBe(
-      defaults.codeAnalysis.maxGraphEdges
-    );
-    expect(loaded.settings.codeAnalysis.maxTotalSourceMb).toBe(
-      defaults.codeAnalysis.maxTotalSourceMb
-    );
-    expect(loaded.settings.codeAnalysis.java).toEqual(
-      defaults.codeAnalysis.java
-    );
-    expect(
-      (
-        JSON.parse(await readFile(filePath, "utf8")) as {
-          codeAnalysis: { maxGraphNodes: number };
-        }
-      ).codeAnalysis.maxGraphNodes
-    ).toBe(50_000);
-
-    const updated = await service.update({
-      codeAnalysis: {
-        go: {
-          enabled: true,
-          command: "custom-gopls",
-          args: ["serve"]
-        }
-      }
-    });
-    expect(updated.codeAnalysis.go).toMatchObject({
-      enabled: true,
-      command: "custom-gopls",
-      args: ["serve"]
-    });
-  });
-
-  it("backfills and rewrites periodic refresh and MCP stale-age settings in schema v3 documents", async () => {
-    const filePath = await createSettingsPath();
-    const defaults = createDefaultAppSettings();
-    const legacyCodeAnalysis = structuredClone(
-      defaults.codeAnalysis
-    ) as unknown as {
-      autoRefresh: {
-        enabled: boolean;
-        debounceMs: number;
-        periodicEnabled?: boolean;
-        periodicIntervalMinutes?: number;
-      };
-      mcp: {
-        enabled: boolean;
-        allowSourceSnippets: boolean;
-        maxResponseKb: number;
-        maxStaleAgeDays?: number;
-      };
-    } & Record<string, unknown>;
-    legacyCodeAnalysis.autoRefresh.enabled = false;
-    legacyCodeAnalysis.autoRefresh.debounceMs = 2_000;
-    delete legacyCodeAnalysis.autoRefresh.periodicEnabled;
-    delete legacyCodeAnalysis.autoRefresh
-      .periodicIntervalMinutes;
-    legacyCodeAnalysis.mcp.enabled = false;
-    legacyCodeAnalysis.mcp.allowSourceSnippets = false;
-    legacyCodeAnalysis.mcp.maxResponseKb = 512;
-    delete legacyCodeAnalysis.mcp.maxStaleAgeDays;
-
-    await writeFile(
-      filePath,
-      JSON.stringify({
-        schemaVersion: APP_SETTINGS_SCHEMA_VERSION,
-        general: defaults.general,
-        appearance: defaults.appearance,
-        diff: defaults.diff,
-        git: defaults.git,
-        ai: {
-          enabled: defaults.ai.enabled,
-          apiUrl: defaults.ai.apiUrl,
-          model: defaults.ai.model,
-          prompt: defaults.ai.prompt
-        },
-        codeAnalysis: legacyCodeAnalysis,
-        navigation: defaults.navigation,
-        updatedAt: "2026-09-23T00:00:00.000Z"
-      }),
-      "utf8"
-    );
-
-    const service = new AppSettingsService(
-      filePath,
-      new MemorySecretVault()
-    );
-    const loaded = await service.get();
-
-    expect(loaded.settings.codeAnalysis.autoRefresh).toEqual({
-      enabled: false,
-      debounceMs: 2_000,
-      periodicEnabled: true,
-      periodicIntervalMinutes:
-        DEFAULT_CODE_ANALYSIS_PERIODIC_REFRESH_MINUTES
-    });
-    expect(loaded.settings.codeAnalysis.mcp).toEqual({
-      enabled: false,
-      allowSourceSnippets: false,
-      maxResponseKb: 512,
-      maxStaleAgeDays: DEFAULT_MCP_MAX_STALE_AGE_DAYS
-    });
-
-    const persisted = JSON.parse(
-      await readFile(filePath, "utf8")
-    ) as {
-      schemaVersion: number;
-      codeAnalysis: {
-        autoRefresh: {
-          periodicEnabled: boolean;
-          periodicIntervalMinutes: number;
-        };
-        mcp: {
-          maxStaleAgeDays: number;
-        };
-      };
-    };
-    expect(persisted.schemaVersion).toBe(3);
-    expect(persisted.codeAnalysis.autoRefresh).toMatchObject({
-      periodicEnabled: true,
-      periodicIntervalMinutes:
-        DEFAULT_CODE_ANALYSIS_PERIODIC_REFRESH_MINUTES
-    });
-    expect(
-      persisted.codeAnalysis.mcp.maxStaleAgeDays
-    ).toBe(DEFAULT_MCP_MAX_STALE_AGE_DAYS);
   });
 
   it("retries a legacy migration after a transient vault failure", async () => {
@@ -1146,7 +630,7 @@ describe("AppSettingsService", () => {
           apiKey: "retry-this-key",
           prompt: defaults.ai.prompt
         },
-        codeAnalysis: defaults.codeAnalysis,
+        codeAnalysis: { enabled: true },
         navigation: defaults.navigation,
         updatedAt: "2026-09-19T00:00:00.000Z"
       }),
@@ -1173,13 +657,10 @@ describe("AppSettingsService", () => {
   });
 
   it.each([
-    { typescript: { enabled: false, command: "" } },
-    { typescript: { command: "   " } },
-    { typescript: { args: [""] } },
-    { mcp: { maxStaleAgeDays: 0 } },
-    { mcp: { maxStaleAgeDays: 366 } },
-    { ignoreDirectories: [" "] }
-  ])("rejects settings that cannot survive restart before saving credentials: %j", async (codeAnalysis) => {
+    { appearance: { uiColor: "not-a-color" } },
+    { appearance: { theme: "sepia" as "dark" } },
+    { general: { closeBehavior: "minimize" as "quit" } }
+  ])("rejects settings that cannot survive restart before saving credentials: %j", async (invalidPatch) => {
     const filePath = await createSettingsPath();
     const vault = new MemorySecretVault();
     const service = new AppSettingsService(filePath, vault);
@@ -1189,7 +670,7 @@ describe("AppSettingsService", () => {
     const persisted = await readFile(filePath, "utf8");
 
     await expect(service.update({
-      codeAnalysis,
+      ...invalidPatch,
       ai: { apiKey: "must-not-be-saved" }
     })).rejects.toMatchObject({ code: "INVALID_REQUEST" });
 

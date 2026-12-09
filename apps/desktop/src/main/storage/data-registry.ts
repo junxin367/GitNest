@@ -40,10 +40,6 @@ export interface GitNestDataPaths {
   defaultRepositorySnapshots: string;
   workspaceOperations: string;
   defaultWorkspaceOperations: string;
-  codeAnalysisIndex: string;
-  codeAnalysisSnapshots: string;
-  lspRuntime: string;
-  languageServers: string;
   accountMetadata: string;
   credentialVault: string;
   askpassRuntime: string;
@@ -58,7 +54,6 @@ export interface GitNestDataRegistry {
 }
 
 const MIB = 1_024 * 1_024;
-const GIB = 1_024 * MIB;
 
 export function createDataRegistry(
   userDataPath: string
@@ -115,23 +110,6 @@ export function createDataRegistry(
       root,
       "operations",
       "default.operations.json"
-    ),
-    codeAnalysisIndex: join(
-      root,
-      "cache",
-      "code-analysis"
-    ),
-    codeAnalysisSnapshots: join(
-      root,
-      "gitnest-state",
-      "code-analysis"
-    ),
-    lspRuntime: join(root, "runtime", "lsp"),
-    languageServers: join(
-      root,
-      "runtime",
-      "lsp",
-      "servers"
     ),
     accountMetadata: join(
       root,
@@ -259,42 +237,6 @@ export function createDataRegistry(
       rebuildable: false,
       sensitive: true,
       retention: permanent()
-    },
-    {
-      id: "code-analysis-index",
-      owner: "code-analysis",
-      category: "cache",
-      path: paths.codeAnalysisIndex,
-      rebuildable: true,
-      sensitive: true,
-      retention: bounded(30, 512 * MIB)
-    },
-    {
-      id: "code-analysis-snapshots",
-      owner: "code-analysis",
-      category: "cache",
-      path: paths.codeAnalysisSnapshots,
-      rebuildable: true,
-      sensitive: true,
-      retention: bounded(30, GIB)
-    },
-    {
-      id: "lsp-runtime",
-      owner: "code-analysis",
-      category: "runtime",
-      path: paths.lspRuntime,
-      rebuildable: true,
-      sensitive: true,
-      retention: ephemeral()
-    },
-    {
-      id: "language-servers",
-      owner: "language-server-installer",
-      category: "cache",
-      path: paths.languageServers,
-      rebuildable: true,
-      sensitive: false,
-      retention: bounded(90, 2 * GIB)
     },
     {
       id: "account-metadata",

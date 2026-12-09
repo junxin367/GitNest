@@ -25,7 +25,7 @@ describe("ActivityRail", () => {
     vi.unstubAllGlobals();
   });
 
-  it("places code analysis above the operation center", () => {
+  it("places workspace overview above the operation center without code analysis", () => {
     const markup = renderToStaticMarkup(
       <ActivityRail
         activeView="workspace"
@@ -42,22 +42,22 @@ describe("ActivityRail", () => {
         theme="dark"
       />
     );
-    const analysisIndex = markup.indexOf(
-      'aria-label="代码分析"'
+    const workspaceIndex = markup.indexOf(
+      'aria-label="Workspace 总览"'
     );
     const operationsIndex = markup.indexOf(
       'aria-label="操作中心"'
     );
 
-    expect(analysisIndex).toBeGreaterThan(-1);
-    expect(operationsIndex).toBeGreaterThan(analysisIndex);
+    expect(workspaceIndex).toBeGreaterThan(-1);
+    expect(operationsIndex).toBeGreaterThan(workspaceIndex);
+    expect(markup).not.toContain('aria-label="代码分析"');
     expect(markup).not.toContain("rail-badge");
   });
 
   it.each([
     ["workspace", "Workspace 总览"],
     ["repository", "Workspace 总览"],
-    ["analysis", "代码分析"],
     ["operations", "操作中心"],
     ["settings", "设置"]
   ] as const)("marks the owning navigation item as current on the %s page", (activeView, label) => {

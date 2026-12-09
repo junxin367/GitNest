@@ -38,18 +38,7 @@ const PACKAGE_RULES = new Map([
   [
     "application",
     new Set([
-      "@gitnest/code-analysis",
       "@gitnest/git-core",
-      "@gitnest/workspace-core"
-    ])
-  ],
-  ["code-analysis", new Set()],
-  [
-    "mcp-server",
-    new Set([
-      "@gitnest/code-analysis",
-      "@gitnest/git-core",
-      "@gitnest/persistence-json",
       "@gitnest/workspace-core"
     ])
   ],
@@ -101,7 +90,6 @@ export async function collectArchitectureViolations(
         if (
           [
             "application",
-            "code-analysis",
             "git-cli",
             "persistence-json"
           ].includes(packageName) &&

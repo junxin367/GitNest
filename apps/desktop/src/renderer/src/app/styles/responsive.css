@@ -59,11 +59,6 @@
     align-items: stretch;
     flex-direction: column;
   }
-
-  .analysis-workbench {
-    grid-template-columns: minmax(220px, 270px) minmax(0, 1fr);
-  }
-
 }
 
 @media (max-width: 760px) {
@@ -172,7 +167,6 @@
   }
 
   .settings-ai-field-grid,
-  .analysis-settings-number-grid,
   .settings-option-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -195,36 +189,6 @@
 
   .settings-ai-actions-buttons {
     justify-content: flex-end;
-  }
-
-  .analysis-page-title-row {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
-  .analysis-header-actions {
-    justify-content: flex-start;
-    width: 100%;
-  }
-
-  .analysis-summary-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .analysis-workbench {
-    flex: 0 0 auto;
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .analysis-chain-panel,
-  .analysis-graph-workspace,
-  .analysis-graph-panel {
-    grid-column: auto;
-    min-height: 420px;
-  }
-
-  .analysis-node-diff-drawer {
-    width: 100%;
   }
 
   .repository-overview-commit-row {

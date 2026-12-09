@@ -7,7 +7,6 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@gitnest/code-analysis": "workspace:*",
     "@gitnest/git-core": "workspace:*",
     "@gitnest/workspace-core": "workspace:*"
   }

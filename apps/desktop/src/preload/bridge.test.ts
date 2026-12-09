@@ -4,7 +4,6 @@ import {
   IPC_CHANNELS,
   type ApplicationUpdateStateDto,
   type AppSettingsDto,
-  type CodeAnalysisStateDto,
   type IpcInvoke,
   type RepositoryChangesProgressDto,
   type WorkspaceRuntimeStateDto
@@ -17,7 +16,7 @@ describe("createGitNestBridge", () => {
     let listener: ((progress: RepositoryChangesProgressDto) => void) | undefined;
     const bridge = createGitNestBridge(
       (() => Promise.resolve({ ok: true, value: undefined })) as IpcInvoke,
-      undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined,
       (next) => { listener = next; return () => { listener = undefined; }; }
     );
     const received: RepositoryChangesProgressDto[] = [];
@@ -108,9 +107,6 @@ describe("createGitNestBridge", () => {
     let stateListener:
       | ((state: WorkspaceRuntimeStateDto) => void)
       | undefined;
-    let analysisStateListener:
-      | ((state: CodeAnalysisStateDto) => void)
-      | undefined;
     let settingsListener:
       | ((settings: AppSettingsDto) => void)
       | undefined;
@@ -126,12 +122,6 @@ describe("createGitNestBridge", () => {
         stateListener = listener;
         return () => {
           stateListener = undefined;
-        };
-      },
-      (listener) => {
-        analysisStateListener = listener;
-        return () => {
-          analysisStateListener = undefined;
         };
       },
       (listener) => {
@@ -167,31 +157,6 @@ describe("createGitNestBridge", () => {
     expect(updateStateListener).toBeDefined();
     unsubscribeUpdate();
     expect(updateStateListener).toBeUndefined();
-    await bridge.codeAnalysis.getState();
-    await bridge.codeAnalysis.start({
-      scope: "changed"
-    });
-    await bridge.codeAnalysis.restoreSnapshot({
-      scope: "workspace"
-    });
-    await bridge.codeAnalysis.cancel({
-      analysisId: "analysis-1"
-    });
-    await bridge.codeAnalysis.getSnapshot();
-    await bridge.codeAnalysis.getSnapshot({
-      detail: "navigation"
-    });
-    await bridge.codeAnalysis.readFile({
-      nodeId: "function_123"
-    });
-    await bridge.codeAnalysis.installLanguageServer({
-      language: "typescript"
-    });
-    const unsubscribeAnalysis =
-      bridge.codeAnalysis.onStateChanged(() => undefined);
-    expect(analysisStateListener).toBeDefined();
-    unsubscribeAnalysis();
-    expect(analysisStateListener).toBeUndefined();
     await bridge.settings.get();
     await bridge.settings.update({
       general: {
@@ -482,7 +447,6 @@ describe("createGitNestBridge", () => {
       "repositoryWorkflow",
       "repositoryManagement",
       "update",
-      "codeAnalysis",
       "settings",
       "ai",
       "system",
@@ -516,40 +480,6 @@ describe("createGitNestBridge", () => {
       {
         channel: IPC_CHANNELS.updateOpenReleasePage,
         args: []
-      },
-      {
-        channel: IPC_CHANNELS.codeAnalysisGetState,
-        args: []
-      },
-      {
-        channel: IPC_CHANNELS.codeAnalysisStart,
-        args: [{ scope: "changed" }]
-      },
-      {
-        channel:
-          IPC_CHANNELS.codeAnalysisRestoreSnapshot,
-        args: [{ scope: "workspace" }]
-      },
-      {
-        channel: IPC_CHANNELS.codeAnalysisCancel,
-        args: [{ analysisId: "analysis-1" }]
-      },
-      {
-        channel: IPC_CHANNELS.codeAnalysisGetSnapshot,
-        args: []
-      },
-      {
-        channel: IPC_CHANNELS.codeAnalysisGetSnapshot,
-        args: [{ detail: "navigation" }]
-      },
-      {
-        channel: IPC_CHANNELS.codeAnalysisReadFile,
-        args: [{ nodeId: "function_123" }]
-      },
-      {
-        channel:
-          IPC_CHANNELS.codeAnalysisInstallLanguageServer,
-        args: [{ language: "typescript" }]
       },
       {
         channel: IPC_CHANNELS.settingsGet,

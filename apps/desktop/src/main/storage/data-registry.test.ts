@@ -89,12 +89,6 @@ describe("createDataRegistry", () => {
       rebuildable: false,
       sensitive: true
     });
-    expect(
-      byId.get("code-analysis-index")?.retention
-    ).toMatchObject({
-      policy: "bounded",
-      maxAgeDays: 30
-    });
     expect(byId.get("askpass-runtime")).toMatchObject({
       category: "runtime",
       rebuildable: true,

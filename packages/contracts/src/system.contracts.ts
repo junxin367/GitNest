@@ -1,19 +1,4 @@
 import type {
-  CancelCodeAnalysisRequest,
-  CodeAnalysisAcceptedDto,
-  CodeAnalysisFileDto,
-  CodeAnalysisSnapshotDto,
-  CodeAnalysisStateDto,
-  GetCodeAnalysisSnapshotRequest,
-  InstallLanguageServerRequest,
-  LanguageServerInstallResultDto,
-  McpRegistrationStatusDto,
-  ReadCodeAnalysisFileRequest,
-  SetMcpRegistrationRequest,
-  RestoreCodeAnalysisSnapshotRequest,
-  StartCodeAnalysisRequest
-} from "./analysis.contracts";
-import type {
   ExternalApplicationOpenedDto,
   ExternalApplicationProfileDto,
   ExternalTerminalOpenedDto,
@@ -160,38 +145,6 @@ export interface GitNestBridge {
     openReleasePage(): Promise<ApplicationUpdateStateDto>;
     onStateChanged(
       listener: (state: ApplicationUpdateStateDto) => void
-    ): () => void;
-  };
-  codeAnalysis: {
-    getState(): Promise<GitReadResult<CodeAnalysisStateDto>>;
-    start(
-      request: StartCodeAnalysisRequest
-    ): Promise<GitReadResult<CodeAnalysisAcceptedDto>>;
-    restoreSnapshot(
-      request: RestoreCodeAnalysisSnapshotRequest
-    ): Promise<GitReadResult<boolean>>;
-    cancel(
-      request: CancelCodeAnalysisRequest
-    ): Promise<GitReadResult<void>>;
-    getSnapshot(
-      request?: GetCodeAnalysisSnapshotRequest
-    ): Promise<
-      GitReadResult<CodeAnalysisSnapshotDto | null>
-    >;
-    readFile(
-      request: ReadCodeAnalysisFileRequest
-    ): Promise<GitReadResult<CodeAnalysisFileDto>>;
-    installLanguageServer(
-      request: InstallLanguageServerRequest
-    ): Promise<GitReadResult<LanguageServerInstallResultDto>>;
-    getMcpRegistration(): Promise<
-      GitReadResult<McpRegistrationStatusDto>
-    >;
-    setMcpRegistration(
-      request: SetMcpRegistrationRequest
-    ): Promise<GitReadResult<McpRegistrationStatusDto>>;
-    onStateChanged(
-      listener: (state: CodeAnalysisStateDto) => void
     ): () => void;
   };
   settings: {

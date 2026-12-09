@@ -37,19 +37,6 @@ export const IPC_CHANNELS = {
   settingsClearAiApiKey: "settings:clear-ai-api-key",
   aiTestConnection: "ai:test-connection",
   aiGenerateCommitMessage: "ai:generate-commit-message",
-  codeAnalysisGetState: "code-analysis:get-state",
-  codeAnalysisStart: "code-analysis:start",
-  codeAnalysisRestoreSnapshot:
-    "code-analysis:restore-snapshot",
-  codeAnalysisCancel: "code-analysis:cancel",
-  codeAnalysisGetSnapshot: "code-analysis:get-snapshot",
-  codeAnalysisReadFile: "code-analysis:read-file",
-  codeAnalysisInstallLanguageServer:
-    "code-analysis:install-language-server",
-  codeAnalysisGetMcpRegistration:
-    "code-analysis:get-mcp-registration",
-  codeAnalysisSetMcpRegistration:
-    "code-analysis:set-mcp-registration",
   windowIsMaximized: "window:is-maximized",
   windowMinimize: "window:minimize",
   windowToggleMaximize: "window:toggle-maximize",
@@ -97,7 +84,6 @@ export const IPC_EVENTS = {
   repositoryChangesProgress: "repository:changes-progress",
   settingsChanged: "settings:changed",
   workspaceStateChanged: "workspace:state-changed",
-  codeAnalysisStateChanged: "code-analysis:state-changed",
   applicationUpdateStateChanged: "update:state-changed",
   windowMaximizedChanged: "window:maximized-changed"
 } as const;

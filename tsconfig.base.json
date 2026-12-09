@@ -43,9 +43,6 @@
       ],
       "@gitnest/design-system": [
         "./packages/design-system/src/index.ts"
-      ],
-      "@gitnest/code-analysis": [
-        "./packages/code-analysis/src/index.ts"
       ]
     }
   }

@@ -125,33 +125,6 @@ const diffWorkspaceCss = readFileSync(
   ),
   "utf8"
 );
-const codeRelationGraphSource = readFileSync(
-  fileURLToPath(
-    new URL(
-      "../renderer/src/pages/code-analysis/CodeRelationGraph.tsx",
-      import.meta.url
-    )
-  ),
-  "utf8"
-);
-const codeAnalysisPageSource = readFileSync(
-  fileURLToPath(
-    new URL(
-      "../renderer/src/pages/code-analysis/CodeAnalysisPage.tsx",
-      import.meta.url
-    )
-  ),
-  "utf8"
-);
-const codeAnalysisSkeletonSource = readFileSync(
-  fileURLToPath(
-    new URL(
-      "../renderer/src/pages/code-analysis/CodeAnalysisSkeleton.tsx",
-      import.meta.url
-    )
-  ),
-  "utf8"
-);
 const applicationSettingsPageSource = readFileSync(
   fileURLToPath(
     new URL(
@@ -240,7 +213,6 @@ const prototypeDiffPanelSource = readFileSync(
   "utf8"
 );
 const loadingUiSources = [
-  "../renderer/src/pages/code-analysis/CodeAnalysisPage.tsx",
   "../renderer/src/pages/diff-viewer/DiffViewerApp.tsx",
   "../renderer/src/pages/operations/OperationCenterPage.tsx",
   "../renderer/src/pages/repository/RepositoryBranches.tsx",
@@ -645,9 +617,7 @@ describe("renderer design-system guardrails", () => {
       ".settings-info-grid",
       ".settings-preference-groups",
       ".settings-ai-field-grid",
-      ".settings-option-grid",
-      ".analysis-settings-number-grid",
-      ".mcp-registration-grid"
+      ".settings-option-grid"
     ];
 
     for (const source of [css, prototypeShellHtml]) {
@@ -682,19 +652,6 @@ describe("renderer design-system guardrails", () => {
       expect(actionsRule).toContain(
         "padding-top: var(--space-1)"
       );
-
-      const breadcrumbRule = readCssRule(
-        source,
-        ".settings-lsp-breadcrumb"
-      );
-      expect(breadcrumbRule).toContain(
-        "padding-bottom: var(--space-1)"
-      );
-      expect(breadcrumbRule).not.toMatch(/\bpadding\s*:/);
-
-      expect(
-        readCssRule(source, ".settings-lsp-editor")
-      ).not.toMatch(/\bmargin\s*:/);
     }
 
     expect(prototypeShellHtml).not.toContain(
@@ -707,11 +664,6 @@ describe("renderer design-system guardrails", () => {
       "settings-general-behavior",
       "settings-general-terminal",
       "settings-general-preferences",
-      "settings-analysis-overview",
-      "settings-analysis-budget",
-      "settings-analysis-language-servers",
-      "settings-analysis-mcp",
-      "settings-analysis-codex",
       "settings-ai-commit-message",
       "settings-git-environment",
       "settings-git-fetch",
@@ -803,196 +755,6 @@ describe("renderer design-system guardrails", () => {
         /@media \(max-width: 760px\)[\s\S]*?\.settings-nav-subnav\s*\{[\s\S]*?display:\s*flex/
       );
     }
-  });
-
-  it("reserves one truncated help line below analysis budget inputs", () => {
-    expect(
-      applicationSettingsPageSource.match(
-        /reserveHelpSpace/g
-      )
-    ).toHaveLength(21);
-    expect(
-      prototypeShellHtml.match(
-        /reserveHelpSpace:\s*true/g
-      )
-    ).toHaveLength(14);
-
-    for (const source of [
-      sharedButtonCss,
-      prototypeInputCss
-    ]) {
-      const helpRule = [
-        ...source.matchAll(
-          /\.gn-input-field__help\s*\{([^}]*)\}/g
-        )
-      ]
-        .map((match) => match[1] ?? "")
-        .find((rule) => rule.includes("height: 1lh"));
-
-      expect(helpRule).toContain("overflow: hidden");
-      expect(helpRule).toContain("text-overflow: ellipsis");
-      expect(helpRule).toContain("white-space: nowrap");
-    }
-  });
-
-  it("keeps the prototype analysis budgets aligned with the application", () => {
-    for (const fieldId of [
-      "analysis-max-files",
-      "analysis-max-file-size",
-      "analysis-max-total-source",
-      "analysis-max-graph-nodes",
-      "analysis-max-graph-edges",
-      "analysis-max-request-chains",
-      "analysis-max-diagnostics",
-      "analysis-concurrency",
-      "analysis-graph-depth",
-      "analysis-lsp-timeout"
-    ]) {
-      expect(prototypeShellHtml).toContain(
-        `id: "${fieldId}"`
-      );
-    }
-    expect(prototypeShellHtml).toContain(
-      "analysisMaxGraphEdges: 100000"
-    );
-    expect(prototypeShellHtml).toContain(
-      "analysisConcurrency: 4"
-    );
-    expect(prototypeShellHtml).toContain(
-      "analysisGraphDepth: 8"
-    );
-    expect(prototypeShellHtml).toContain(
-      'min="5000" max="200000"'
-    );
-    expect(
-      prototypeShellHtml.indexOf(
-        '<div class="settings-card-title">性能预算</div>'
-      )
-    ).toBeLessThan(
-      prototypeShellHtml.indexOf(
-        "${renderAnalysisLanguageServerSettings()}"
-      )
-    );
-
-    for (const source of [css, prototypeShellHtml]) {
-      expect(source).toContain(
-        "container: settings-content / inline-size"
-      );
-      expect(source).toMatch(
-        /@container settings-content \(min-width: 700px\)[\s\S]*?\.analysis-settings-number-grid\s*\{[\s\S]*?grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/
-      );
-      expect(source).toMatch(
-        /\.analysis-settings-number-grid\s*\{[\s\S]*?grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/
-      );
-    }
-  });
-
-  it("keeps prototype refresh and MCP settings aligned with the application", () => {
-    for (const label of [
-      "文件变更后增量更新",
-      "定时更新分析快照",
-      "启用 MCP 服务",
-      "陈旧快照最长使用（天）",
-      "Codex 连接"
-    ]) {
-      expect(applicationSettingsPageSource).toContain(label);
-      expect(prototypeShellHtml).toContain(label);
-    }
-
-    for (const source of [
-      applicationSettingsPageSource,
-      prototypeShellHtml
-    ]) {
-      expect(source).not.toContain("Workspace 保持只读");
-    }
-
-    expect(applicationSettingsPageSource).toMatch(
-      /<SettingsCard[\s\S]*?action=\{[\s\S]*?<SettingsSwitch[\s\S]*?label="启用 MCP 服务"[\s\S]*?title="MCP 服务"/
-    );
-    expect(prototypeShellHtml).toMatch(
-      /<div class="settings-card-title">MCP 服务<\/div>[\s\S]*?<button[^>]*aria-label="启用 MCP 服务"[\s\S]*?<\/div>\s*<div class="settings-card-body">/
-    );
-    expect(prototypeShellHtml).not.toContain(
-      '${settingsToggle("启用 MCP 服务"'
-    );
-
-    for (const fieldId of [
-      "analysis-auto-refresh-debounce-ms",
-      "analysis-periodic-refresh-minutes",
-      "analysis-mcp-response-kb",
-      "analysis-mcp-max-stale-age-days"
-    ]) {
-      expect(applicationSettingsPageSource).toContain(fieldId);
-      expect(prototypeShellHtml).toContain(`id: "${fieldId}"`);
-    }
-
-    expect(prototypeShellHtml).toMatch(
-      /label:\s*"代码分析",[\s\S]*?subtitle:\s*"索引、LSP 与 MCP"/
-    );
-    expect(prototypeShellHtml).toContain(
-      "analysisPeriodicRefreshMinutes: 60"
-    );
-    expect(prototypeShellHtml).toContain(
-      "analysisMcpMaxStaleAgeDays: 7"
-    );
-    expect(prototypeShellHtml).toContain("GitNest_code_lsp");
-    expect(applicationSettingsPageSource).toContain(
-      'closeLabel="关闭 MCP 注册提示"'
-    );
-    expect(applicationSettingsPageSource).toContain(
-      "badge={registrationBadge}"
-    );
-    expect(applicationSettingsPageSource).toContain(
-      "badgeTone={registrationBadgeTone}"
-    );
-    expect(prototypeShellHtml).toContain(
-      'state.analysisMcpRegistered ? "MCP 已注册" : "MCP 已卸载"'
-    );
-    expect(prototypeShellHtml).toContain(
-      '<span class="status-pill ${state.analysisMcpRegistered ? "green" : "neutral"}">${state.analysisMcpRegistered ? "已注册" : "未注册"}</span>'
-    );
-    for (const source of [
-      applicationSettingsPageSource,
-      css,
-      prototypeShellHtml
-    ]) {
-      expect(source).not.toContain("mcp-registration-hint");
-      expect(source).not.toContain("mcp-registration-status");
-      expect(source).not.toContain("mcp-registration-dot");
-      expect(source).not.toContain("mcp-registration-command");
-      expect(source).not.toContain("复制命令");
-      expect(source).not.toContain("复制 config.toml");
-    }
-
-    for (const source of [css, prototypeShellHtml]) {
-      expect(source).toMatch(
-        /\.mcp-registration-grid\s*\{[\s\S]*?grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/
-      );
-      expect(
-        source.match(/\.settings-ai-actions\s*\{([^}]*)\}/)?.[1]
-      ).toContain("justify-content: flex-end");
-    }
-
-    expect(applicationSettingsPageSource).toMatch(
-      /label="定时更新分析快照"[\s\S]*?<div className="mcp-registration-grid">[\s\S]*?id="analysis-auto-refresh-debounce-ms"[\s\S]*?id="analysis-periodic-refresh-minutes"/
-    );
-    expect(prototypeShellHtml).toMatch(
-      /定时更新分析快照[\s\S]*?<div class="mcp-registration-grid">[\s\S]*?id: "analysis-auto-refresh-debounce-ms"[\s\S]*?id: "analysis-periodic-refresh-minutes"/
-    );
-
-    const languageServerIndex = prototypeShellHtml.indexOf(
-      "${renderAnalysisLanguageServerSettings()}"
-    );
-    const mcpServiceIndex = prototypeShellHtml.indexOf(
-      '<div class="settings-card-title">MCP 服务</div>'
-    );
-    const codexConnectionIndex = prototypeShellHtml.indexOf(
-      '<div class="settings-card-title">Codex 连接</div>'
-    );
-
-    expect(languageServerIndex).toBeGreaterThan(-1);
-    expect(mcpServiceIndex).toBeGreaterThan(languageServerIndex);
-    expect(codexConnectionIndex).toBeGreaterThan(mcpServiceIndex);
   });
 
   it("auto-fits compact settings preference groups to the available width", () => {
@@ -1117,140 +879,6 @@ describe("renderer design-system guardrails", () => {
     expect(prototypeShellHtml).not.toContain("清空 Key");
   });
 
-  it("keeps code-analysis cards level and its diff drawer aligned to the graph", () => {
-    expect(css).toMatch(
-      /\.analysis-summary-grid\s*>\s*\.analysis-summary-card\s*\{[^}]*margin-top:\s*0;/
-    );
-    expect(css).toMatch(
-      /\.analysis-node-diff-drawer\s*\{[^}]*inset:\s*0 auto 0 0;/
-    );
-    expect(css).toMatch(
-      /\.analysis-workbench\.is-fullscreen\s+\.analysis-node-diff-drawer\s*\{[\s\S]*?inset:\s*0\s+auto\s+0\s+0;/
-    );
-  });
-
-  it("keeps the analysis graph height independent from node-detail content", () => {
-    expect(css).toMatch(
-      /\.code-analysis-page\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/
-    );
-    expect(prototypeShellHtml).toMatch(
-      /\.analysis-page-scroll\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/
-    );
-    for (const source of [css, prototypeShellHtml]) {
-      expect(source).toMatch(
-        /\.analysis-workbench\s*\{[^}]*flex:\s*1 0 590px;/
-      );
-    }
-  });
-
-  it("keeps code-analysis progress information on one line", () => {
-    expect(codeAnalysisPageSource).toContain(
-      "执行时间 {formatExecutionTime(elapsedTime)}"
-    );
-    expect(prototypeShellHtml).toContain(
-      "执行时间 ${formatAnalysisExecutionTime"
-    );
-    for (const source of [css, prototypeShellHtml]) {
-      expect(source).toMatch(
-        /\.analysis-progress-copy\s*\{[^}]*min-width:\s*0;[^}]*white-space:\s*nowrap;/
-      );
-      expect(source).toMatch(
-        /\.analysis-progress-copy\s*>\s*span:first-child\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*white-space:\s*nowrap;/
-      );
-      expect(source).toMatch(
-        /\.analysis-progress-copy\s*>\s*span:last-child\s*\{[^}]*flex:\s*0 0 auto;[^}]*white-space:\s*nowrap;/
-      );
-    }
-  });
-
-  it("fills and centers the code-analysis empty state in the remaining page space", () => {
-    const emptyStateRule =
-      css.match(/\.analysis-empty-state\s*\{([^}]*)\}/)?.[1] ??
-      "";
-
-    expect(emptyStateRule).toContain("flex: 1 1 0");
-    expect(emptyStateRule).toContain(
-      "flex-direction: column"
-    );
-    expect(emptyStateRule).toContain(
-      "justify-content: center"
-    );
-    expect(emptyStateRule).toContain("min-height: 0");
-    expect(emptyStateRule).toContain("text-align: center");
-  });
-
-  it("wraps graph-node paths with compact node insets", () => {
-    for (const source of [
-      codeRelationGraphSource,
-      prototypeShellHtml
-    ]) {
-      expect(source).toContain("analysis-node-copy");
-      expect(source).toContain("analysis-node-copy-inner");
-      expect(source).toContain("foreignObject");
-      expect(source).not.toMatch(
-        /truncate(?:AnalysisText)?\(node\.(?:name|location\.path)/
-      );
-    }
-    expect(codeRelationGraphSource).toContain(
-      "const NODE_HEIGHT = 88"
-    );
-    expect(codeRelationGraphSource).toContain(
-      "const NODE_TEXT_INSET = 8"
-    );
-    expect(codeRelationGraphSource).toContain(
-      "const NODE_TEXT_TOP = 24"
-    );
-    expect(prototypeShellHtml).toContain(
-      "const nodeHeight = 88"
-    );
-    expect(prototypeShellHtml).toContain(
-      "const nodeTextInset = 8"
-    );
-    expect(prototypeShellHtml).toContain(
-      "const nodeTextTop = 24"
-    );
-    for (const source of [css, prototypeShellHtml]) {
-      expect(source).toMatch(
-        /\.analysis-node-copy-inner\s*\{[^}]*padding:\s*0;[^}]*overflow:\s*hidden;/
-      );
-      expect(source).toMatch(
-        /\.analysis-node-copy-inner\s*>\s*\*\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/
-      );
-      expect(source).toMatch(
-        /\.analysis-node-path\s*\{[^}]*overflow-wrap:\s*anywhere;[^}]*text-overflow:\s*clip;[^}]*white-space:\s*normal;/
-      );
-    }
-  });
-
-  it("uses distinct colors for graph-node names, documentation, and paths", () => {
-    for (const source of [css, prototypeShellHtml]) {
-      expect(source).toMatch(
-        /\.analysis-node-name\s*\{[^}]*color:\s*var\(--text\);[^}]*fill:\s*var\(--text\);/
-      );
-      expect(source).toMatch(
-        /\.analysis-node-path\s*\{[^}]*color:\s*var\(--muted\);[^}]*fill:\s*var\(--muted\);/
-      );
-    }
-    expect(css).toMatch(
-      /\.analysis-node-documentation-summary\s*\{[^}]*color:\s*color-mix\(in srgb,\s*var\(--green\) 62%,\s*var\(--muted\)\);[^}]*fill:\s*color-mix\(in srgb,\s*var\(--green\) 62%,\s*var\(--muted\)\);/
-    );
-    expect(prototypeShellHtml).toMatch(
-      /\.analysis-node-description\s*\{[^}]*color:\s*color-mix\(in srgb,\s*var\(--green\) 62%,\s*var\(--muted\)\);[^}]*fill:\s*color-mix\(in srgb,\s*var\(--green\) 62%,\s*var\(--muted\)\);/
-    );
-  });
-
-  it("keeps the prototype request-chain focus mirrored in the graph", () => {
-    expect(prototypeShellHtml).toMatch(
-      /const graphSelected = state\.analysisGraphSelectionCleared\s*\?\s*null\s*:\s*selected \|\| chain\?\.nodes\[0\] \|\| null;/
-    );
-    expect(prototypeShellHtml).toContain(
-      "renderAnalysisFlow(chain, graphSelected)"
-    );
-    expect(prototypeShellHtml).toContain(
-      'element.getAttribute("data-analysis-node-id") === graphSelected?.id'
-    );
-  });
-
   it("uses a collapsible inspector commit detail surface with a resizable diff drawer", () => {
     expect(css).toMatch(
       /\.history-layout\s*\{[^}]*grid-template-rows:\s*minmax\(320px,\s*1fr\);/
@@ -1294,110 +922,7 @@ describe("renderer design-system guardrails", () => {
 
   });
 
-  it("keeps the prototype analysis time first without repeating the selected scope", () => {
-    const runtimeStripStart = prototypeShellHtml.indexOf(
-      '<div class="analysis-runtime-strip">'
-    );
-    const runtimeStrip = prototypeShellHtml.slice(
-      runtimeStripStart,
-      runtimeStripStart + 500
-    );
-    expect(runtimeStrip.indexOf("分析时间")).toBeGreaterThan(
-      -1
-    );
-    expect(runtimeStrip.indexOf("分析时间")).toBeLessThan(
-      runtimeStrip.indexOf("耗时")
-    );
-    expect(runtimeStrip).not.toContain(
-      'workspaceScope ? "全部代码"'
-    );
-    expect(prototypeShellHtml).toContain(
-      "state.analysisGeneratedAt = new Date().toISOString();"
-    );
-  });
-
-  it("keeps prototype analysis scopes isolated and switches between Diff and source", () => {
-    expect(prototypeShellHtml).not.toContain(
-      "Workspace 代码智能"
-    );
-    expect(prototypeShellHtml).not.toContain(
-      "可观察后台任务"
-    );
-    expect(prototypeShellHtml).toContain(
-      "for (const chain of analysisChainsInCurrentScope())"
-    );
-    expect(prototypeShellHtml).toContain(
-      "analysisChainsInCurrentScope().find((candidate) => candidate.id === chainId)"
-    );
-    expect(prototypeShellHtml).toContain(
-      'selectedNode.changed ? "查看文件 Diff" : "查看代码"'
-    );
-    expect(prototypeShellHtml).toContain(
-      "function analysisNodeCodeRows(node)"
-    );
-    expect(prototypeShellHtml).toContain(
-      "if (selected && state.analysisDiffExpanded)"
-    );
-    expect(prototypeShellHtml).not.toContain(
-      "if (!selected?.changed)"
-    );
-  });
-
-  it("keeps blank relationship-graph clicks in an explicit unselected state", () => {
-    expect(codeAnalysisPageSource).toContain(
-      "const graphSelectedNodeId = graphSelectionCleared"
-    );
-    expect(codeAnalysisPageSource).toContain(
-      "setGraphSelectionCleared(true);"
-    );
-    expect(prototypeShellHtml).toContain(
-      "analysisGraphSelectionCleared: false"
-    );
-    expect(prototypeShellHtml).toContain(
-      "state.analysisGraphSelectionCleared = true;"
-    );
-    expect(
-      prototypeShellHtml.match(
-        /const graphSelected = state\.analysisGraphSelectionCleared/g
-      )
-    ).toHaveLength(2);
-  });
-
-  it("keeps the analysis node action area fixed below the scrollable details", () => {
-    expect(css).toMatch(
-      /\.analysis-chain-panel\.is-node-detail\s*\{\s*grid-template-rows:\s*auto minmax\(0,\s*1fr\) auto;/
-    );
-    expect(css).toMatch(
-      /\.analysis-node-details\s*\{[^}]*overflow:\s*auto;/
-    );
-    expect(codeAnalysisPageSource).toMatch(
-      /<\/div>\s*<section className="analysis-node-diff-trigger">/
-    );
-    expect(prototypeShellHtml).toContain(
-      ".analysis-chain-panel.is-node-detail"
-    );
-    expect(prototypeShellHtml).toMatch(
-      /<\/div>\s*<section class="analysis-node-diff-trigger">/
-    );
-  });
-
-  it("keeps prototype node details aligned with the application layout", () => {
-    expect(prototypeShellHtml).toMatch(
-      /\.analysis-node-details \.detail-list\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/
-    );
-    expect(prototypeShellHtml).toMatch(
-      /\.analysis-node-details \.detail-row\s*\{[^}]*padding:\s*var\(--space-2\);[^}]*background:\s*var\(--surface-2\);[^}]*border:\s*1px solid var\(--border-soft\);/
-    );
-    expect(prototypeShellHtml).toContain(
-      'class="detail-row analysis-detail-wide"'
-    );
-    expect(prototypeShellHtml).toContain(
-      '<section class="analysis-node-documentation">'
-    );
-    expect(prototypeShellHtml).toContain("<h3>代码注释</h3>");
-  });
-
-  it("uses the shared editor palette for code-analysis source and neutral Diff rows", () => {
+  it("uses the shared editor palette for neutral Diff rows", () => {
     expect(designTokensCss).toContain(
       "--color-code-bg: #1f1f1f;"
     );
@@ -1419,27 +944,6 @@ describe("renderer design-system guardrails", () => {
     expect(designTokensCss).toContain(
       "--color-code-comment: #6a9955;"
     );
-    expect(css).toContain(
-      ".analysis-node-source-line .analysis-source-token.is-keyword"
-    );
-    expect(css).toContain(
-      "color: var(--color-code-keyword);"
-    );
-    expect(css).toContain(
-      "color: var(--color-code-type);"
-    );
-    expect(css).toContain(
-      "color: var(--color-code-function);"
-    );
-    expect(css).toContain(
-      ".diff-viewer-search-hit.current"
-    );
-    expect(prototypeShellHtml).toContain(
-      ".analysis-node-diff-panel.is-code-view .gn-diff-panel__syntax-token.is-keyword"
-    );
-    expect(prototypeShellHtml).toContain(
-      "syntaxTokens: syntaxLines[index] || []"
-    );
     expect(prototypeDiffPanelSource).toContain(
       "function tokenizeSourceLines("
     );
@@ -1448,85 +952,6 @@ describe("renderer design-system guardrails", () => {
     );
     expect(prototypeDiffPanelSource).toMatch(
       /syntaxMarkup\(\s*text,\s*hit\.start,\s*hit\.end,\s*tokens\s*\)/
-    );
-  });
-
-  it("uses a layout-matched skeleton for the initial code-analysis load", () => {
-    expect(codeAnalysisPageSource).toContain(
-      "fallback={<CodeAnalysisSkeleton />}"
-    );
-    expect(codeAnalysisPageSource).toContain(
-      'label="正在读取代码分析"'
-    );
-    expect(css).toMatch(
-      /\.analysis-workbench\s*\{[^}]*flex:\s*1 0 590px;/
-    );
-    expect(codeAnalysisSkeletonSource).toContain('className="analysis-workbench"');
-    expect(prototypeShellHtml).toContain(
-      "function renderCodeAnalysisSkeleton()"
-    );
-    expect(prototypeShellHtml).toContain(
-      'aria-label="正在读取代码分析"'
-    );
-    expect(prototypeShellHtml).toContain(
-      "if (state.analysisLoading)"
-    );
-    expect(prototypeButtonCss).toContain(
-      "@keyframes gn-skeleton-shimmer"
-    );
-  });
-
-  it("keeps analysis warnings beside the aggregated LSP state at the runtime row height", () => {
-    const runtimeStripStart = prototypeShellHtml.indexOf(
-      '<div class="analysis-runtime-strip">'
-    );
-    const runtimeStrip = prototypeShellHtml.slice(
-      runtimeStripStart,
-      runtimeStripStart + 900
-    );
-    const serverStateIndex = runtimeStrip.indexOf(
-      "renderAnalysisLanguageServerStates()"
-    );
-    const warningIndex = runtimeStrip.indexOf(
-      'class="analysis-warning-panel"'
-    );
-
-    expect(serverStateIndex).toBeGreaterThan(-1);
-    expect(warningIndex).toBeGreaterThan(serverStateIndex);
-    expect(codeAnalysisPageSource).toContain(
-      "LSP：{connectedLanguageServers.length} 个已连接"
-    );
-    expect(prototypeShellHtml).toContain(
-      "LSP：${connectedServers.length} 个已连接"
-    );
-    expect(prototypeShellHtml).toContain(
-      'label: "在代码节点中查看"'
-    );
-    for (const source of [css, prototypeShellHtml]) {
-      expect(source).toMatch(
-        /\.analysis-runtime-strip\s*>\s*span,\s*\.analysis-warning-panel\s*>\s*summary(?:,\s*[^{}]+)?\s*\{[\s\S]*?height:\s*28px;/
-      );
-      expect(source).toMatch(
-        /\.analysis-warning-panel\s*>\s*\.analysis-warning-menu\s*\{[\s\S]*?position:\s*absolute;/
-      );
-    }
-  });
-
-  it("uses clearable code-analysis filters and the shared dropdown component", () => {
-    expect(prototypeShellHtml).toContain(
-      'ariaLabel: "清空请求链筛选"'
-    );
-    expect(prototypeShellHtml).toContain(
-      'class="analysis-method-menu"'
-    );
-    expect(prototypeShellHtml).toContain(
-      'data-dropdown-id="analysis-method-filter"'
-    );
-    expect(prototypeShellHtml).toContain(
-      'role: "menuitemradio"'
-    );
-    expect(prototypeShellHtml).not.toContain(
-      '<select aria-label="按 HTTP 方法筛选"'
     );
   });
 

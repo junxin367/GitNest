@@ -1,7 +1,6 @@
 import {
   app,
   BrowserWindow,
-  dialog,
   ipcMain,
   shell,
   type IpcMainInvokeEvent
@@ -18,38 +17,11 @@ import {
 } from "node:path";
 
 import {
-  MAX_CODE_ANALYSIS_DIAGNOSTICS,
-  MAX_CODE_ANALYSIS_GRAPH_EDGES,
-  MAX_CODE_ANALYSIS_GRAPH_NODES,
-  MAX_CODE_ANALYSIS_REQUEST_CHAINS,
-  MAX_CODE_ANALYSIS_TOTAL_SOURCE_MB,
-  MAX_LSP_DOCUMENTS,
-  MAX_CODE_ANALYSIS_AUTO_REFRESH_DEBOUNCE_MS,
-  MAX_CODE_ANALYSIS_PERIODIC_REFRESH_MINUTES,
-  MAX_MCP_MAX_RESPONSE_KB,
-  MAX_MCP_MAX_STALE_AGE_DAYS,
-  MAX_LSP_REFERENCES_PER_SYMBOL,
-  MAX_LSP_REQUESTS,
-  MAX_LSP_SYMBOLS_PER_DOCUMENT,
   MAX_DIFF_COMMIT_PANEL_HEIGHT,
-  MIN_CODE_ANALYSIS_DIAGNOSTICS,
-  MIN_CODE_ANALYSIS_AUTO_REFRESH_DEBOUNCE_MS,
-  MIN_CODE_ANALYSIS_PERIODIC_REFRESH_MINUTES,
-  MIN_MCP_MAX_RESPONSE_KB,
-  MIN_MCP_MAX_STALE_AGE_DAYS,
-  MIN_CODE_ANALYSIS_GRAPH_EDGES,
-  MIN_CODE_ANALYSIS_GRAPH_NODES,
-  MIN_CODE_ANALYSIS_REQUEST_CHAINS,
-  MIN_CODE_ANALYSIS_TOTAL_SOURCE_MB,
-  MIN_LSP_DOCUMENTS,
-  MIN_LSP_REFERENCES_PER_SYMBOL,
-  MIN_LSP_REQUESTS,
-  MIN_LSP_SYMBOLS_PER_DOCUMENT,
   MIN_DIFF_COMMIT_PANEL_HEIGHT,
   GITNEST_PROJECT_URL,
   IPC_CHANNELS,
   IPC_EVENTS,
-  LANGUAGE_SERVER_LANGUAGES,
   type AiApiKeyValueDto,
   type AiCommitMessageDto,
   type AiConnectionTestResultDto,
@@ -59,26 +31,15 @@ import {
   type AppSettingsDto,
   type AppSettingsLoadDto,
   type AppThemeDto,
-  type CancelCodeAnalysisRequest,
-  type McpRegistrationStatusDto,
   type CancelRepositoryOperationRequest,
   type CancelRepositoryQueryRequest,
   type ClearAiApiKeyRequest,
-  type CodeAnalysisAcceptedDto,
-  type CodeAnalysisFileDto,
-  type CodeAnalysisScopeDto,
-  type CodeAnalysisSnapshotDto,
-  type CodeAnalysisStateDto,
   type CreateWorkspaceRequest,
   type CreateRepositoryCommitRequest,
   type DeleteWorkspaceRequest,
   type GitReadErrorDto,
   type GitReadResult,
   type GenerateAiCommitMessageRequest,
-  type GetCodeAnalysisSnapshotRequest,
-  type InstallLanguageServerRequest,
-  type InstallableLanguageServerDto,
-  type LanguageServerInstallResultDto,
   type ExternalApplicationKindDto,
   type ExternalTerminalKindDto,
   type DiffFileViewDto,
@@ -114,13 +75,9 @@ import {
   type RepositoryDiscardRequest,
   type RepositoryQueryRequest,
   type RepositoryTabDto,
-  type ReadCodeAnalysisFileRequest,
   type ReadAiApiKeyRequest,
-  type RestoreCodeAnalysisSnapshotRequest,
   type RuntimeInfo,
   type RuntimePlatform,
-  type SetMcpRegistrationRequest,
-  type StartCodeAnalysisRequest,
   type RepositoryTargetDto,
   type SelectRepositoryTargetRequest,
   type SetWorkspaceGroupCollapsedRequest,
@@ -147,7 +104,6 @@ import {
 import { WorkspaceError } from "@gitnest/workspace-core";
 
 import type { ApplicationServices } from "../bootstrap/register-services";
-import type { LanguageServerLaunchApprovalRequest } from "../settings/app-settings";
 import {
   selectWorkspaceDirectory,
   selectWorktreeDirectory
@@ -187,13 +143,6 @@ const MAX_AI_API_URL_LENGTH = 2_048;
 const MAX_AI_MODEL_LENGTH = 256;
 const MAX_AI_API_KEY_LENGTH = 8_192;
 const MAX_AI_PROMPT_LENGTH = 12_000;
-const MAX_LSP_COMMAND_LENGTH = 2_048;
-const MAX_LSP_ARGUMENTS = 64;
-const MAX_LSP_ARGUMENT_LENGTH = 2_048;
-const MAX_LSP_APPROVAL_DETAIL_LENGTH = 8_000;
-const MAX_ANALYSIS_IGNORE_DIRECTORIES = 100;
-const MAX_ANALYSIS_IGNORE_LENGTH = 255;
-const MAX_ANALYSIS_NODE_ID_LENGTH = 512;
 const APP_THEMES = new Set(["dark", "light"]);
 const APP_CLOSE_BEHAVIORS = new Set(["tray", "quit"]);
 const DIFF_FILE_VIEWS = new Set(["list", "tree"]);
@@ -217,18 +166,6 @@ const REPOSITORY_TABS = new Set([
   "branches",
   "worktrees"
 ]);
-const CODE_ANALYSIS_SCOPES = new Set([
-  "changed",
-  "workspace"
-]);
-const CODE_ANALYSIS_SNAPSHOT_DETAILS = new Set([
-  "navigation",
-  "nodes",
-  "full"
-]);
-const INSTALLABLE_LANGUAGE_SERVERS = new Set<string>(
-  LANGUAGE_SERVER_LANGUAGES
-);
 
 export function registerIpcHandlers(
   services: ApplicationServices
@@ -248,26 +185,14 @@ export function registerIpcHandlers(
   registerHandler(
     IPC_CHANNELS.settingsUpdate,
     (
-      event,
+      _event,
       request
     ): Promise<GitReadResult<AppSettingsDto>> =>
-      captureAppSettingsMutation(async () => {
-        const patch =
-          validateUpdateAppSettingsRequest(request);
-        const launches =
-          await services.settings.languageServerLaunchesRequiringApproval(
-            patch
-          );
-        if (launches.length > 0) {
-          await confirmLanguageServerLaunches(
-            getSenderWindow(event),
-            launches
-          );
-        }
-        return services.settings.update(patch, {
-          approvedLanguageServerLaunches: launches
-        });
-      })
+      captureAppSettingsMutation(() =>
+        services.settings.update(
+          validateUpdateAppSettingsRequest(request)
+        )
+      )
   );
 
   registerHandler(
@@ -323,100 +248,6 @@ export function registerIpcHandlers(
   );
 
   registerHandler(
-    IPC_CHANNELS.codeAnalysisGetState,
-    (): Promise<GitReadResult<CodeAnalysisStateDto>> =>
-      captureGitRead(async () =>
-        services.codeAnalysis.getState()
-      )
-  );
-
-  registerHandler(
-    IPC_CHANNELS.codeAnalysisStart,
-    (
-      _event,
-      request
-    ): Promise<GitReadResult<CodeAnalysisAcceptedDto>> =>
-      captureGitRead(() =>
-        services.codeAnalysis.start(
-          validateStartCodeAnalysisRequest(request).scope
-        )
-      )
-  );
-
-  registerHandler(
-    IPC_CHANNELS.codeAnalysisRestoreSnapshot,
-    (
-      _event,
-      request
-    ): Promise<GitReadResult<boolean>> =>
-      captureGitRead(() =>
-        services.codeAnalysis.restoreSnapshot(
-          validateRestoreCodeAnalysisSnapshotRequest(
-            request
-          ).scope
-        )
-      )
-  );
-
-  registerHandler(
-    IPC_CHANNELS.codeAnalysisCancel,
-    (
-      _event,
-      request
-    ): Promise<GitReadResult<void>> =>
-      captureGitRead(async () => {
-        services.codeAnalysis.cancel(
-          validateCancelCodeAnalysisRequest(request)
-            .analysisId
-        );
-      })
-  );
-
-  registerHandler(
-    IPC_CHANNELS.codeAnalysisGetSnapshot,
-    (
-      _event,
-      request
-    ): Promise<
-      GitReadResult<CodeAnalysisSnapshotDto | null>
-    > =>
-      captureGitRead(() => {
-        const validated = validateGetCodeAnalysisSnapshotRequest(request);
-        return services.codeAnalysis.getSnapshot(validated.detail, validated);
-      })
-  );
-
-  registerHandler(
-    IPC_CHANNELS.codeAnalysisReadFile,
-    (
-      _event,
-      request
-    ): Promise<GitReadResult<CodeAnalysisFileDto>> =>
-      captureGitRead(() =>
-        services.codeAnalysis.readFile(
-          validateReadCodeAnalysisFileRequest(request)
-            .nodeId
-        )
-      )
-  );
-
-  registerHandler(
-    IPC_CHANNELS.codeAnalysisInstallLanguageServer,
-    (
-      _event,
-      request
-    ): Promise<
-      GitReadResult<LanguageServerInstallResultDto>
-    > =>
-      captureGitRead(() =>
-        services.languageServerInstaller.install(
-          validateInstallLanguageServerRequest(request)
-            .language
-        )
-      )
-  );
-
-  registerHandler(
     IPC_CHANNELS.systemGetRuntimeInfo,
     (): RuntimeInfo => ({
       appVersion: app.getVersion(),
@@ -432,25 +263,6 @@ export function registerIpcHandlers(
     () =>
       shell.openExternal(
         `${GITNEST_PROJECT_URL}/issues/new`
-      )
-  );
-
-  registerHandler(
-    IPC_CHANNELS.codeAnalysisGetMcpRegistration,
-    (): Promise<GitReadResult<McpRegistrationStatusDto>> =>
-      captureGitRead(() => services.mcpRegistration.status())
-  );
-
-  registerHandler(
-    IPC_CHANNELS.codeAnalysisSetMcpRegistration,
-    (
-      _event,
-      request
-    ): Promise<GitReadResult<McpRegistrationStatusDto>> =>
-      captureGitRead(() =>
-        services.mcpRegistration.setRegistered(
-          validateSetMcpRegistrationRequest(request).registered
-        )
       )
   );
 
@@ -1178,68 +990,6 @@ function getSenderWindow(event: IpcMainInvokeEvent): BrowserWindow {
   return window;
 }
 
-async function confirmLanguageServerLaunches(
-  window: BrowserWindow,
-  launches: readonly LanguageServerLaunchApprovalRequest[]
-): Promise<void> {
-  const detail =
-    formatLanguageServerLaunchApprovalDetail(launches);
-  const result = await dialog.showMessageBox(window, {
-    type: "warning",
-    title: "确认 Language Server 启动命令",
-    message:
-      "自定义 Language Server 配置可以在本机启动程序。",
-    detail: `${detail}\n\n仅在你信任以上程序与参数时允许。`,
-    buttons: ["允许并保存", "取消"],
-    defaultId: 1,
-    cancelId: 1,
-    noLink: true
-  });
-  if (result.response !== 0) {
-    throw new GitError(
-      "COMMAND_CANCELLED",
-      "Language Server 启动命令未获确认。"
-    );
-  }
-}
-
-export function formatLanguageServerLaunchApprovalDetail(
-  launches: readonly LanguageServerLaunchApprovalRequest[]
-): string {
-  const detail = launches
-    .map(
-      (launch) =>
-        `${languageServerDisplayName(launch.language)}\n命令：${
-          JSON.stringify(launch.command)
-        }\n参数：${
-          JSON.stringify(launch.args)
-        }`
-    )
-    .join("\n\n");
-  if (detail.length > MAX_LSP_APPROVAL_DETAIL_LENGTH) {
-    throw new GitError(
-      "INVALID_REQUEST",
-      `Language Server 启动命令与参数过长，无法在确认框中完整展示；请缩短到 ${MAX_LSP_APPROVAL_DETAIL_LENGTH} 个字符以内后重试。`
-    );
-  }
-  return detail;
-}
-
-function languageServerDisplayName(
-  language: InstallableLanguageServerDto
-): string {
-  return {
-    typescript: "TypeScript",
-    vue: "Vue",
-    java: "Java",
-    python: "Python",
-    go: "Go",
-    kotlin: "Kotlin",
-    csharp: "C#",
-    rust: "Rust"
-  }[language];
-}
-
 type IpcHandler<Channel extends IpcChannel> = (
   event: IpcMainInvokeEvent,
   ...args: IpcArguments<Channel>
@@ -1660,225 +1410,6 @@ export function validateUpdateAppSettingsRequest(
     result.ai = ai;
   }
 
-  if ("codeAnalysis" in request) {
-    if (!isRecord(request.codeAnalysis)) {
-      throw invalidSettingsRequest();
-    }
-    const codeAnalysis: NonNullable<
-      UpdateAppSettingsRequest["codeAnalysis"]
-    > = {};
-    if ("enabled" in request.codeAnalysis) {
-      codeAnalysis.enabled = requireBoolean(
-        request.codeAnalysis.enabled
-      );
-    }
-    if ("defaultScope" in request.codeAnalysis) {
-      codeAnalysis.defaultScope = requireEnum(
-        request.codeAnalysis.defaultScope,
-        CODE_ANALYSIS_SCOPES
-      ) as CodeAnalysisScopeDto;
-    }
-    if ("staticFallback" in request.codeAnalysis) {
-      codeAnalysis.staticFallback = requireBoolean(
-        request.codeAnalysis.staticFallback
-      );
-    }
-    if ("mcp" in request.codeAnalysis) {
-      const mcp = request.codeAnalysis.mcp;
-      if (!isRecord(mcp)) {
-        throw invalidSettingsRequest();
-      }
-      const validated: NonNullable<
-        UpdateAppSettingsRequest["codeAnalysis"]
-      >["mcp"] = {};
-      if ("enabled" in mcp) {
-        validated.enabled = requireBoolean(mcp.enabled);
-      }
-      if ("allowSourceSnippets" in mcp) {
-        validated.allowSourceSnippets = requireBoolean(
-          mcp.allowSourceSnippets
-        );
-      }
-      if ("maxResponseKb" in mcp) {
-        validated.maxResponseKb = requireIntegerInRange(
-          mcp.maxResponseKb,
-          MIN_MCP_MAX_RESPONSE_KB,
-          MAX_MCP_MAX_RESPONSE_KB
-        );
-      }
-      if ("maxStaleAgeDays" in mcp) {
-        validated.maxStaleAgeDays = requireIntegerInRange(
-          mcp.maxStaleAgeDays,
-          MIN_MCP_MAX_STALE_AGE_DAYS,
-          MAX_MCP_MAX_STALE_AGE_DAYS
-        );
-      }
-      codeAnalysis.mcp = validated;
-    }
-    if ("autoRefresh" in request.codeAnalysis) {
-      const autoRefresh = request.codeAnalysis.autoRefresh;
-      if (!isRecord(autoRefresh)) {
-        throw invalidSettingsRequest();
-      }
-      const validated: NonNullable<
-        UpdateAppSettingsRequest["codeAnalysis"]
-      >["autoRefresh"] = {};
-      if ("enabled" in autoRefresh) {
-        validated.enabled = requireBoolean(autoRefresh.enabled);
-      }
-      if ("debounceMs" in autoRefresh) {
-        validated.debounceMs = requireIntegerInRange(
-          autoRefresh.debounceMs,
-          MIN_CODE_ANALYSIS_AUTO_REFRESH_DEBOUNCE_MS,
-          MAX_CODE_ANALYSIS_AUTO_REFRESH_DEBOUNCE_MS
-        );
-      }
-      if ("periodicEnabled" in autoRefresh) {
-        validated.periodicEnabled = requireBoolean(
-          autoRefresh.periodicEnabled
-        );
-      }
-      if ("periodicIntervalMinutes" in autoRefresh) {
-        validated.periodicIntervalMinutes =
-          requireIntegerInRange(
-            autoRefresh.periodicIntervalMinutes,
-            MIN_CODE_ANALYSIS_PERIODIC_REFRESH_MINUTES,
-            MAX_CODE_ANALYSIS_PERIODIC_REFRESH_MINUTES
-          );
-      }
-      codeAnalysis.autoRefresh = validated;
-    }
-    if ("maxFiles" in request.codeAnalysis) {
-      codeAnalysis.maxFiles = requireIntegerInRange(
-        request.codeAnalysis.maxFiles,
-        100,
-        50_000
-      );
-    }
-    if ("maxTotalSourceMb" in request.codeAnalysis) {
-      codeAnalysis.maxTotalSourceMb =
-        requireIntegerInRange(
-          request.codeAnalysis.maxTotalSourceMb,
-          MIN_CODE_ANALYSIS_TOTAL_SOURCE_MB,
-          MAX_CODE_ANALYSIS_TOTAL_SOURCE_MB
-        );
-    }
-    if ("maxGraphNodes" in request.codeAnalysis) {
-      codeAnalysis.maxGraphNodes = requireIntegerInRange(
-        request.codeAnalysis.maxGraphNodes,
-        MIN_CODE_ANALYSIS_GRAPH_NODES,
-        MAX_CODE_ANALYSIS_GRAPH_NODES
-      );
-    }
-    if ("maxGraphEdges" in request.codeAnalysis) {
-      codeAnalysis.maxGraphEdges = requireIntegerInRange(
-        request.codeAnalysis.maxGraphEdges,
-        MIN_CODE_ANALYSIS_GRAPH_EDGES,
-        MAX_CODE_ANALYSIS_GRAPH_EDGES
-      );
-    }
-    if ("maxRequestChains" in request.codeAnalysis) {
-      codeAnalysis.maxRequestChains =
-        requireIntegerInRange(
-          request.codeAnalysis.maxRequestChains,
-          MIN_CODE_ANALYSIS_REQUEST_CHAINS,
-          MAX_CODE_ANALYSIS_REQUEST_CHAINS
-        );
-    }
-    if ("maxDiagnostics" in request.codeAnalysis) {
-      codeAnalysis.maxDiagnostics = requireIntegerInRange(
-        request.codeAnalysis.maxDiagnostics,
-        MIN_CODE_ANALYSIS_DIAGNOSTICS,
-        MAX_CODE_ANALYSIS_DIAGNOSTICS
-      );
-    }
-    if ("maxFileSizeKb" in request.codeAnalysis) {
-      codeAnalysis.maxFileSizeKb = requireIntegerInRange(
-        request.codeAnalysis.maxFileSizeKb,
-        64,
-        4_096
-      );
-    }
-    if ("readConcurrency" in request.codeAnalysis) {
-      codeAnalysis.readConcurrency = requireIntegerInRange(
-        request.codeAnalysis.readConcurrency,
-        1,
-        4
-      );
-    }
-    if ("graphDepth" in request.codeAnalysis) {
-      codeAnalysis.graphDepth = requireIntegerInRange(
-        request.codeAnalysis.graphDepth,
-        1,
-        12
-      );
-    }
-    if ("lspTimeoutMs" in request.codeAnalysis) {
-      codeAnalysis.lspTimeoutMs = requireIntegerInRange(
-        request.codeAnalysis.lspTimeoutMs,
-        1_000,
-        60_000
-      );
-    }
-    if ("ignoreDirectories" in request.codeAnalysis) {
-      codeAnalysis.ignoreDirectories =
-        requireBoundedStringArray(
-          request.codeAnalysis.ignoreDirectories,
-          MAX_ANALYSIS_IGNORE_DIRECTORIES,
-          MAX_ANALYSIS_IGNORE_LENGTH
-        );
-    }
-    if ("typescript" in request.codeAnalysis) {
-      codeAnalysis.typescript =
-        validateLanguageServerSettingsPatch(
-          request.codeAnalysis.typescript
-        );
-    }
-    if ("java" in request.codeAnalysis) {
-      codeAnalysis.java =
-        validateLanguageServerSettingsPatch(
-          request.codeAnalysis.java
-        );
-    }
-    if ("vue" in request.codeAnalysis) {
-      codeAnalysis.vue =
-        validateLanguageServerSettingsPatch(
-          request.codeAnalysis.vue
-        );
-    }
-    if ("python" in request.codeAnalysis) {
-      codeAnalysis.python =
-        validateLanguageServerSettingsPatch(
-          request.codeAnalysis.python
-        );
-    }
-    if ("go" in request.codeAnalysis) {
-      codeAnalysis.go =
-        validateLanguageServerSettingsPatch(
-          request.codeAnalysis.go
-        );
-    }
-    if ("kotlin" in request.codeAnalysis) {
-      codeAnalysis.kotlin =
-        validateLanguageServerSettingsPatch(
-          request.codeAnalysis.kotlin
-        );
-    }
-    if ("csharp" in request.codeAnalysis) {
-      codeAnalysis.csharp =
-        validateLanguageServerSettingsPatch(
-          request.codeAnalysis.csharp
-        );
-    }
-    if ("rust" in request.codeAnalysis) {
-      codeAnalysis.rust =
-        validateLanguageServerSettingsPatch(
-          request.codeAnalysis.rust
-        );
-    }
-    result.codeAnalysis = codeAnalysis;
-  }
-
   if ("navigation" in request) {
     if (!isRecord(request.navigation)) {
       throw invalidSettingsRequest();
@@ -1968,146 +1499,6 @@ export function validateAcknowledgeApplicationUpdatePromptRequest(
     );
   }
   return { version };
-}
-
-export function validateStartCodeAnalysisRequest(
-  request: unknown
-): StartCodeAnalysisRequest {
-  if (!isRecord(request)) {
-    throw new GitError(
-      "INVALID_REQUEST",
-      "Starting code analysis requires a supported scope."
-    );
-  }
-  const scope = requireEnum(
-    request.scope,
-    CODE_ANALYSIS_SCOPES
-  ) as CodeAnalysisScopeDto;
-  return { scope };
-}
-
-export function validateRestoreCodeAnalysisSnapshotRequest(
-  request: unknown
-): RestoreCodeAnalysisSnapshotRequest {
-  if (!isRecord(request)) {
-    throw new GitError(
-      "INVALID_REQUEST",
-      "Restoring code analysis requires a supported scope."
-    );
-  }
-  const scope = requireEnum(
-    request.scope,
-    CODE_ANALYSIS_SCOPES
-  ) as CodeAnalysisScopeDto;
-  return { scope };
-}
-
-export function validateGetCodeAnalysisSnapshotRequest(
-  request: unknown
-): GetCodeAnalysisSnapshotRequest {
-  if (request === undefined) {
-    return { detail: "full" };
-  }
-  if (!isRecord(request)) {
-    throw new GitError(
-      "INVALID_REQUEST",
-      "Reading a code analysis snapshot requires a supported detail level."
-    );
-  }
-  const detail = request.detail;
-  if (
-    typeof detail !== "string" ||
-    !CODE_ANALYSIS_SNAPSHOT_DETAILS.has(detail)
-  ) {
-    throw new GitError(
-      "INVALID_REQUEST",
-      "Reading a code analysis snapshot requires a supported detail level."
-    );
-  }
-  const result: GetCodeAnalysisSnapshotRequest = {
-    detail: detail as GetCodeAnalysisSnapshotRequest["detail"]
-  };
-  for (const key of ["query", "focusNodeId", "inspectedNodeId"] as const) {
-    const value = request[key];
-    if (value === undefined) continue;
-    if (detail !== "nodes" || typeof value !== "string" ||
-      value.length > (key === "query" ? 256 : 4096)) {
-      throw new GitError("INVALID_REQUEST", "Invalid code node query.");
-    }
-    result[key] = value;
-  }
-  return result;
-}
-
-export function validateCancelCodeAnalysisRequest(
-  request: unknown
-): CancelCodeAnalysisRequest {
-  if (
-    !isRecord(request) ||
-    typeof request.analysisId !== "string"
-  ) {
-    throw new GitError(
-      "INVALID_REQUEST",
-      "Cancelling code analysis requires its task id."
-    );
-  }
-  return {
-    analysisId: validateOperationIdentifier(
-      request.analysisId,
-      "Code analysis"
-    )
-  };
-}
-
-export function validateReadCodeAnalysisFileRequest(
-  request: unknown
-): ReadCodeAnalysisFileRequest {
-  if (!isRecord(request)) {
-    throw new GitError(
-      "INVALID_REQUEST",
-      "Reading node source requires a code analysis node id."
-    );
-  }
-  const nodeId = requireBoundedString(
-    request.nodeId,
-    MAX_ANALYSIS_NODE_ID_LENGTH,
-    true
-  );
-  if (!nodeId) {
-    throw new GitError(
-      "INVALID_REQUEST",
-      "Reading node source requires a code analysis node id."
-    );
-  }
-  return { nodeId };
-}
-
-export function validateSetMcpRegistrationRequest(
-  request: unknown
-): SetMcpRegistrationRequest {
-  if (!isRecord(request)) {
-    throw invalidSettingsRequest();
-  }
-  return {
-    registered: requireBoolean(request.registered)
-  };
-}
-
-export function validateInstallLanguageServerRequest(
-  request: unknown
-): InstallLanguageServerRequest {
-  if (!isRecord(request)) {
-    throw new GitError(
-      "INVALID_REQUEST",
-      "Installing a Language Server requires a supported language."
-    );
-  }
-  return {
-    language: requireEnum(
-      request.language,
-      INSTALLABLE_LANGUAGE_SERVERS
-    ) as InstallableLanguageServerDto
-  };
 }
 
 export function validateTestAiConnectionRequest(
@@ -3762,122 +3153,6 @@ function validateOptionalBoolean(
     );
   }
   return value;
-}
-
-function validateLanguageServerSettingsPatch(
-  value: unknown
-): NonNullable<
-  NonNullable<
-    UpdateAppSettingsRequest["codeAnalysis"]
-  >["typescript"]
-> {
-  if (!isRecord(value)) {
-    throw invalidSettingsRequest();
-  }
-  const result: NonNullable<
-    NonNullable<
-      UpdateAppSettingsRequest["codeAnalysis"]
-    >["typescript"]
-  > = {};
-  if ("enabled" in value) {
-    result.enabled = requireBoolean(value.enabled);
-  }
-  if ("command" in value) {
-    result.command = requireBoundedString(
-      value.command,
-      MAX_LSP_COMMAND_LENGTH,
-      false
-    );
-    if (!result.command.trim()) {
-      throw invalidSettingsRequest();
-    }
-  }
-  if ("args" in value) {
-    result.args = requireBoundedStringArray(
-      value.args,
-      MAX_LSP_ARGUMENTS,
-      MAX_LSP_ARGUMENT_LENGTH
-    );
-  }
-  if ("maxDocuments" in value) {
-    result.maxDocuments = requireIntegerInRange(
-      value.maxDocuments,
-      MIN_LSP_DOCUMENTS,
-      MAX_LSP_DOCUMENTS
-    );
-  }
-  if ("maxSymbolsPerDocument" in value) {
-    result.maxSymbolsPerDocument =
-      requireIntegerInRange(
-        value.maxSymbolsPerDocument,
-        MIN_LSP_SYMBOLS_PER_DOCUMENT,
-        MAX_LSP_SYMBOLS_PER_DOCUMENT
-      );
-  }
-  if ("maxCallHierarchyRequests" in value) {
-    result.maxCallHierarchyRequests =
-      requireIntegerInRange(
-        value.maxCallHierarchyRequests,
-        MIN_LSP_REQUESTS,
-        MAX_LSP_REQUESTS
-      );
-  }
-  if ("maxTypeHierarchyRequests" in value) {
-    result.maxTypeHierarchyRequests =
-      requireIntegerInRange(
-        value.maxTypeHierarchyRequests,
-        MIN_LSP_REQUESTS,
-        MAX_LSP_REQUESTS
-      );
-  }
-  if ("maxReferenceRequests" in value) {
-    result.maxReferenceRequests = requireIntegerInRange(
-      value.maxReferenceRequests,
-      MIN_LSP_REQUESTS,
-      MAX_LSP_REQUESTS
-    );
-  }
-  if ("maxDocumentationRequests" in value) {
-    result.maxDocumentationRequests =
-      requireIntegerInRange(
-        value.maxDocumentationRequests,
-        MIN_LSP_REQUESTS,
-        MAX_LSP_REQUESTS
-      );
-  }
-  if ("maxReferencesPerSymbol" in value) {
-    result.maxReferencesPerSymbol =
-      requireIntegerInRange(
-        value.maxReferencesPerSymbol,
-        MIN_LSP_REFERENCES_PER_SYMBOL,
-        MAX_LSP_REFERENCES_PER_SYMBOL
-      );
-  }
-  return result;
-}
-
-function requireBoundedStringArray(
-  value: unknown,
-  maximumItems: number,
-  maximumItemLength: number
-): string[] {
-  if (
-    !Array.isArray(value) ||
-    value.length > maximumItems
-  ) {
-    throw invalidSettingsRequest();
-  }
-  return value.map((item) => {
-    const text = requireBoundedString(
-      item,
-      maximumItemLength,
-      false
-    );
-    if (!text.trim()) {
-      throw invalidSettingsRequest();
-    }
-    return text;
-  });
 }
 
 function validateOptionalCommandText(

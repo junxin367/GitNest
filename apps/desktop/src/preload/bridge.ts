@@ -2,7 +2,6 @@ import {
   IPC_CHANNELS,
   type ApplicationUpdateStateDto,
   type AppSettingsDto,
-  type CodeAnalysisStateDto,
   type GitNestBridge,
   type IpcInvoke,
   type RepositoryChangesProgressDto,
@@ -13,9 +12,6 @@ export function createGitNestBridge(
   invoke: IpcInvoke,
   subscribeWorkspaceState: (
     listener: (state: WorkspaceRuntimeStateDto) => void
-  ) => () => void = () => () => undefined,
-  subscribeCodeAnalysisState: (
-    listener: (state: CodeAnalysisStateDto) => void
   ) => () => void = () => () => undefined,
   subscribeAppSettings: (
     listener: (settings: AppSettingsDto) => void
@@ -70,41 +66,6 @@ export function createGitNestBridge(
       openReleasePage: () =>
         invoke(IPC_CHANNELS.updateOpenReleasePage),
       onStateChanged: subscribeApplicationUpdateState
-    },
-    codeAnalysis: {
-      getState: () =>
-        invoke(IPC_CHANNELS.codeAnalysisGetState),
-      start: (request) =>
-        invoke(IPC_CHANNELS.codeAnalysisStart, request),
-      restoreSnapshot: (request) =>
-        invoke(
-          IPC_CHANNELS.codeAnalysisRestoreSnapshot,
-          request
-        ),
-      cancel: (request) =>
-        invoke(IPC_CHANNELS.codeAnalysisCancel, request),
-      getSnapshot: (request) =>
-        request === undefined
-          ? invoke(IPC_CHANNELS.codeAnalysisGetSnapshot)
-          : invoke(
-              IPC_CHANNELS.codeAnalysisGetSnapshot,
-              request
-            ),
-      readFile: (request) =>
-        invoke(IPC_CHANNELS.codeAnalysisReadFile, request),
-      installLanguageServer: (request) =>
-        invoke(
-          IPC_CHANNELS.codeAnalysisInstallLanguageServer,
-          request
-        ),
-      onStateChanged: subscribeCodeAnalysisState,
-      getMcpRegistration: () =>
-        invoke(IPC_CHANNELS.codeAnalysisGetMcpRegistration),
-      setMcpRegistration: (request) =>
-        invoke(
-          IPC_CHANNELS.codeAnalysisSetMcpRegistration,
-          request
-        )
     },
     settings: {
       get: () => invoke(IPC_CHANNELS.settingsGet),

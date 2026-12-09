@@ -28,19 +28,12 @@ describe("repositoryTabForTargetSwitch", () => {
 describe("page loading layouts", () => {
   it.each([
     ["settings", "settings", "正在读取应用设置"],
-    ["analysis", "analysis", "正在读取代码分析"],
     ["operations", "list", "正在读取操作中心"],
     ["workspace", "overview", "正在读取 Workspace 概览"]
   ] as const)("matches the %s page before its module or data is ready", (view, layout, label) => {
     const markup = renderToStaticMarkup(createElement(AppPageLoadingFallback, { view }));
     expect(markup).toContain(`data-layout="${layout}"`);
     expect(markup).toContain(`aria-label="${label}"`);
-    if (view === "analysis") {
-      expect(markup.match(/analysis-skeleton-summary-card/g)).toHaveLength(5);
-      expect(markup).toContain("analysis-workbench");
-      expect(markup).toContain("analysis-graph-controls");
-      expect(markup).not.toContain("app-skeleton-columns");
-    }
   });
 
   it("uses the changes workspace and commit panel when switching repositories on the changes tab", () => {

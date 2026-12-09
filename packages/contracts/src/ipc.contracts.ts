@@ -1,20 +1,5 @@
 import { IPC_CHANNELS } from "./channels";
 import type {
-  CancelCodeAnalysisRequest,
-  CodeAnalysisAcceptedDto,
-  CodeAnalysisFileDto,
-  CodeAnalysisSnapshotDto,
-  CodeAnalysisStateDto,
-  GetCodeAnalysisSnapshotRequest,
-  InstallLanguageServerRequest,
-  LanguageServerInstallResultDto,
-  McpRegistrationStatusDto,
-  ReadCodeAnalysisFileRequest,
-  RestoreCodeAnalysisSnapshotRequest,
-  SetMcpRegistrationRequest,
-  StartCodeAnalysisRequest
-} from "./analysis.contracts";
-import type {
   GitEnvironmentDto,
   GitReadResult,
   RepositoryInspectionDto,
@@ -153,42 +138,6 @@ export interface IpcContractMap {
   [IPC_CHANNELS.updateOpenReleasePage]: IpcContract<
     [],
     ApplicationUpdateStateDto
-  >;
-  [IPC_CHANNELS.codeAnalysisGetState]: IpcContract<
-    [],
-    GitReadResult<CodeAnalysisStateDto>
-  >;
-  [IPC_CHANNELS.codeAnalysisStart]: IpcContract<
-    [request: StartCodeAnalysisRequest],
-    GitReadResult<CodeAnalysisAcceptedDto>
-  >;
-  [IPC_CHANNELS.codeAnalysisRestoreSnapshot]: IpcContract<
-    [request: RestoreCodeAnalysisSnapshotRequest],
-    GitReadResult<boolean>
-  >;
-  [IPC_CHANNELS.codeAnalysisCancel]: IpcContract<
-    [request: CancelCodeAnalysisRequest],
-    GitReadResult<void>
-  >;
-  [IPC_CHANNELS.codeAnalysisGetSnapshot]: IpcContract<
-    [request?: GetCodeAnalysisSnapshotRequest],
-    GitReadResult<CodeAnalysisSnapshotDto | null>
-  >;
-  [IPC_CHANNELS.codeAnalysisReadFile]: IpcContract<
-    [request: ReadCodeAnalysisFileRequest],
-    GitReadResult<CodeAnalysisFileDto>
-  >;
-  [IPC_CHANNELS.codeAnalysisInstallLanguageServer]: IpcContract<
-    [request: InstallLanguageServerRequest],
-    GitReadResult<LanguageServerInstallResultDto>
-  >;
-  [IPC_CHANNELS.codeAnalysisGetMcpRegistration]: IpcContract<
-    [],
-    GitReadResult<McpRegistrationStatusDto>
-  >;
-  [IPC_CHANNELS.codeAnalysisSetMcpRegistration]: IpcContract<
-    [request: SetMcpRegistrationRequest],
-    GitReadResult<McpRegistrationStatusDto>
   >;
   [IPC_CHANNELS.settingsGet]: IpcContract<
     [],

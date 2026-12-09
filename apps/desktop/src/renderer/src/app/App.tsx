@@ -84,8 +84,6 @@ import { DetailInspector } from "../widgets/detail-inspector/DetailInspector";
 import { RepositoryHeader } from "../widgets/repository-header/RepositoryHeader";
 import { StatusBar } from "../widgets/status-bar/StatusBar";
 import { WorkspaceSidebar } from "../widgets/workspace-sidebar/WorkspaceSidebar";
-import { AnalysisPageHost } from "./AnalysisPageHost";
-import { CodeAnalysisLoadingFallback } from "../pages/code-analysis/CodeAnalysisSkeleton";
 import {
   DEFAULT_DIFF_CONTEXT_LINES,
   DiffPanel,
@@ -93,11 +91,6 @@ import {
 } from "../widgets/diff-workspace/DiffPanel";
 import { repositoryDiffWorkspaceConfiguration } from "../widgets/diff-workspace/diffWorkspaceConfiguration";
 
-const CodeAnalysisPage = lazy(() =>
-  import("../pages/code-analysis/CodeAnalysisPage").then(
-    (module) => ({ default: module.CodeAnalysisPage })
-  )
-);
 const OperationCenterPage = lazy(() =>
   import("../pages/operations/OperationCenterPage").then(
     (module) => ({ default: module.OperationCenterPage })
@@ -287,7 +280,6 @@ export function App() {
       appSettings.settings.general.defaultTerminalKind
     );
   const fullPageView =
-    view === "analysis" ||
     view === "operations" ||
     view === "settings";
   const inspectorVisible =
@@ -677,7 +669,6 @@ export function App() {
       );
     }
     if (
-      nextView === "analysis" ||
       nextView === "operations" ||
       nextView === "settings"
     ) {
@@ -920,24 +911,6 @@ export function App() {
               id="main-content"
               tabIndex={-1}
             >
-              <AnalysisPageHost active={view === "analysis"} workspace={workspace.workspace}>
-                <Suspense fallback={
-                  <AppPageLoadingFallback
-                    view="analysis"
-                    repositoryTab={repositoryTab}
-                    workspaceTab={workspaceTab}
-                    commitPanelHeight={appSettings.settings.diff.commitPanelHeight}
-                  />
-                }>
-                  <CodeAnalysisPage
-                    onOpenSettings={() => navigate("settings", "analysis")}
-                    onReloadSettings={appSettings.reload}
-                    settings={appSettings.settings}
-                    snapshots={workspace.snapshots}
-                    workspace={workspace.workspace}
-                  />
-                </Suspense>
-              </AnalysisPageHost>
               <Suspense fallback={
                 <AppPageLoadingFallback
                   view={view}
@@ -1017,7 +990,7 @@ export function App() {
                       workspace.syncCurrentWorkspace
                     }
                   />
-                ) : view === "analysis" ? null : view === "operations" ? (
+                ) : view === "operations" ? (
                   <OperationCenterPage
                     commands={repositoryCommands}
                     loading={workspace.operation === "loading"}
@@ -1381,9 +1354,6 @@ export function AppPageLoadingFallback({
   workspaceTab?: WorkspaceTab;
   commitPanelHeight?: number;
 }) {
-  if (view === "analysis") {
-    return <CodeAnalysisLoadingFallback />;
-  }
   if (view === "repository" && repositoryTab === "changes") {
     return (
       <div className="changes-page">
@@ -1409,7 +1379,6 @@ export function AppPageLoadingFallback({
       ? "正在读取提交历史" : repositoryTab === "branches"
         ? "正在读取分支" : repositoryTab === "worktrees"
           ? "正在读取 Worktree" : "正在读取仓库概览",
-    analysis: "正在读取代码分析",
     operations: "正在读取操作中心",
     settings: "正在读取应用设置"
   }[view];
