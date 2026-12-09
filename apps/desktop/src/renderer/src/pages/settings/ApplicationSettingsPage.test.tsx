@@ -1140,6 +1140,96 @@ describe("ApplicationSettingsPage", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("syncs theme polarity for light/dark presets and clears overrides for default presets", async () => {
+    vi.stubGlobal("React", React);
+    const container = document.createElement("div");
+    document.body.append(container);
+    const root = createRoot(container);
+    const controller = settingsController();
+
+    try {
+      await act(async () => {
+        root.render(
+          <ApplicationSettingsPage
+            appSettings={controller}
+            gitEnvironment={null}
+            initialSection="appearance"
+            terminalProfiles={[]}
+          />
+        );
+      });
+
+      const presetButtons = () =>
+        Array.from(
+          container.querySelectorAll<HTMLButtonElement>(
+            ".settings-theme-preset"
+          )
+        );
+      const findPreset = (name: string) =>
+        presetButtons().find((button) =>
+          button.textContent?.includes(name)
+        );
+
+      expect(findPreset("默认深色")?.classList.contains("active")).toBe(
+        true
+      );
+      expect(findPreset("默认浅色")?.classList.contains("active")).toBe(
+        false
+      );
+
+      await act(async () => {
+        findPreset("Solarized Light")?.click();
+      });
+      expect(controller.update).toHaveBeenLastCalledWith({
+        appearance: {
+          theme: "light",
+          uiColor: "#268bd2",
+          backgroundColor: "#fdf6e3"
+        }
+      });
+
+      await act(async () => {
+        findPreset("默认浅色")?.click();
+      });
+      expect(controller.update).toHaveBeenLastCalledWith({
+        appearance: {
+          theme: "light",
+          uiColor: null,
+          backgroundColor: null
+        }
+      });
+
+      await act(async () => {
+        findPreset("默认深色")?.click();
+      });
+      expect(controller.update).toHaveBeenLastCalledWith({
+        appearance: {
+          theme: "dark",
+          uiColor: null,
+          backgroundColor: null
+        }
+      });
+
+      const bgInput =
+        container.querySelector<HTMLInputElement>("#settings-bg-color");
+      await act(async () => {
+        setNativeInputValue(bgInput, "#ffffff");
+        bgInput?.dispatchEvent(new Event("input", { bubbles: true }));
+        bgInput?.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(controller.update).toHaveBeenLastCalledWith({
+        appearance: {
+          theme: "light",
+          backgroundColor: "#ffffff"
+        }
+      });
+    } finally {
+      act(() => root.unmount());
+      container.remove();
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 function setNativeInputValue(

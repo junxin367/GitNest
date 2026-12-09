@@ -3,8 +3,8 @@
   --gn-button-padding: 0 var(--space-4);
   --gn-button-icon-size: var(--icon-small);
   --gn-button-background: var(--surface-2);
-  --gn-button-primary-color: var(--blue);
-  --gn-button-primary-foreground: #fff;
+  --gn-button-primary-color: var(--color-primary-fill);
+  --gn-button-primary-foreground: var(--color-on-primary-fill);
   position: relative;
   display: inline-flex;
   flex: 0 0 auto;
@@ -111,7 +111,7 @@
   background: color-mix(
     in srgb,
     var(--gn-button-background) 88%,
-    white
+    var(--color-interactive-mix)
   );
 }
 

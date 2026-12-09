@@ -13,6 +13,13 @@ import type {
 } from "@gitnest/contracts";
 
 import type { AppSettingsController } from "../../features/settings/useAppSettings";
+import {
+  DEFAULT_DARK_APPEARANCE,
+  DEFAULT_LIGHT_APPEARANCE,
+  THEME_PRESETS,
+  isLightColor,
+  isThemePresetActive
+} from "../../features/settings/themeColors";
 import { Button } from "../../shared/ui/Button";
 import { Icon, type IconName } from "../../shared/ui/Icon";
 import { Input } from "../../shared/ui/Input";
@@ -21,21 +28,6 @@ import { SkeletonBoundary } from "../../shared/ui/Skeleton";
 import { Textarea } from "../../shared/ui/Textarea";
 import { Toast, ToastViewport } from "../../shared/ui/Toast";
 import { SettingsPage as AccountAuthSettings } from "./SettingsPage";
-
-const THEME_PRESETS = [
-  { id: "default-dark", name: "默认深色", accent: "#36c7b5", background: "#0d131b", text: "#e8eef6" },
-  { id: "default-light", name: "默认浅色", accent: "#06736a", background: "#f2f5f8", text: "#1b2733" },
-  { id: "tokyo-night", name: "Tokyo Night", accent: "#7aa2f7", background: "#1a1b26", text: "#c0caf5" },
-  { id: "catppuccin", name: "Catppuccin", accent: "#cba6f7", background: "#1e1e2e", text: "#cdd6f4" },
-  { id: "nord", name: "Nord", accent: "#88c0d0", background: "#2e3440", text: "#eceff4" },
-  { id: "dracula", name: "Dracula", accent: "#bd93f9", background: "#282a36", text: "#f8f8f2" },
-  { id: "gruvbox", name: "Gruvbox", accent: "#fabd2f", background: "#282828", text: "#ebdbb2" },
-  { id: "solarized-light", name: "Solarized Light", accent: "#268bd2", background: "#fdf6e3", text: "#657b83" },
-  { id: "monokai", name: "Monokai", accent: "#a6e22e", background: "#272822", text: "#f8f8f2" },
-  { id: "one-dark", name: "One Dark", accent: "#61afef", background: "#282c34", text: "#abb2bf" },
-  { id: "github-light", name: "GitHub Light", accent: "#0969da", background: "#ffffff", text: "#1f2328" },
-  { id: "rose-pine", name: "Rosé Pine", accent: "#c4a7e7", background: "#191724", text: "#e0def4" }
-] as const;
 
 export type ApplicationSettingsSection =
   | "general"
@@ -933,8 +925,10 @@ export const ApplicationSettingsPage = memo(function ApplicationSettingsPage({
                     {THEME_PRESETS.map((preset) => (
                       <button
                         className={`settings-theme-preset${
-                          appSettings.settings.appearance.uiColor === preset.accent &&
-                          appSettings.settings.appearance.backgroundColor === preset.background
+                          isThemePresetActive(
+                            preset,
+                            appSettings.settings.appearance
+                          )
                             ? " active"
                             : ""
                         }`}
@@ -942,8 +936,11 @@ export const ApplicationSettingsPage = memo(function ApplicationSettingsPage({
                         onClick={() =>
                           void appSettings.update({
                             appearance: {
-                              uiColor: preset.accent,
-                              backgroundColor: preset.background
+                              theme: preset.mode,
+                              uiColor: preset.isDefault ? null : preset.accent,
+                              backgroundColor: preset.isDefault
+                                ? null
+                                : preset.background
                             }
                           })
                         }
@@ -996,8 +993,8 @@ export const ApplicationSettingsPage = memo(function ApplicationSettingsPage({
                           appSettings.settings.appearance.uiColor ??
                           (appSettings.settings.appearance.theme ===
                           "light"
-                            ? "#06736a"
-                            : "#36c7b5")
+                            ? DEFAULT_LIGHT_APPEARANCE.accent
+                            : DEFAULT_DARK_APPEARANCE.accent)
                         }
                       />
                       <code>
@@ -1028,20 +1025,24 @@ export const ApplicationSettingsPage = memo(function ApplicationSettingsPage({
                         aria-label="选择背景颜色"
                         className="settings-color-input"
                         id="settings-bg-color"
-                        onChange={(event) =>
+                        onChange={(event) => {
+                          const nextBackground = event.currentTarget.value;
                           void appSettings.update({
                             appearance: {
-                              backgroundColor: event.currentTarget.value
+                              theme: isLightColor(nextBackground)
+                                ? "light"
+                                : "dark",
+                              backgroundColor: nextBackground
                             }
-                          })
-                        }
+                          });
+                        }}
                         type="color"
                         value={
                           appSettings.settings.appearance.backgroundColor ??
                           (appSettings.settings.appearance.theme ===
                           "light"
-                            ? "#f2f5f8"
-                            : "#0d131b")
+                            ? DEFAULT_LIGHT_APPEARANCE.background
+                            : DEFAULT_DARK_APPEARANCE.background)
                         }
                       />
                       <code>

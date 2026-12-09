@@ -924,25 +924,25 @@ describe("renderer design-system guardrails", () => {
 
   it("uses the shared editor palette for neutral Diff rows", () => {
     expect(designTokensCss).toContain(
-      "--color-code-bg: #1f1f1f;"
+      "--color-code-bg: #0e151f;"
     );
     expect(designTokensCss).toContain(
-      "--color-code-keyword: #c586c0;"
+      "--color-code-keyword: #c692e0;"
     );
     expect(designTokensCss).toContain(
-      "--color-code-type: #4ec9b0;"
+      "--color-code-type: #56c7b4;"
     );
     expect(designTokensCss).toContain(
-      "--color-code-function: #dcdcaa;"
+      "--color-code-function: #e2cf8d;"
     );
     expect(designTokensCss).toContain(
-      "--color-code-property: #9cdcfe;"
+      "--color-code-property: #8bc9f5;"
     );
     expect(designTokensCss).toContain(
-      "--color-code-string: #ce9178;"
+      "--color-code-string: #d89a7f;"
     );
     expect(designTokensCss).toContain(
-      "--color-code-comment: #6a9955;"
+      "--color-code-comment: #6d9d6c;"
     );
     expect(prototypeDiffPanelSource).toContain(
       "function tokenizeSourceLines("
@@ -961,7 +961,14 @@ describe("renderer design-system guardrails", () => {
     );
   });
 
-  it("lightens shared button backgrounds by 12% without changing hover text or borders", () => {
+  it("mixes shared button hover backgrounds by 12% using theme polarity without changing text or borders", () => {
+    expect(designTokensCss).toContain(
+      "--color-interactive-mix: #ffffff;"
+    );
+    expect(designTokensCss).toContain(
+      "--color-interactive-mix: #0f172a;"
+    );
+
     for (const buttonCss of [
       sharedButtonCss,
       prototypeButtonCss
@@ -992,24 +999,38 @@ describe("renderer design-system guardrails", () => {
       expect(hoverRule).toContain(
         "var(--gn-button-background) 88%"
       );
-      expect(hoverRule).toContain("white");
+      expect(hoverRule).toContain(
+        buttonCss === sharedButtonCss
+          ? "var(--color-interactive-mix)"
+          : "white"
+      );
       expect(hoverRule).not.toMatch(/(?:^|\n)\s*color:/);
       expect(hoverRule).not.toContain("border-color:");
     }
   });
 
-  it("keeps primary button text white in every theme", () => {
-    for (const buttonCss of [
-      sharedButtonCss,
-      prototypeButtonCss
-    ]) {
-      expect(buttonCss).toContain(
-        "--gn-button-primary-foreground: #fff;"
-      );
-      expect(buttonCss).not.toMatch(
-        /--gn-button-primary-foreground:\s*(?:var\(--on-accent\)|#071411)/
-      );
-    }
+  it("binds shared primary buttons to accessible theme primary fill tokens", () => {
+    expect(designTokensCss).toContain(
+      "--color-primary-fill: #2ec4b6;"
+    );
+    expect(designTokensCss).toContain(
+      "--color-on-primary-fill: #061917;"
+    );
+    expect(designTokensCss).toContain(
+      "--color-primary-fill: #06736a;"
+    );
+    expect(designTokensCss).toContain(
+      "--color-on-primary-fill: #ffffff;"
+    );
+    expect(sharedButtonCss).toContain(
+      "--gn-button-primary-color: var(--color-primary-fill);"
+    );
+    expect(sharedButtonCss).toContain(
+      "--gn-button-primary-foreground: var(--color-on-primary-fill);"
+    );
+    expect(prototypeButtonCss).toContain(
+      "--gn-button-primary-foreground: #fff;"
+    );
   });
 
   it("keeps repository history actions on one responsive row", () => {

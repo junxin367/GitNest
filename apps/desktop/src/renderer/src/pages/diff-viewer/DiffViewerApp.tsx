@@ -30,6 +30,7 @@ import { FileHistoryDialog } from "../../features/file-history/FileHistoryDialog
 import { RepositoryIgnoreDialog, type RepositoryIgnoreSelection } from "../../features/repository-ignore/RepositoryIgnoreDialog";
 import { useAppSettings } from "../../features/settings/useAppSettings";
 import { resolveRepositoryFileBrowsing } from "../../features/settings/settingsRuntime";
+import { applyAppearanceTheme } from "../../features/settings/themeColors";
 import { useWindowMaximized } from "../../shared/lib/useWindowMaximized";
 import {
   buildDiffViewerFiles,
@@ -292,9 +293,15 @@ function DiffViewer({
   );
 
   useEffect(() => {
-    document.documentElement.dataset.theme =
-      appSettings.settings.appearance.theme;
-  }, [appSettings.settings.appearance.theme]);
+    applyAppearanceTheme(
+      document.documentElement,
+      appSettings.settings.appearance
+    );
+  }, [
+    appSettings.settings.appearance.theme,
+    appSettings.settings.appearance.uiColor,
+    appSettings.settings.appearance.backgroundColor
+  ]);
 
   useEffect(() => {
     document.title = selectedFile

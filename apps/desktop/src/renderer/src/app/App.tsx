@@ -68,6 +68,11 @@ import {
   resolveDefaultTerminalProfile,
   resolveStartupNavigation
 } from "../features/settings/settingsRuntime";
+import {
+  applyAppearanceTheme,
+  isLightColor,
+  resolveEffectiveTheme
+} from "../features/settings/themeColors";
 import { RepositoryPage } from "../pages/repository/RepositoryPage";
 import type {
   ApplicationSettingsSection
@@ -141,6 +146,9 @@ export function App() {
   const theme = appSettings.settings.appearance.theme;
   const uiColor = appSettings.settings.appearance.uiColor;
   const backgroundColor = appSettings.settings.appearance.backgroundColor;
+  const effectiveTheme = resolveEffectiveTheme(
+    appSettings.settings.appearance
+  );
   const workspace = useWorkspace();
   const workspaceChangedFiles = useWorkspaceChangedFiles(
     workspace.workspace,
@@ -290,17 +298,29 @@ export function App() {
     sidebarCollapsed || fullPageView;
   const startupNavigationApplied = useRef(false);
   const startupFetchAttempted = useRef(false);
-  const toggleTheme = () =>
-    appSettings.update(
+  const toggleTheme = () => {
+    const nextTheme = effectiveTheme === "dark" ? "light" : "dark";
+    const clearConflictingBackground =
+      Boolean(backgroundColor) &&
+      isLightColor(backgroundColor!) !== (nextTheme === "light");
+    return appSettings.update(
       {
         appearance: {
-          theme: theme === "dark" ? "light" : "dark"
+          theme: nextTheme,
+          ...(clearConflictingBackground
+            ? { backgroundColor: null }
+            : {})
         }
       },
       { silent: true }
     );
+  };
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
+    applyAppearanceTheme(document.documentElement, {
+      theme,
+      uiColor,
+      backgroundColor
+    });
     document
       .querySelector('meta[name="theme-color"]')
       ?.setAttribute(
@@ -309,107 +329,7 @@ export function App() {
           .getPropertyValue("--titlebar")
           .trim()
       );
-  }, [theme]);
-
-  useEffect(() => {
-    const root = document.documentElement;
-    const customProperties = [
-      "--color-primary",
-      "--color-primary-strong",
-      "--color-primary-soft",
-      "--color-on-primary",
-      "--color-focus"
-    ];
-    if (!uiColor) {
-      for (const property of customProperties) {
-        root.style.removeProperty(property);
-      }
-      return;
-    }
-    root.style.setProperty("--color-primary", uiColor);
-    root.style.setProperty(
-      "--color-primary-strong",
-      "color-mix(in srgb, var(--color-primary) 82%, #000)"
-    );
-    root.style.setProperty(
-      "--color-primary-soft",
-      "color-mix(in srgb, var(--color-primary) 14%, transparent)"
-    );
-    root.style.setProperty(
-      "--color-on-primary",
-      readableTextColor(uiColor)
-    );
-    root.style.setProperty(
-      "--color-focus",
-      "color-mix(in srgb, var(--color-primary) 72%, #fff)"
-    );
-  }, [uiColor]);
-
-  useEffect(() => {
-    const root = document.documentElement;
-    const bgProperties = [
-      "--color-bg-page",
-      "--color-bg-surface",
-      "--color-bg-subtle",
-      "--color-bg-muted",
-      "--color-bg-hover",
-      "--color-border",
-      "--color-border-subtle",
-      "--color-code-bg",
-      "--titlebar",
-      "--rail",
-      "--sidebar",
-      "--scrollbar"
-    ];
-    if (!backgroundColor) {
-      for (const property of bgProperties) {
-        root.style.removeProperty(property);
-      }
-      return;
-    }
-    root.style.setProperty("--color-bg-page", backgroundColor);
-    root.style.setProperty(
-      "--color-bg-surface",
-      `color-mix(in srgb, ${backgroundColor}, #ffffff 5%)`
-    );
-    root.style.setProperty(
-      "--color-bg-subtle",
-      `color-mix(in srgb, ${backgroundColor}, #ffffff 9%)`
-    );
-    root.style.setProperty(
-      "--color-bg-muted",
-      `color-mix(in srgb, ${backgroundColor}, #ffffff 13%)`
-    );
-    root.style.setProperty(
-      "--color-bg-hover",
-      `color-mix(in srgb, ${backgroundColor}, #ffffff 17%)`
-    );
-    root.style.setProperty(
-      "--color-border",
-      `color-mix(in srgb, ${backgroundColor}, #ffffff 24%)`
-    );
-    root.style.setProperty(
-      "--color-border-subtle",
-      `color-mix(in srgb, ${backgroundColor}, #ffffff 11%)`
-    );
-    root.style.setProperty("--color-code-bg", backgroundColor);
-    root.style.setProperty(
-      "--titlebar",
-      `color-mix(in srgb, ${backgroundColor}, #000000 12%)`
-    );
-    root.style.setProperty(
-      "--rail",
-      `color-mix(in srgb, ${backgroundColor}, #000000 10%)`
-    );
-    root.style.setProperty(
-      "--sidebar",
-      `color-mix(in srgb, ${backgroundColor}, #000000 8%)`
-    );
-    root.style.setProperty(
-      "--scrollbar",
-      `color-mix(in srgb, ${backgroundColor}, #ffffff 24%)`
-    );
-  }, [backgroundColor]);
+  }, [theme, uiColor, backgroundColor]);
 
   useEffect(() => {
     if (view !== "repository") {
@@ -755,7 +675,7 @@ export function App() {
                 ? "正在检测外部终端"
                 : "未检测到支持的外部终端"
           }
-          theme={theme}
+          theme={effectiveTheme}
           onNavigate={navigate}
           onOpenSearch={() => setGlobalSearchOpen(true)}
           onOpenTerminal={() => {
@@ -1332,15 +1252,6 @@ function clampCommitDetailWidth(width: number): number {
       Math.max(MIN_DIFF_COMMIT_DETAIL_WIDTH, width)
     )
   );
-}
-
-function readableTextColor(hex: string): string {
-  const red = Number.parseInt(hex.slice(1, 3), 16);
-  const green = Number.parseInt(hex.slice(3, 5), 16);
-  const blue = Number.parseInt(hex.slice(5, 7), 16);
-  const luminance =
-    (0.299 * red + 0.587 * green + 0.114 * blue) / 255;
-  return luminance > 0.62 ? "#071411" : "#ffffff";
 }
 
 export function AppPageLoadingFallback({

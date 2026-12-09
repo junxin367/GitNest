@@ -33,7 +33,7 @@ export function createWindowOptions(
     show: false,
     frame: false,
     autoHideMenuBar: true,
-    backgroundColor: "#0d131b",
+    backgroundColor: "#111924",
     webPreferences: {
       preload: preloadPath,
       contextIsolation: true,
