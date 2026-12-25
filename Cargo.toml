@@ -1,0 +1,46 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/gitnest-core",
+    "crates/gitnest-git",
+    "crates/gitnest-storage",
+    "crates/gitnest-runtime",
+    "crates/gitnest-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+gitnest-core = { path = "crates/gitnest-core" }
+gitnest-git = { path = "crates/gitnest-git" }
+gitnest-storage = { path = "crates/gitnest-storage" }
+gitnest-runtime = { path = "crates/gitnest-runtime" }
+
+gpui-kit = { version = "1.1.0", features = ["syntect"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "process", "sync", "time", "fs", "io-util", "macros"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+thiserror = "2.0"
+uuid = { version = "1.15", features = ["v4", "serde"] }
+dirs = "6.0"
+rfd = "0.17.2"
+notify = "9.0.1"
+notify-debouncer-mini = "0.8.0"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+opt-level = 3

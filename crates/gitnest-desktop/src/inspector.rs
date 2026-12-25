@@ -1,0 +1,1224 @@
+use crate::app::{
+    ActiveMainSurface, CommitInspectorView, GitNestApp, OperationFilterTab, RepoWorkbenchTab,
+    SettingsSection,
+};
+use crate::dialogs::HistoryOpDialogKind;
+use crate::icons::{icon_branch, icon_commit, icon_operations, icon_refresh, icon_repository, icon_terminal};
+use crate::theme::GitNestPalette;
+use crate::ui_primitives::{
+    CARD_NESTING_PAD, CONTROL_H_COMPACT, empty_state_block, flat_bordered_button,
+    flat_icon_button, metric_card, style_rect_button, win_display_path,
+};
+use gitnest_core::{
+    CommitDetail, CommitFileStat, GitNestCommand, OperationState, RepositoryTarget,
+    WorkspaceOperation,
+};
+use gpui_kit::component::{
+    Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    input::Input,
+    notification::NotificationType,
+    progress::Progress,
+    scroll::ScrollableElement as _,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+impl GitNestApp {
+    /// 对齐原版 `DetailInspector.tsx`：右侧 320px 可折叠详情面板
+    pub fn render_detail_inspector(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = GitNestPalette::from_cx(cx);
+        let show_commit = self.surface == ActiveMainSurface::RepositoryWorkbench
+            && self.repo_tab == RepoWorkbenchTab::History
+            && self.history_detail_open
+            && self.selected_commit_detail.is_some();
+
+        let body = if show_commit {
+            if let Some(detail) = self.selected_commit_detail.clone() {
+                self.render_commit_detail_inspector_body(detail, p, cx)
+                    .into_any_element()
+            } else {
+                self.render_default_inspector_body(p, cx).into_any_element()
+            }
+        } else {
+            self.render_default_inspector_body(p, cx).into_any_element()
+        };
+
+        div()
+            .id("detail-inspector-panel")
+            .w(px(320.))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(p.surface)
+            .border_l_1()
+            .border_color(p.border)
+            .child(body)
+    }
+
+    fn render_commit_detail_inspector_body(
+        &self,
+        detail: CommitDetail,
+        p: GitNestPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let view = self.inspector_commit_view;
+        let files_count = detail.files.len();
+        let target_opt = self.current_target();
+        let chash = detail.summary.hash.clone();
+        let first_file = detail.files.first().map(|f| f.path.clone());
+        let (tot_add, tot_del) = (detail.total_additions, detail.total_deletions);
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(
+                div()
+                    .h(px(40.))
+                    .px_3()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1p5()
+                    .border_b_1()
+                    .border_color(p.border_soft)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(div().text_color(p.accent).child(icon_commit().xsmall()))
+                            .child(
+                                div()
+                                    .id("insp-bc-details")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(if view == CommitInspectorView::Details { p.accent_soft } else { transparent_black() })
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(if view == CommitInspectorView::Details { p.text } else { p.muted })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.inspector_commit_view = CommitInspectorView::Details;
+                                        this.commit_drawer_file = None;
+                                        cx.notify();
+                                    }))
+                                    .child("提交详情"),
+                            )
+                            .child(div().text_xs().text_color(p.muted).child("›"))
+                            .child(
+                                div()
+                                    .id("insp-bc-files")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .bg(if view == CommitInspectorView::Files { p.accent_soft } else { transparent_black() })
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(if view == CommitInspectorView::Files { p.text } else { p.muted })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if files_count == 0 {
+                                            return;
+                                        }
+                                        this.inspector_commit_view = CommitInspectorView::Files;
+                                        if this.commit_drawer_file.is_none()
+                                            && let (Some(t), Some(fp)) = (&target_opt, &first_file)
+                                        {
+                                            this.open_commit_diff_drawer(
+                                                t.clone(),
+                                                chash.clone(),
+                                                fp.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("变更文件")
+                                    .child(inspector_pill(format!("{files_count}"), p.surface_3, p.text_soft)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .when(view == CommitInspectorView::Files, |el| {
+                                el.child(
+                                    div()
+                                        .font_family("Cascadia Code")
+                                        .text_xs()
+                                        .flex()
+                                        .gap_1()
+                                        .child(div().text_color(p.green).child(format!("+{tot_add}")))
+                                        .child(div().text_color(p.red).child(format!("-{tot_del}"))),
+                                )
+                            })
+                            .child(
+                                flat_icon_button("insp-close-commit", CONTROL_H_COMPACT, false, cx)
+                                    .icon(IconName::Close)
+                                    .tooltip("折叠提交详情面板")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.commit_drawer_file = None;
+                                        this.history_detail_open = false;
+                                        this.inspector_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("insp-commit-scroll")
+                    .flex_1()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(if view == CommitInspectorView::Details {
+                        self.render_commit_inspector_details(&detail, p, cx)
+                            .into_any_element()
+                    } else {
+                        self.render_commit_inspector_files(
+                            &detail.summary.hash,
+                            detail.files,
+                            p,
+                            cx,
+                        )
+                        .into_any_element()
+                    }),
+            )
+    }
+
+    fn render_commit_inspector_details(
+        &self,
+        detail: &CommitDetail,
+        p: GitNestPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let target_opt = self.current_target();
+        let is_stash = detail.summary.is_stash;
+        let is_merge = detail.summary.parent_hashes.len() > 1;
+        let replay_disabled = target_opt.is_none() || is_stash || is_merge;
+        let branch_disabled = target_opt.is_none() || is_stash;
+        let hash_copy = detail.summary.hash.clone();
+        let hash_cp = detail.summary.hash.clone();
+        let hash_rv = detail.summary.hash.clone();
+        let hash_br = detail.summary.hash.clone();
+        let t_cp = target_opt.clone();
+        let t_rv = target_opt.clone();
+        let t_br = target_opt;
+        let refs_text = if detail.summary.refs.is_empty() {
+            "—".to_string()
+        } else {
+            detail.summary.refs.join(", ")
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(p.border_soft)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(p.text)
+                            .child(detail.summary.subject.clone()),
+                    )
+                    .child(
+                        div().flex().items_center().gap_2().text_xs().children([
+                            inspector_pill(
+                                format!("+{}", detail.total_additions),
+                                p.green_soft,
+                                p.green,
+                            ),
+                            inspector_pill(
+                                format!("-{}", detail.total_deletions),
+                                p.red_soft,
+                                p.red,
+                            ),
+                        ]),
+                    )
+                    .when(!detail.summary.refs.is_empty(), |box_el| {
+                        box_el.child(
+                            div().flex().flex_wrap().gap_1().children(
+                                detail
+                                    .summary
+                                    .refs
+                                    .iter()
+                                    .take(6)
+                                    .map(|r| inspector_pill(r.clone(), p.accent_soft, p.accent)),
+                            ),
+                        )
+                    })
+                    .when(!detail.body.trim().is_empty(), |box_el| {
+                        box_el.child(
+                            div()
+                                .pt_1()
+                                .text_xs()
+                                .text_color(p.text_soft)
+                                .child(detail.body.trim().to_string()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(p.border_soft)
+                    .child(inspector_section_title("提交信息", None, p))
+                    .child(inspector_kv_row("Commit", detail.summary.hash.clone(), p))
+                    .child(inspector_kv_row("分支", refs_text, p))
+                    .child(inspector_kv_row("作者", detail.summary.author_name.clone(), p))
+                    .child(inspector_kv_row(
+                        "提交时间",
+                        short_timestamp(&detail.committed_at),
+                        p,
+                    ))
+                    .child(inspector_kv_row(
+                        "作者时间",
+                        short_timestamp(&detail.summary.authored_at),
+                        p,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(inspector_section_title("快捷操作", None, p))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(
+                                flat_bordered_button(
+                                    "insp-act-copy",
+                                    CONTROL_H_COMPACT,
+                                    true,
+                                    1200.0,
+                                    cx,
+                                )
+                                .icon(IconName::Copy)
+                                .label("复制 ID")
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        hash_copy.clone(),
+                                    ));
+                                    window.push_notification(
+                                        (NotificationType::Success, "Commit ID 已复制"),
+                                        cx,
+                                    );
+                                })),
+                            )
+                            .child(
+                                flat_bordered_button(
+                                    "insp-act-branch",
+                                    CONTROL_H_COMPACT,
+                                    true,
+                                    1200.0,
+                                    cx,
+                                )
+                                .disabled(branch_disabled)
+                                .tooltip(if branch_disabled {
+                                    "请先选择有效的仓库目标"
+                                } else {
+                                    "从当前提交创建新分支"
+                                })
+                                .icon(icon_branch().xsmall())
+                                .label("创建分支")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(t) = &t_br {
+                                        this.open_create_branch_dialog(
+                                            t.clone(),
+                                            Some(hash_br.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                            )
+                            .child(
+                                flat_bordered_button(
+                                    "insp-act-cp",
+                                    CONTROL_H_COMPACT,
+                                    true,
+                                    1200.0,
+                                    cx,
+                                )
+                                .disabled(replay_disabled)
+                                .tooltip(if replay_disabled {
+                                    "当前仓库无有效提交或正处于受限工作流"
+                                } else {
+                                    "将此提交拣选到当前分支"
+                                })
+                                .icon(icon_commit().xsmall())
+                                .label("拣选提交")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(t) = &t_cp {
+                                        this.open_history_operation_dialog(
+                                            HistoryOpDialogKind::CherryPick,
+                                            t.clone(),
+                                            hash_cp.clone(),
+                                            is_merge,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                })),
+                            )
+                            .child(
+                                flat_bordered_button(
+                                    "insp-act-revert",
+                                    CONTROL_H_COMPACT,
+                                    true,
+                                    1200.0,
+                                    cx,
+                                )
+                                .disabled(replay_disabled)
+                                .tooltip(if replay_disabled {
+                                    "当前仓库无有效提交或正处于受限工作流"
+                                } else {
+                                    "创建一个反向提交以还原此变更"
+                                })
+                                .icon(IconName::Undo)
+                                .label("还原此提交")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(t) = &t_rv {
+                                        this.request_command_with_preflight(
+                                            GitNestCommand::RevertCommit {
+                                                target: t.clone(),
+                                                commit_hash: hash_rv.clone(),
+                                                no_commit: false,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                        }
+                                    })),
+                            ),
+                    )
+                    .when(is_merge, |box_el| {
+                        box_el.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("合并提交暂不支持直接拣选或还原。"),
+                        )
+                    }),
+            )
+    }
+
+    fn render_default_inspector_body(
+        &self,
+        p: GitNestPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(
+                div()
+                    .h(px(42.))
+                    .px_3()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(p.border_soft)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(p.text)
+                            .child(IconName::LayoutDashboard)
+                            .child("上下文详情"),
+                    )
+                    .child(
+                        flat_icon_button("insp-close-default", CONTROL_H_COMPACT, false, cx)
+                            .icon(IconName::Close)
+                            .tooltip("折叠详情面板")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_inspector_open(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("insp-default-scroll")
+                    .flex_1()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(self.render_inspector_repo_section(p))
+                    .child(self.render_inspector_auth_section(p, cx))
+                    .child(self.render_inspector_workspace_section(p, cx)),
+            )
+    }
+
+    fn render_inspector_repo_section(&self, p: GitNestPalette) -> impl IntoElement + use<> {
+        let ws = &self.runtime_snap.workspace;
+        let selected_target = self.current_target();
+        let selected_wt = selected_target
+            .as_ref()
+            .and_then(|t| ws.find_worktree(&t.worktree_id));
+        let selected_snap = selected_target
+            .as_ref()
+            .and_then(|t| self.runtime_snap.snapshots.get(&t.key()));
+
+        let (snap_pill_label, snap_bg, snap_fg) = match selected_snap {
+            Some(s) if s.error.is_some() => ("读取失败", p.red_soft, p.red),
+            Some(s) if s.refresh_pending => ("刷新中", p.blue_soft, p.blue),
+            Some(s) if s.stale => ("缓存", p.blue_soft, p.blue),
+            Some(_) => ("已刷新", p.green_soft, p.green),
+            None => ("未选择", p.surface_2, p.muted),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pb_3()
+            .border_b_1()
+            .border_color(p.border_soft)
+            .child(inspector_section_title(
+                "当前仓库",
+                Some((snap_pill_label, snap_bg, snap_fg)),
+                p,
+            ))
+            .child(if let Some(wt) = selected_wt {
+                let branch = selected_snap
+                    .and_then(|s| s.branch.clone())
+                    .or_else(|| wt.branch.clone())
+                    .unwrap_or_else(|| "detached".into());
+                let changes = selected_snap.map_or(0, |s| s.total_changes());
+                let sync = selected_snap
+                    .filter(|s| s.upstream.is_some())
+                    .map_or_else(
+                        || "无上游".to_string(),
+                        |s| format!("↑{} ↓{}", s.ahead, s.behind),
+                    );
+                let refreshed = selected_snap
+                    .map(|s| short_timestamp(&s.refreshed_at))
+                    .unwrap_or_else(|| "等待刷新".into());
+                let err_msg = selected_snap.and_then(|s| s.error.clone());
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .p_2()
+                            .rounded(px(8.))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border_soft)
+                            .child(
+                                div()
+                                    .w(px(30.))
+                                    .h(px(30.))
+                                    .flex_shrink_0()
+                                    .rounded(px(7.))
+                                    .bg(p.accent_soft)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(p.accent)
+                                    .child(icon_repository().xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .truncate()
+                                            .text_color(p.text)
+                                            .child(wt.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .truncate()
+                                            .text_color(p.muted)
+                                            .child(win_display_path(&wt.path)),
+                                    ),
+                            ),
+                    )
+                    .child(inspector_kv_row("分支", branch, p))
+                    .child(inspector_kv_row("变更", format!("{changes} 个"), p))
+                    .child(inspector_kv_row("同步", sync, p))
+                    .child(inspector_kv_row("更新时间", refreshed, p))
+                    .when_some(err_msg, |el, msg| {
+                        el.child(
+                            div()
+                                .p_2()
+                                .rounded(px(6.))
+                                .bg(p.red_soft)
+                                .text_xs()
+                                .text_color(p.red)
+                                .child(msg),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .py_2()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child("从侧栏或仓库状态表选择一个仓库。")
+                    .into_any_element()
+            })
+    }
+
+    fn render_inspector_auth_section(
+        &self,
+        p: GitNestPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .pb_3()
+            .border_b_1()
+            .border_color(p.border_soft)
+            .child(inspector_section_title(
+                "认证来源",
+                Some(("系统 Git", p.green_soft, p.green)),
+                p,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .p_2p5()
+                    .rounded(px(7.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border_soft)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pt_0p5()
+                            .text_color(p.accent)
+                            .child(icon_terminal().xsmall()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(p.text_soft)
+                            .child("远程操作直接继承系统 Credential Helper、SSH Agent 和全局 Git 配置。"),
+                    ),
+            )
+            .child(
+                flat_bordered_button("insp-open-auth-settings", CONTROL_H_COMPACT, true, 1200.0, cx)
+                    .w_full()
+                    .icon(IconName::Settings)
+                    .label("认证设置")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.navigate_to_settings_section(SettingsSection::Account, cx);
+                    })),
+            )
+    }
+
+    fn render_inspector_workspace_section(
+        &self,
+        p: GitNestPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let ws = &self.runtime_snap.workspace;
+        let draft_name = self.inspector_ws_name_input.read(cx).value().trim().to_string();
+        let can_save_name = !draft_name.is_empty() && draft_name != ws.name;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(inspector_section_title(
+                "Workspace 详情",
+                Some((
+                    if ws.schema_version == 2 {
+                        "Schema v2"
+                    } else {
+                        "Schema"
+                    },
+                    p.blue_soft,
+                    p.blue,
+                )),
+                p,
+            ))
+            .child(inspector_kv_row(
+                "根目录",
+                ws.path.clone().unwrap_or_else(|| "尚未设置".into()),
+                p,
+            ))
+            .child(inspector_kv_row(
+                "仓库",
+                format!("{} 个", ws.repositories.len()),
+                p,
+            ))
+            .child(inspector_kv_row(
+                "Worktrees",
+                format!("{} 个", ws.worktrees.len()),
+                p,
+            ))
+            .child(inspector_kv_row(
+                "分组",
+                format!("{} 个", ws.groups.len()),
+                p,
+            ))
+            .child(inspector_kv_row(
+                "扫描问题",
+                format!("{} 个", ws.scan_issues.len()),
+                p,
+            ))
+            .child(inspector_kv_row(
+                "最近扫描",
+                ws.last_scanned_at
+                    .as_deref()
+                    .map(short_timestamp)
+                    .unwrap_or_else(|| "尚未扫描".into()),
+                p,
+            ))
+            .child(
+                div()
+                    .pt_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(div().text_xs().text_color(p.muted).child("Workspace 名称"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(
+                                        Input::new(&self.inspector_ws_name_input)
+                                            .h(px(CONTROL_H_COMPACT)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("insp-ws-rename-save")
+                                    .h(px(CONTROL_H_COMPACT))
+                                    .min_w(px(54.))
+                                    .primary()
+                                    .disabled(!can_save_name)
+                                    .tooltip(if can_save_name {
+                                        "保存 Workspace 新名称"
+                                    } else {
+                                        "名称为空或未发生变化"
+                                    })
+                                    .label("保存")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_inspector_workspace_name(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    /// 对齐原版 `OperationCenterPage.tsx`：全宽操作中心页面
+    pub fn render_operations_page(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = GitNestPalette::from_cx(cx);
+        let all_ops: Vec<_> = self
+            .runtime_snap
+            .operations
+            .iter()
+            .filter(|o| !o.background)
+            .cloned()
+            .collect();
+
+        let active_n = all_ops.iter().filter(|o| o.state.is_active()).count();
+        let succ_n = all_ops
+            .iter()
+            .filter(|o| o.state == OperationState::Succeeded)
+            .count();
+        let fail_n = all_ops
+            .iter()
+            .filter(|o| matches!(o.state, OperationState::Failed | OperationState::Interrupted))
+            .count();
+        let total_n = all_ops.len();
+
+        let filter = self.operations_filter;
+        let visible_ops: Vec<WorkspaceOperation> = all_ops
+            .into_iter()
+            .filter(|op| match filter {
+                OperationFilterTab::All => true,
+                OperationFilterTab::Active => op.state.is_active(),
+                OperationFilterTab::Failed => {
+                    matches!(op.state, OperationState::Failed | OperationState::Interrupted)
+                }
+                OperationFilterTab::Completed => op.state == OperationState::Succeeded,
+            })
+            .collect();
+
+        div()
+            .id("operations-center-scroll")
+            .flex()
+            .flex_col()
+            .size_full()
+            .p_6()
+            .gap_4()
+            .bg(p.canvas)
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_semibold()
+                            .text_color(p.text)
+                            .child("操作中心"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Workspace 与单仓操作统一展示目标、阶段、进度、耗时和终态；取消不会伪造对已完成 Git 写入的回滚。"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .w_full()
+                    .child(metric_card("活动", active_n, "正在排队或执行的任务", p.blue, p.blue_soft, icon_refresh(), p))
+                    .child(metric_card("成功", succ_n, "最近完成的仓库操作", p.green, p.green_soft, IconName::Check.into(), p))
+                    .child(metric_card("失败", fail_n, "最近操作中的异常记录", p.yellow, p.yellow_soft, IconName::TriangleAlert.into(), p))
+                    .child(metric_card("记录", total_n, "当前 Workspace 操作记录", p.accent, p.accent_soft, icon_operations(), p)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(10.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border_soft)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .px_4()
+                            .py_3()
+                            .border_b_1()
+                            .border_color(p.border_soft)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().text_color(p.accent).child(icon_operations().xsmall()))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(p.text)
+                                            .child("操作记录"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("最近任务优先"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .children(
+                                        [
+                                            (OperationFilterTab::All, "全部"),
+                                            (OperationFilterTab::Active, "活动"),
+                                            (OperationFilterTab::Failed, "失败"),
+                                            (OperationFilterTab::Completed, "已完成"),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(ix, (tab, label))| {
+                                            let active = filter == tab;
+                                            let btn = if active {
+                                                style_rect_button(
+                                                    Button::new(("ops-filter", ix)).primary(),
+                                                    CONTROL_H_COMPACT,
+                                                    true,
+                                                    1200.0,
+                                                )
+                                            } else {
+                                                flat_bordered_button(
+                                                    ("ops-filter", ix),
+                                                    CONTROL_H_COMPACT,
+                                                    true,
+                                                    1200.0,
+                                                    cx,
+                                                )
+                                            };
+                                            btn.label(label)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.operations_filter = tab;
+                                                    cx.notify();
+                                                }))
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(if visible_ops.is_empty() {
+                        empty_state_block(
+                            IconName::LayoutDashboard,
+                            "当前筛选下没有操作",
+                            "手动刷新、同步或 Git 操作后会显示在这里。",
+                            (filter != OperationFilterTab::All).then(|| {
+                                flat_bordered_button(
+                                    "ops-reset-filter",
+                                    CONTROL_H_COMPACT,
+                                    true,
+                                    1200.0,
+                                    cx,
+                                )
+                                .label("查看全部操作")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.operations_filter = OperationFilterTab::All;
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                            }),
+                            p,
+                        )
+                        .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .p(px(CARD_NESTING_PAD))
+                            .gap_2()
+                            .children(visible_ops.into_iter().enumerate().map(|(ix, op)| {
+                                render_operation_card(ix, op, p, cx)
+                            }))
+                            .into_any_element()
+                    }),
+            )
+    }
+}
+
+fn render_operation_card(
+    ix: usize,
+    op: WorkspaceOperation,
+    p: GitNestPalette,
+    cx: &mut Context<GitNestApp>,
+) -> impl IntoElement + use<> {
+    let op_id = op.id.clone();
+    let (pill_bg, pill_fg) = match op.state {
+        OperationState::Running | OperationState::Queued | OperationState::Cancelling => {
+            (p.blue_soft, p.blue)
+        }
+        OperationState::Succeeded => (p.green_soft, p.green),
+        OperationState::Failed | OperationState::Interrupted => (p.red_soft, p.red),
+        OperationState::Cancelled => (p.surface_2, p.muted),
+    };
+    let time_hint = op
+        .started_at
+        .as_deref()
+        .map(short_timestamp)
+        .unwrap_or_else(|| "刚刚".into());
+
+    div()
+        .flex()
+        .flex_col()
+        .p_3()
+        .gap_2()
+        .rounded(px(8.))
+        .bg(p.surface_2)
+        .border_1()
+        .border_color(p.border_soft)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(p.text)
+                                .child(op.kind),
+                        )
+                        .child(inspector_pill(op.scope, p.surface_3, p.text_soft)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().text_color(p.muted).child(time_hint))
+                        .child(inspector_pill(
+                            op.state.label().to_string(),
+                            pill_bg,
+                            pill_fg,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .text_color(p.text_soft)
+                .child(op.message)
+                .child(
+                    div()
+                        .text_color(p.muted)
+                        .child(format!("成功 {} · 失败 {}", op.succeeded, op.failed)),
+                ),
+        )
+        .when(op.state.is_active(), |el| {
+            el.child(Progress::new(("ops-page-prog", ix)).value(op.progress as f32))
+                .child(
+                    div().flex().justify_end().child(
+                        Button::new(("ops-page-cancel", ix))
+                            .h(px(CONTROL_H_COMPACT))
+                            .min_w(px(72.))
+                            .danger()
+                            .label("取消任务")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.runtime.cancel_operation(&op_id);
+                                this.sync_from_runtime(cx);
+                            })),
+                    ),
+                )
+        })
+}
+
+fn inspector_section_title(
+    title: &'static str,
+    pill: Option<(&'static str, Hsla, Hsla)>,
+    p: GitNestPalette,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(p.text_soft)
+                .child(title),
+        )
+        .when_some(pill, |el, (txt, bg, fg)| {
+            el.child(inspector_pill(txt.to_string(), bg, fg))
+        })
+}
+
+fn inspector_pill(text: String, bg: Hsla, fg: Hsla) -> Div {
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(999.))
+        .bg(bg)
+        .text_xs()
+        .font_medium()
+        .text_color(fg)
+        .child(text)
+}
+
+fn inspector_kv_row(label: &'static str, value: String, p: GitNestPalette) -> impl IntoElement {
+    div()
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap_2()
+        .min_w_0()
+        .overflow_hidden()
+        .text_xs()
+        .child(div().flex_shrink_0().text_color(p.muted).child(label))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_right()
+                .truncate()
+                .text_color(p.text)
+                .child(value),
+        )
+}
+
+impl GitNestApp {
+    fn render_commit_inspector_files(
+        &self,
+        commit_hash: &str,
+        files: Vec<CommitFileStat>,
+        p: GitNestPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        if files.is_empty() {
+            return div()
+                .py_6()
+                .text_xs()
+                .text_color(p.muted)
+                .child("没有变更文件。");
+        }
+        let target_opt: Option<RepositoryTarget> = self.current_target();
+        let chash = commit_hash.to_string();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .children(files.into_iter().enumerate().map(|(ix, file)| {
+                let (dir_part, name_part) = match file.path.rsplit_once('/') {
+                    Some((d, n)) => (Some(d.to_string()), n.to_string()),
+                    None => (None, file.path.clone()),
+                };
+                let t_click = target_opt.clone();
+                let h_click = chash.clone();
+                let fp_click = file.path.clone();
+                let active = self
+                    .commit_drawer_file
+                    .as_ref()
+                    .is_some_and(|(h, fp)| h == &chash && fp == &file.path);
+                div()
+                    .id(("insp-file", ix))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(if active { p.accent_soft } else { p.surface })
+                    .border_1()
+                    .border_color(if active { p.accent } else { p.border_soft })
+                    .when(!active, |el| el.hover(|s| s.bg(p.surface_hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(t) = &t_click {
+                            this.open_commit_diff_drawer(
+                                t.clone(),
+                                h_click.clone(),
+                                fp_click.clone(),
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .truncate()
+                                    .text_color(p.text)
+                                    .child(name_part),
+                            )
+                            .when_some(dir_part, |d_el, dir| {
+                                d_el.child(div().text_xs().truncate().text_color(p.muted).child(dir))
+                            }),
+                    )
+                    .child(if file.binary {
+                        inspector_pill("二进制".into(), p.surface_2, p.muted).into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_color(p.green)
+                                    .child(format!("+{}", file.additions.unwrap_or(0))),
+                            )
+                            .child(
+                                div()
+                                    .text_color(p.red)
+                                    .child(format!("-{}", file.deletions.unwrap_or(0))),
+                            )
+                            .into_any_element()
+                    })
+            }))
+    }
+}
+
+fn short_timestamp(raw: &str) -> String {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        dt.with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    } else {
+        raw.to_string()
+    }
+}

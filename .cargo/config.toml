@@ -1,0 +1,5 @@
+[build]
+# Windows 建议使用 x86_64-pc-windows-msvc 工具链编译 GPUI Kit (DirectX 11 + DirectWrite)
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

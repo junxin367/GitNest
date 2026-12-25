@@ -1,0 +1,394 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChangeKind {
+    Ordinary,
+    Renamed,
+    Unmerged,
+    Untracked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StagingSection {
+    Conflicted,
+    Staged,
+    Unstaged,
+    Untracked,
+}
+
+impl StagingSection {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Conflicted => "合并冲突",
+            Self::Staged => "已暂存",
+            Self::Unstaged => "未暂存",
+            Self::Untracked => "未跟踪",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedPath {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_path: Option<String>,
+    pub index_status: String,
+    pub worktree_status: String,
+    pub kind: ChangeKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub additions: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_additions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_deletions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unstaged_additions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unstaged_deletions: Option<u32>,
+    #[serde(default)]
+    pub is_binary: bool,
+}
+
+impl ChangedPath {
+    pub fn section_line_stats(&self, for_staged: bool) -> Option<(u32, u32)> {
+        if self.is_conflicted() {
+            return None;
+        }
+        if for_staged {
+            self.staged_additions
+                .zip(self.staged_deletions)
+                .or_else(|| self.additions.zip(self.deletions))
+        } else {
+            self.unstaged_additions
+                .zip(self.unstaged_deletions)
+                .or_else(|| self.additions.zip(self.deletions))
+        }
+    }
+
+    pub fn is_conflicted(&self) -> bool {
+        self.kind == ChangeKind::Unmerged
+    }
+
+    pub fn is_staged(&self) -> bool {
+        !self.is_conflicted()
+            && self.kind != ChangeKind::Untracked
+            && self.index_status != "."
+            && self.index_status != "?"
+    }
+
+    pub fn is_unstaged(&self) -> bool {
+        !self.is_conflicted()
+            && self.kind != ChangeKind::Untracked
+            && self.worktree_status != "."
+            && self.worktree_status != "?"
+    }
+
+    pub fn is_untracked(&self) -> bool {
+        self.kind == ChangeKind::Untracked
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkflowKind {
+    #[default]
+    Normal,
+    Merge,
+    RebaseInteractive,
+    RebaseApply,
+    Am,
+    CherryPick,
+    Revert,
+    Bisect,
+}
+
+impl WorkflowKind {
+    pub fn is_active(self) -> bool {
+        self != Self::Normal
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "正常",
+            Self::Merge => "Merge 合并进行中",
+            Self::RebaseInteractive => "交互式 Rebase 进行中",
+            Self::RebaseApply => "Rebase 应用进行中",
+            Self::Am => "Patch 应用进行中",
+            Self::CherryPick => "Cherry-pick 进行中",
+            Self::Revert => "Revert 撤销进行中",
+            Self::Bisect => "Bisect 二分定位中",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowProgress {
+    pub kind: WorkflowKind,
+    pub current_step: Option<u32>,
+    pub total_steps: Option<u32>,
+    pub head_name: Option<String>,
+    pub onto_commit: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitSummary {
+    pub hash: String,
+    pub short_hash: String,
+    pub subject: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub authored_at: String,
+    pub parent_hashes: Vec<String>,
+    #[serde(default)]
+    pub refs: Vec<String>,
+    #[serde(default)]
+    pub is_stash: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitFileStat {
+    pub path: String,
+    pub additions: Option<u32>,
+    pub deletions: Option<u32>,
+    pub binary: bool,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitDetail {
+    pub summary: CommitSummary,
+    pub committer_name: String,
+    pub committer_email: String,
+    pub committed_at: String,
+    pub body: String,
+    pub files: Vec<CommitFileStat>,
+    pub total_additions: u32,
+    pub total_deletions: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DagEdge {
+    pub from_lane: usize,
+    pub to_lane: usize,
+    pub color_index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitGraphRow {
+    pub commit: CommitSummary,
+    pub commit_lane: usize,
+    pub color_index: usize,
+    pub max_lanes: usize,
+    pub active_vertical_lanes: Vec<(usize, usize)>,
+    pub merge_curves_in: Vec<DagEdge>,
+    pub branch_curves_out: Vec<DagEdge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryStatusSnapshot {
+    pub repository_id: String,
+    pub worktree_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub head: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub staged: u32,
+    pub unstaged: u32,
+    pub untracked: u32,
+    pub conflicted: u32,
+    #[serde(default)]
+    pub changes: Vec<ChangedPath>,
+    #[serde(default)]
+    pub workflow: WorkflowProgress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes_revision: Option<String>,
+    #[serde(default)]
+    pub refresh_pending: bool,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recent_commit: Option<CommitSummary>,
+    pub refreshed_at: String,
+    #[serde(default)]
+    pub content_version: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_snapshot_error"
+    )]
+    pub error: Option<String>,
+}
+
+fn deserialize_snapshot_error<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawSnapError {
+        Text(String),
+        Obj {
+            #[serde(default)]
+            code: String,
+            #[serde(default)]
+            message: String,
+        },
+    }
+    let opt = Option::<RawSnapError>::deserialize(deserializer)?;
+    Ok(opt.map(|item| match item {
+        RawSnapError::Text(s) => s,
+        RawSnapError::Obj { code, message } => {
+            if message.is_empty() {
+                code
+            } else if code.is_empty() {
+                message
+            } else {
+                format!("{code}: {message}")
+            }
+        }
+    }))
+}
+
+impl RepositoryStatusSnapshot {
+    pub fn total_changes(&self) -> u32 {
+        self.staged + self.unstaged + self.untracked + self.conflicted
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.total_changes() > 0 || self.workflow.kind.is_active()
+    }
+
+    pub fn needs_sync(&self) -> bool {
+        self.ahead > 0 || self.behind > 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchInfo {
+    pub name: String,
+    pub is_remote: bool,
+    pub is_current: bool,
+    pub head_hash: String,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub subject: String,
+    pub checked_out_worktree_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StashEntry {
+    pub stash_ref: String,
+    pub hash: String,
+    pub subject: String,
+    pub authored_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedRemote {
+    pub name: String,
+    pub fetch_url: String,
+    pub push_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManagedTag {
+    pub name: String,
+    pub target_hash: String,
+    pub subject: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileHistoryEntry {
+    pub commit: CommitSummary,
+    pub file_path: String,
+    pub previous_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GitIgnoreScope {
+    ExactFile,
+    ParentDirectory,
+    Extension,
+}
+
+impl GitIgnoreScope {
+    pub fn build_pattern(self, relative_path: &str) -> String {
+        let clean = relative_path.replace('\\', "/");
+        match self {
+            Self::ExactFile => format!("/{clean}"),
+            Self::ParentDirectory => match clean.rsplit_once('/') {
+                Some((dir, _)) => format!("/{dir}/"),
+                None => format!("/{clean}"),
+            },
+            Self::Extension => match clean.rsplit_once('.') {
+                Some((_, ext)) if !ext.contains('/') => format!("*.{ext}"),
+                _ => format!("/{clean}"),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IgnoreTargetFile {
+    #[default]
+    Gitignore,
+    LocalExclude,
+}
+
+impl IgnoreTargetFile {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gitignore => ".gitignore（仓库共享）",
+            Self::LocalExclude => ".git/info/exclude（仅本机私有）",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ResetMode {
+    Soft,
+    #[default]
+    Mixed,
+    Hard,
+}
+
+impl ResetMode {
+    pub fn flag(self) -> &'static str {
+        match self {
+            Self::Soft => "--soft",
+            Self::Mixed => "--mixed",
+            Self::Hard => "--hard",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Soft => "Soft（保留暂存区）",
+            Self::Mixed => "Mixed（保留工作区修改）",
+            Self::Hard => "Hard（彻底丢弃未提交修改）",
+        }
+    }
+}
