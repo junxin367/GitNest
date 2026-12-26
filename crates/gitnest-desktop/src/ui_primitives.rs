@@ -1,32 +1,44 @@
+#![allow(dead_code)]
+
+use crate::app::{ActiveMainSurface, RepoWorkbenchTab};
 use crate::theme::GitNestPalette;
+use gitnest_core::WorkspaceTabPreference;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    Icon, StyledExt as _,
+    Icon, StyledExt as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     dialog::{Dialog, DialogEntrance},
+    notification::{Notification, NotificationType},
     skeleton::Skeleton,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-// ── DESIGN.md 基础尺寸与圆角真源 ───────────────────────────────────────────
+// ── 旧版 `packages/design-system/src/tokens/tokens.css` 尺寸与圆角真源 ──────
 pub const CONTROL_H_COMPACT: f32 = 32.0;
-pub const CONTROL_H_REGULAR: f32 = 36.0;
+pub const CONTROL_H_REGULAR: f32 = 35.0;
+pub const CONTROL_H_LARGE: f32 = 40.0;
+pub const PAGE_SAFE_MARGIN: f32 = 12.0;
 pub const BUTTON_MIN_W_RATIO: f32 = 1.5;
-pub const BUTTON_ICON_GAP: f32 = 5.0;
-pub const CONTROL_PX_DESKTOP: f32 = 10.0;
-pub const CONTROL_PX_COMPACT: f32 = 5.0;
+pub const BUTTON_ICON_GAP: f32 = 8.0;
+pub const CONTROL_PX_DESKTOP: f32 = 12.0;
+pub const CONTROL_PX_COMPACT: f32 = 8.0;
 pub const CARD_NESTING_PAD: f32 = 12.0;
-pub const TABLE_HEADER_HEIGHT: f32 = 36.0;
+pub const TABLE_HEADER_HEIGHT: f32 = 35.0;
 
 pub const RADIUS_SM: f32 = 4.0;
 pub const RADIUS_MD: f32 = 8.0;
 pub const RADIUS_LG: f32 = 12.0;
 
-// ── DESIGN.md 第 8.1 节统一动效常量真源 ─────────────────────────────────────
-pub const MOTION_ENTER_MS: u64 = 220;
-pub const MOTION_MENU_EXIT_MS: u64 = 120;
+// ── 旧版 `tokens.css:36-38` 动效常量真源 ────────────────────────────────────
+pub const MOTION_EXIT_MS: u64 = 140;
+pub const MOTION_MICRO_MS: u64 = 180;
+pub const MOTION_LAYER_MS: u64 = 240;
+pub const MOTION_ENTER_MS: u64 = MOTION_MICRO_MS;
+pub const MOTION_MENU_EXIT_MS: u64 = MOTION_EXIT_MS;
+pub const SKELETON_REVEAL_DELAY_MS: u64 = 180;
+pub const TOAST_DURATION_MS: u64 = 3100;
 
-/// DESIGN.md 普通 Input / Select 当前使用中的标准宽度档位
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlWidthTier {
     W120,
@@ -42,8 +54,14 @@ impl ControlWidthTier {
     }
 }
 
-/// 窄屏连续线性收缩算法（360px ~ 760px）：
-/// 桌面端（>= 760px）每侧 10px，窄屏平滑收紧至 5px（<= 360px 锁定 5px）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppToastTone {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
 pub fn responsive_control_px(viewport_w: f32) -> f32 {
     let t = ((viewport_w - 360.0) / 400.0).clamp(0.0, 1.0);
     CONTROL_PX_COMPACT + (CONTROL_PX_DESKTOP - CONTROL_PX_COMPACT) * t
@@ -57,29 +75,67 @@ pub fn viewport_width_px(window: &Window) -> f32 {
     f32::from(window.viewport_size().width)
 }
 
-/// DESIGN.md 第 43.1 条：独立 Ghost 按钮零悬停高亮（仅按压态变底色）
+/// 旧版 `primitives.css:110-116`：Ghost / Toolbar 按钮悬停向 `--color-interactive-mix` 混合 12% 背景，不改文字色
 pub fn flat_ghost_variant(cx: &App, fg: Hsla) -> ButtonCustomVariant {
     let p = GitNestPalette::from_cx(cx);
+    let hover_bg = p.hover_button_bg(transparent_black());
     ButtonCustomVariant::new(cx)
         .color(transparent_black())
         .foreground(fg)
         .hover_foreground(fg)
-        .hover(transparent_black())
+        .hover(hover_bg)
         .active(p.surface_3)
 }
 
-/// DESIGN.md 第 43.1 条：独立带边框按钮零悬停高亮，避开 gpui-component 内置 Outline 悬停变色
+/// 旧版 `primitives.css:1-31, 110-116`：普通 `.gn-button` 悬停向 `--color-interactive-mix` 混合 12% 背景，不改文字与边框
 pub fn flat_outline_variant(cx: &App) -> ButtonCustomVariant {
     let p = GitNestPalette::from_cx(cx);
+    let hover_bg = p.hover_button_bg(p.surface_2);
     ButtonCustomVariant::new(cx)
         .color(p.surface_2)
         .foreground(p.text_soft)
         .hover_foreground(p.text_soft)
-        .hover(p.surface_2)
+        .hover(hover_bg)
         .active(p.surface_3)
 }
 
-/// 为普通矩形按钮统一应用横矩形最小宽度（>= 1.5 * h）、等高、图文间距 5px 与窄屏连续收缩内边距
+/// 旧版 `primitives.css:83-88, 110-116`：主按钮使用 `computeAccessiblePrimaryButton` 填充色 + 12% 悬停混色
+pub fn primary_button_variant(cx: &App) -> ButtonCustomVariant {
+    let p = GitNestPalette::from_cx(cx);
+    let hover_bg = p.hover_button_bg(p.primary_fill);
+    ButtonCustomVariant::new(cx)
+        .color(p.primary_fill)
+        .foreground(p.on_primary_fill)
+        .hover_foreground(p.on_primary_fill)
+        .hover(hover_bg)
+        .active(hover_bg)
+}
+
+/// 旧版 `primitives.css:90-94`：柔和危险按钮（`--red-soft` + `--red` + 12% 悬停混色）
+pub fn danger_soft_button_variant(cx: &App) -> ButtonCustomVariant {
+    let p = GitNestPalette::from_cx(cx);
+    let hover_bg = p.hover_button_bg(p.red_soft);
+    ButtonCustomVariant::new(cx)
+        .color(p.red_soft)
+        .foreground(p.red)
+        .hover_foreground(p.red)
+        .hover(hover_bg)
+        .active(hover_bg)
+}
+
+/// 旧版 `primitives.css:96-100`：高强调危险按钮（`--red` + `#ffffff` + 12% 悬停混色）
+pub fn danger_strong_button_variant(cx: &App) -> ButtonCustomVariant {
+    let p = GitNestPalette::from_cx(cx);
+    let white: Hsla = rgb(0xffffff).into();
+    let hover_bg = p.hover_button_bg(p.red);
+    ButtonCustomVariant::new(cx)
+        .color(p.red)
+        .foreground(white)
+        .hover_foreground(white)
+        .hover(hover_bg)
+        .active(hover_bg)
+}
+
 pub fn style_rect_button(btn: Button, height: f32, compact: bool, viewport_w: f32) -> Button {
     let h_pad = if compact {
         CONTROL_PX_COMPACT
@@ -87,13 +143,11 @@ pub fn style_rect_button(btn: Button, height: f32, compact: bool, viewport_w: f3
         responsive_control_px(viewport_w)
     };
     btn.h(px(height))
-        .min_w(px(rect_button_min_w(height)))
         .px(px(h_pad))
         .gap(px(BUTTON_ICON_GAP))
         .rounded(px(RADIUS_MD))
 }
 
-/// 统一无悬停高亮的扁平边框普通按钮（避免 gpui-component `.outline()` 默认 hover 混色）
 pub fn flat_bordered_button(
     id: impl Into<ElementId>,
     height: f32,
@@ -106,10 +160,9 @@ pub fn flat_bordered_button(
         .custom(flat_outline_variant(cx))
         .bg(p.surface_2)
         .border_1()
-        .border_color(p.border)
+        .border_color(p.border_soft)
 }
 
-/// 统一无悬停高亮的透明文本/触发按钮（用于标题栏菜单等单独成块触发器）
 pub fn flat_ghost_button(
     id: impl Into<ElementId>,
     height: f32,
@@ -122,20 +175,15 @@ pub fn flat_ghost_button(
         .custom(flat_ghost_variant(cx, p.text_soft))
 }
 
-/// 统一无悬停高亮且符合 32x32 最小热区的纯图标按钮
-pub fn flat_icon_button(
-    id: impl Into<ElementId>,
-    size_px: f32,
-    active: bool,
-    cx: &App,
-) -> Button {
+pub fn flat_icon_button(id: impl Into<ElementId>, size_px: f32, active: bool, cx: &App) -> Button {
     let p = GitNestPalette::from_cx(cx);
-    let fg = if active { p.accent } else { p.text_soft };
+    let fg = if active { p.text } else { p.muted };
     let bg = if active {
         p.accent_soft
     } else {
         transparent_black()
     };
+    let hover_bg = p.hover_button_bg(bg);
     let hit = size_px.max(CONTROL_H_COMPACT);
     Button::new(id)
         .w(px(hit))
@@ -147,17 +195,16 @@ pub fn flat_icon_button(
                 .color(bg)
                 .foreground(fg)
                 .hover_foreground(fg)
-                .hover(bg)
+                .hover(hover_bg)
                 .active(p.surface_3),
         )
         .when(active, |b| {
             b.bg(p.accent_soft)
                 .border_1()
-                .border_color(p.accent.opacity(0.35))
+                .border_color(p.accent.opacity(0.30))
         })
 }
 
-/// 统一无阴影平面边框卡片容器（DESIGN.md 第 11 / 39.5 条：默认内距 12px）
 pub fn flat_card(p: GitNestPalette) -> Div {
     div()
         .p(px(CARD_NESTING_PAD))
@@ -167,7 +214,6 @@ pub fn flat_card(p: GitNestPalette) -> Div {
         .border_color(p.border_soft)
 }
 
-/// 统一左对齐筛选工具栏（DESIGN.md 25.1 / 25.2 条）
 pub fn filter_bar_row() -> Div {
     div()
         .w_full()
@@ -178,7 +224,6 @@ pub fn filter_bar_row() -> Div {
         .gap(px(8.))
 }
 
-/// 统一左对齐表头单元格（DESIGN.md 62 条）
 pub fn table_header_cell(label: impl Into<SharedString>, p: GitNestPalette) -> Div {
     div()
         .h(px(TABLE_HEADER_HEIGHT))
@@ -192,7 +237,6 @@ pub fn table_header_cell(label: impl Into<SharedString>, p: GitNestPalette) -> D
         .child(label.into())
 }
 
-/// 统一左对齐表格数据单元格（DESIGN.md 62 条）
 pub fn table_data_cell() -> Div {
     div()
         .min_w_0()
@@ -202,7 +246,6 @@ pub fn table_data_cell() -> Div {
         .gap(px(6.))
 }
 
-/// 统一固定末端的操作列单元格（DESIGN.md 64 条）
 pub fn table_action_cell() -> Div {
     div()
         .flex_shrink_0()
@@ -212,7 +255,6 @@ pub fn table_action_cell() -> Div {
         .gap(px(6.))
 }
 
-/// DESIGN.md 第 28 / 102 条：整行纯骨架加载占位（禁止混搭真实文字/“正在读取…”冗余文案）
 pub fn skeleton_list_rows(row_count: usize, row_height: f32, p: GitNestPalette) -> Div {
     let mut list = div().w_full().flex().flex_col();
     for idx in 0..row_count {
@@ -239,24 +281,385 @@ pub fn skeleton_list_rows(row_count: usize, row_height: f32, p: GitNestPalette) 
                         .rounded(px(RADIUS_SM)),
                 )
                 .child(div().flex_1())
-                .child(
-                    Skeleton::new()
-                        .w(px(72.))
-                        .h(px(14.))
-                        .rounded(px(RADIUS_SM)),
-                )
-                .child(
-                    Skeleton::new()
-                        .w(px(56.))
-                        .h(px(22.))
-                        .rounded(px(RADIUS_SM)),
-                ),
+                .child(Skeleton::new().w(px(72.)).h(px(14.)).rounded(px(RADIUS_SM)))
+                .child(Skeleton::new().w(px(56.)).h(px(22.)).rounded(px(RADIUS_SM))),
         );
     }
     list
 }
 
-/// DESIGN.md 第 104 条：业务空状态（说明缺少什么 + 下一步可执行主操作）
+/// 1:1 对应旧版 `App.tsx::AppPageLoadingFallback` 的布局类别与中文无障碍标签
+pub fn page_loading_meta(
+    surface: ActiveMainSurface,
+    workspace_tab: WorkspaceTabPreference,
+    repo_tab: RepoWorkbenchTab,
+) -> (&'static str, &'static str) {
+    match surface {
+        ActiveMainSurface::RepositoryWorkbench if repo_tab == RepoWorkbenchTab::Changes => {
+            ("changes", "正在读取变更工作区")
+        }
+        ActiveMainSurface::Settings => ("settings", "正在读取应用设置"),
+        ActiveMainSurface::Operations => ("list", "正在读取操作中心"),
+        ActiveMainSurface::WorkspaceMatrix => {
+            if workspace_tab == WorkspaceTabPreference::Overview {
+                ("overview", "正在读取 Workspace 概览")
+            } else {
+                ("list", "正在读取 Workspace")
+            }
+        }
+        ActiveMainSurface::RepositoryWorkbench => match repo_tab {
+            RepoWorkbenchTab::Overview => ("overview", "正在读取仓库概览"),
+            RepoWorkbenchTab::History => ("list", "正在读取提交历史"),
+            RepoWorkbenchTab::BranchesAndStashes => ("list", "正在读取分支"),
+            RepoWorkbenchTab::Worktrees => ("list", "正在读取 Worktree"),
+            RepoWorkbenchTab::Changes => ("changes", "正在读取变更工作区"),
+        },
+    }
+}
+
+fn render_loading_panel_rows(count: usize, p: GitNestPalette) -> Div {
+    let mut list = div().w_full().flex().flex_col();
+    for ix in 0..count {
+        list = list.child(
+            div()
+                .w_full()
+                .min_h(px(52.))
+                .px_4()
+                .py_3()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .when(ix + 1 < count, |el| {
+                    el.border_b_1().border_color(p.border_soft)
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            Skeleton::new()
+                                .w(relative(0.68))
+                                .h(px(11.))
+                                .rounded(px(RADIUS_SM)),
+                        )
+                        .child(
+                            Skeleton::new()
+                                .w(relative(0.48))
+                                .h(px(9.))
+                                .rounded(px(999.)),
+                        ),
+                )
+                .child(Skeleton::new().w(px(96.)).h(px(18.)).rounded(px(RADIUS_SM))),
+        );
+    }
+    list
+}
+
+fn render_diff_workspace_skeleton(commit_panel_height: u32, p: GitNestPalette) -> AnyElement {
+    let commit_h = (commit_panel_height.clamp(132, 420)) as f32;
+    div()
+        .id("app-page-loading-skeleton")
+        .test_support()
+        .role(Role::Status)
+        .aria_label("正在读取变更工作区")
+        .size_full()
+        .flex()
+        .overflow_hidden()
+        .child(
+            div()
+                .w(px(308.))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .bg(p.surface)
+                .border_r_1()
+                .border_color(p.border_soft)
+                .child(
+                    div()
+                        .h(px(44.))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .border_b_1()
+                        .border_color(p.border_soft)
+                        .child(
+                            Skeleton::new()
+                                .flex_1()
+                                .h(px(CONTROL_H_COMPACT))
+                                .rounded(px(RADIUS_MD)),
+                        )
+                        .children((0..4).map(|_| {
+                            Skeleton::new()
+                                .w(px(CONTROL_H_COMPACT))
+                                .h(px(CONTROL_H_COMPACT))
+                                .rounded(px(RADIUS_MD))
+                        })),
+                )
+                .child(div().flex_1().p_2().child(skeleton_list_rows(6, 34.0, p)))
+                .child(
+                    div()
+                        .h(px(commit_h))
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(p.border_soft)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(Skeleton::new().w(px(92.)).h(px(14.)).rounded(px(RADIUS_SM)))
+                                .child(Skeleton::new().w(px(56.)).h(px(18.)).rounded(px(999.))),
+                        )
+                        .child(Skeleton::new().flex_1().w_full().rounded(px(RADIUS_MD)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Skeleton::new()
+                                        .w(px(CONTROL_H_REGULAR))
+                                        .h(px(CONTROL_H_REGULAR))
+                                        .rounded(px(RADIUS_MD)),
+                                )
+                                .child(
+                                    Skeleton::new()
+                                        .flex_1()
+                                        .h(px(CONTROL_H_REGULAR))
+                                        .rounded(px(RADIUS_MD)),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .flex_col()
+                .bg(p.code_bg)
+                .child(
+                    div()
+                        .h(px(CONTROL_H_LARGE))
+                        .px_4()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .bg(p.surface)
+                        .border_b_1()
+                        .border_color(p.border_soft)
+                        .child(
+                            Skeleton::new()
+                                .w(px(220.))
+                                .h(px(14.))
+                                .rounded(px(RADIUS_SM)),
+                        )
+                        .child(Skeleton::new().w(px(76.)).h(px(18.)).rounded(px(RADIUS_SM))),
+                )
+                .child(
+                    div().flex_1().p_4().flex().flex_col().gap_2p5().children(
+                        [0.62, 0.48, 0.78, 0.54, 0.70, 0.40, 0.66, 0.52]
+                            .into_iter()
+                            .map(|w| {
+                                Skeleton::new()
+                                    .w(relative(w))
+                                    .h(px(13.))
+                                    .rounded(px(RADIUS_SM))
+                            }),
+                    ),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 1:1 还原旧版 `App.tsx::AppPageLoadingFallback` 各主要页面布局匹配骨架屏
+pub fn render_page_loading_skeleton(
+    surface: ActiveMainSurface,
+    workspace_tab: WorkspaceTabPreference,
+    repo_tab: RepoWorkbenchTab,
+    commit_panel_height: u32,
+    p: GitNestPalette,
+) -> AnyElement {
+    let (layout, label) = page_loading_meta(surface, workspace_tab, repo_tab);
+    if layout == "changes" {
+        return render_diff_workspace_skeleton(commit_panel_height, p);
+    }
+    if layout == "settings" {
+        return div()
+            .id("app-page-loading-skeleton")
+            .test_support()
+            .role(Role::Status)
+            .aria_label(label)
+            .size_full()
+            .p(px(PAGE_SAFE_MARGIN))
+            .flex()
+            .gap_4()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w(px(228.))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(Skeleton::new().w(px(96.)).h(px(28.)).rounded(px(RADIUS_SM)))
+                            .child(Skeleton::new().w_full().h(px(10.)).rounded(px(999.)))
+                            .child(
+                                Skeleton::new()
+                                    .w(relative(0.72))
+                                    .h(px(10.))
+                                    .rounded(px(999.)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .rounded(px(RADIUS_LG))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border_soft)
+                            .overflow_hidden()
+                            .child(render_loading_panel_rows(5, p)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .children((0..3).map(|_| {
+                        div()
+                            .rounded(px(RADIUS_LG))
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border_soft)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h(px(CONTROL_H_LARGE))
+                                    .px_4()
+                                    .flex()
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(p.border_soft)
+                                    .child(
+                                        Skeleton::new()
+                                            .w(relative(0.40))
+                                            .h(px(12.))
+                                            .rounded(px(RADIUS_SM)),
+                                    ),
+                            )
+                            .child(render_loading_panel_rows(3, p))
+                    })),
+            )
+            .into_any_element();
+    }
+
+    let is_overview = layout == "overview";
+    div()
+        .id("app-page-loading-skeleton")
+        .test_support()
+        .role(Role::Status)
+        .aria_label(label)
+        .size_full()
+        .p(px(PAGE_SAFE_MARGIN))
+        .flex()
+        .flex_col()
+        .gap_6()
+        .overflow_hidden()
+        .child(
+            div()
+                .max_w(px(680.))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(Skeleton::new().w(px(112.)).h(px(10.)).rounded(px(999.)))
+                .child(
+                    Skeleton::new()
+                        .w(px(260.))
+                        .h(px(24.))
+                        .rounded(px(RADIUS_SM)),
+                )
+                .child(Skeleton::new().w(px(440.)).h(px(10.)).rounded(px(999.))),
+        )
+        .when(is_overview, |el| {
+            el.child(div().w_full().flex().gap_3().children((0..4).map(|_| {
+                div()
+                    .flex_1()
+                    .min_h(px(104.))
+                    .p_4()
+                    .rounded(px(RADIUS_LG))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.border_soft)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        Skeleton::new()
+                            .w(relative(0.48))
+                            .h(px(10.))
+                            .rounded(px(RADIUS_SM)),
+                    )
+                    .child(
+                        Skeleton::new()
+                            .w(relative(0.32))
+                            .h(px(24.))
+                            .rounded(px(RADIUS_SM)),
+                    )
+                    .child(
+                        Skeleton::new()
+                            .w(relative(0.72))
+                            .h(px(9.))
+                            .rounded(px(RADIUS_SM)),
+                    )
+            })))
+        })
+        .child(
+            div()
+                .w_full()
+                .rounded(px(RADIUS_LG))
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border_soft)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h(px(CONTROL_H_LARGE))
+                        .px_4()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(p.border_soft)
+                        .child(
+                            Skeleton::new()
+                                .w(px(180.))
+                                .h(px(14.))
+                                .rounded(px(RADIUS_SM)),
+                        )
+                        .child(Skeleton::new().w(px(110.)).h(px(10.)).rounded(px(999.))),
+                )
+                .child(render_loading_panel_rows(5, p)),
+        )
+        .into_any_element()
+}
+
 pub fn empty_state_block(
     icon: impl IntoElement,
     title: impl Into<SharedString>,
@@ -306,7 +709,6 @@ pub fn empty_state_block(
         .when_some(action, |el, act| el.child(div().pt_1().child(act)))
 }
 
-/// DESIGN.md 第 105 条：搜索/筛选无结果（与业务空状态区分，提供清除筛选入口）
 pub fn no_results_state_block(
     icon: impl IntoElement,
     title: impl Into<SharedString>,
@@ -317,7 +719,6 @@ pub fn no_results_state_block(
     empty_state_block(icon, title, description, Some(clear_action), p)
 }
 
-/// DESIGN.md 第 9.1 节：区块级或页面级阻断错误缺省状态（与空状态同视觉层级，替代失效数据）
 pub fn error_state_block(
     icon: impl IntoElement,
     title: impl Into<SharedString>,
@@ -367,7 +768,6 @@ pub fn error_state_block(
         .when_some(retry_action, |el, act| el.child(div().pt_1().child(act)))
 }
 
-/// DESIGN.md 第 31.1 条：零挤压行内提示预留槽位
 pub fn inline_hint_slot(message: Option<SharedString>, color: Hsla) -> Div {
     div()
         .min_h(px(18.))
@@ -379,15 +779,22 @@ pub fn inline_hint_slot(message: Option<SharedString>, color: Hsla) -> Div {
         .when_some(message, |el, msg| el.child(msg))
 }
 
-/// DESIGN.md 第 7.2 / 8.1 节：标准容器弹窗（含表单/危险/草稿一律禁用遮罩误关，统一 FadeSlide 进场）
+/// 旧版 `Dialog.tsx`：默认允许点击遮罩与 Esc 关闭（仅在 busy/dismissDisabled 时锁定）
 pub fn configure_container_dialog(dialog: Dialog, width: f32) -> Dialog {
     dialog
         .w(px(width))
         .entrance(DialogEntrance::FadeSlide)
-        .overlay_closable(false)
+        .overlay_closable(true)
 }
 
-/// DESIGN.md 第 7.2 / 8.1 节：信息确认弹窗（可指定是否允许点击遮罩关闭）
+pub fn configure_busy_dialog(dialog: Dialog, width: f32, busy: bool) -> Dialog {
+    dialog
+        .w(px(width))
+        .entrance(DialogEntrance::FadeSlide)
+        .overlay_closable(!busy)
+        .keyboard(!busy)
+}
+
 pub fn configure_info_dialog(dialog: Dialog, width: f32, overlay_closable: bool) -> Dialog {
     dialog
         .w(px(width))
@@ -395,8 +802,28 @@ pub fn configure_info_dialog(dialog: Dialog, width: f32, overlay_closable: bool)
         .overlay_closable(overlay_closable)
 }
 
-/// 1:1 还原原版 `repository-overview.css` `.metric-card`：
-/// 左侧 4px 彩色语义竖条 + 右上角 32×32 柔和底色 16px 图标盒 + 24px 指标大字 + 12px 底部说明
+/// 旧版 `Toast.tsx`：全局共享顶层消息提示（3100ms 自动消失，支持手动关闭，default/success/warning/error 色调）
+pub fn push_app_toast(
+    window: &mut Window,
+    cx: &mut App,
+    title: impl Into<SharedString>,
+    message: impl Into<SharedString>,
+    tone: AppToastTone,
+) {
+    let kind = match tone {
+        AppToastTone::Info => NotificationType::Info,
+        AppToastTone::Success => NotificationType::Success,
+        AppToastTone::Warning => NotificationType::Warning,
+        AppToastTone::Error => NotificationType::Error,
+    };
+    let note = Notification::new()
+        .with_type(kind)
+        .title(title.into())
+        .message(message.into())
+        .autohide(true);
+    window.push_notification(note, cx);
+}
+
 pub fn metric_card(
     label: &'static str,
     value: impl std::fmt::Display,
@@ -470,7 +897,6 @@ pub fn metric_card(
         )
 }
 
-/// 统一将 Windows 本地盘符路径中的正斜杠规范化为原生反斜杠显示
 pub fn win_display_path(raw: &str) -> String {
     if raw.as_bytes().get(1) == Some(&b':') {
         raw.replace('/', "\\")
@@ -481,22 +907,71 @@ pub fn win_display_path(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MOTION_ENTER_MS, MOTION_MENU_EXIT_MS, rect_button_min_w, responsive_control_px,
-    };
+    use super::*;
 
-    #[test]
-    fn responsive_shrink_and_button_ratio_follow_design_md() {
-        assert!((responsive_control_px(1200.0) - 10.0).abs() < 0.01);
-        assert!((responsive_control_px(760.0) - 10.0).abs() < 0.01);
-        assert!((responsive_control_px(560.0) - 7.5).abs() < 0.01);
-        assert!((responsive_control_px(360.0) - 5.0).abs() < 0.01);
-        assert!((responsive_control_px(300.0) - 5.0).abs() < 0.01);
+    #[core::prelude::v1::test]
+    fn legacy_tokens_css_dimensions_and_motion_constants_match_baseline() {
+        assert_eq!(CONTROL_H_COMPACT, 32.0);
+        assert_eq!(CONTROL_H_REGULAR, 35.0);
+        assert_eq!(CONTROL_H_LARGE, 40.0);
+        assert_eq!(PAGE_SAFE_MARGIN, 12.0);
+        assert_eq!(RADIUS_SM, 4.0);
+        assert_eq!(RADIUS_MD, 8.0);
+        assert_eq!(RADIUS_LG, 12.0);
+        assert_eq!(MOTION_EXIT_MS, 140);
+        assert_eq!(MOTION_MICRO_MS, 180);
+        assert_eq!(MOTION_LAYER_MS, 240);
+    }
 
-        assert_eq!(MOTION_ENTER_MS, 220);
-        assert_eq!(MOTION_MENU_EXIT_MS, 120);
-        assert_eq!(rect_button_min_w(32.0), 48.0);
-        assert_eq!(rect_button_min_w(36.0), 54.0);
-        assert_eq!(rect_button_min_w(40.0), 60.0);
+    #[core::prelude::v1::test]
+    fn page_loading_meta_matches_legacy_app_page_loading_fallback() {
+        assert_eq!(
+            page_loading_meta(
+                ActiveMainSurface::Settings,
+                WorkspaceTabPreference::Overview,
+                RepoWorkbenchTab::Overview,
+            ),
+            ("settings", "正在读取应用设置")
+        );
+        assert_eq!(
+            page_loading_meta(
+                ActiveMainSurface::Operations,
+                WorkspaceTabPreference::Overview,
+                RepoWorkbenchTab::Overview,
+            ),
+            ("list", "正在读取操作中心")
+        );
+        assert_eq!(
+            page_loading_meta(
+                ActiveMainSurface::WorkspaceMatrix,
+                WorkspaceTabPreference::Overview,
+                RepoWorkbenchTab::Overview,
+            ),
+            ("overview", "正在读取 Workspace 概览")
+        );
+        assert_eq!(
+            page_loading_meta(
+                ActiveMainSurface::WorkspaceMatrix,
+                WorkspaceTabPreference::Repositories,
+                RepoWorkbenchTab::Overview,
+            ),
+            ("list", "正在读取 Workspace")
+        );
+        assert_eq!(
+            page_loading_meta(
+                ActiveMainSurface::RepositoryWorkbench,
+                WorkspaceTabPreference::Overview,
+                RepoWorkbenchTab::Changes,
+            ),
+            ("changes", "正在读取变更工作区")
+        );
+        assert_eq!(
+            page_loading_meta(
+                ActiveMainSurface::RepositoryWorkbench,
+                WorkspaceTabPreference::Overview,
+                RepoWorkbenchTab::History,
+            ),
+            ("list", "正在读取提交历史")
+        );
     }
 }

@@ -502,7 +502,46 @@ impl AppSettings {
             if normalized.is_empty() {
                 map.remove(workspace_id);
             } else {
-                map.insert(workspace_id.to_string(), serde_json::Value::String(normalized));
+                map.insert(
+                    workspace_id.to_string(),
+                    serde_json::Value::String(normalized),
+                );
+            }
+        }
+    }
+
+    pub fn changed_repositories_only_for_workspace(&self, workspace_id: &str) -> bool {
+        if workspace_id.trim().is_empty() {
+            return false;
+        }
+        self.extra
+            .get("sidebarChangedRepositoriesOnly")
+            .and_then(|v| v.as_object())
+            .and_then(|map| map.get(workspace_id))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    pub fn set_changed_repositories_only_for_workspace(
+        &mut self,
+        workspace_id: &str,
+        enabled: bool,
+    ) {
+        if workspace_id.trim().is_empty() {
+            return;
+        }
+        let entry = self
+            .extra
+            .entry("sidebarChangedRepositoriesOnly".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let Some(map) = entry.as_object_mut() {
+            if enabled {
+                map.insert(workspace_id.to_string(), serde_json::Value::Bool(true));
+            } else {
+                map.remove(workspace_id);
             }
         }
     }
@@ -535,6 +574,58 @@ pub fn apply_tapd_keyword_to_commit_message(message: &str, keyword: &str) -> Str
         out.extend_from_slice(&lines[1..]);
         out.join("\n")
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdateDistributionKind {
+    Installed,
+    Portable,
+    #[default]
+    Development,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Verifying,
+    Launching,
+    Error,
+}
+
+pub const MIN_MAIN_WINDOW_WIDTH: u32 = 1_060;
+pub const MIN_MAIN_WINDOW_HEIGHT: u32 = 720;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplicationUpdateState {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub distribution: UpdateDistributionKind,
+    pub phase: UpdatePhase,
+    pub release_url: Option<String>,
+    pub published_at: Option<String>,
+    pub release_notes: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default)]
+    pub install_supported: bool,
+    #[serde(default)]
+    pub downloaded_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: Option<u64>,
+    pub download_progress_pct: Option<u8>,
+    pub last_checked_at: Option<String>,
+    pub prompt_pending: bool,
+    pub remembered_versions: Vec<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
 }
 
 #[cfg(test)]
@@ -624,7 +715,10 @@ mod tests {
         assert_eq!(serialized["schemaVersion"], 3);
         assert_eq!(serialized["diff"]["layout"], "split");
         assert_eq!(serialized["git"]["pushStrategy"], "rebase");
-        assert_eq!(serialized["appearance"]["backgroundColor"], serde_json::Value::Null);
+        assert_eq!(
+            serialized["appearance"]["backgroundColor"],
+            serde_json::Value::Null
+        );
         assert_eq!(
             serialized["repositoryFileBrowsing"]["repo_1"]["fileView"],
             "list"

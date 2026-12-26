@@ -1,25 +1,30 @@
-use crate::app::{ActiveMainSurface, GitNestApp, SettingsSection};
+use crate::app::{ActiveMainSurface, GitNestApp};
 use crate::icons::{
-    icon_check, icon_grid, icon_layers, icon_operations, icon_refresh, icon_repository,
-    icon_sidebar_collapse, icon_sidebar_expand, icon_sparkles, icon_tag, icon_terminal,
+    icon_activity, icon_check, icon_close, icon_external, icon_grid, icon_layers, icon_maximize,
+    icon_minimize, icon_moon, icon_operations, icon_plus, icon_refresh, icon_repository,
+    icon_restore, icon_search, icon_settings, icon_sidebar_collapse, icon_sidebar_expand,
+    icon_sparkles, icon_sun, icon_terminal, icon_warning,
 };
-use crate::theme::GitNestPalette;
+use crate::theme::{GitNestPalette, resolve_effective_is_light};
 use crate::ui_primitives::{
-    CONTROL_H_COMPACT, CONTROL_H_REGULAR, RADIUS_MD, flat_ghost_variant, style_rect_button,
-    viewport_width_px,
+    CONTROL_H_COMPACT, CONTROL_H_REGULAR, RADIUS_MD, RADIUS_SM, viewport_width_px,
 };
 use gitnest_core::MonitorMode;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
-    badge::Badge,
+    Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenuItem},
+    tooltip::Tooltip,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+pub const GITNEST_ISSUES_NEW_URL: &str =
+    concat!("https://", "github", ".com/junxin367/GitNest/issues/new");
+
 impl GitNestApp {
-    /// 1:1 还原原版 `AppTitlebar.tsx` + `shell.css` + `responsive.css` (`<= 1140px` 隐藏 `.build-pill`)
+    /// 1:1 还原旧版 `AppTitlebar.tsx` + `shell.css` + `responsive.css` (`<= 1140px` 隐藏 `.build-pill`，`<= 1240px` 隐藏 `.titlebar-runtime`)
     pub fn render_title_bar(
         &self,
         window: &mut Window,
@@ -29,251 +34,88 @@ impl GitNestApp {
         let vw = viewport_width_px(window);
         let entity_file = cx.entity().clone();
         let entity_help = cx.entity().clone();
-        let current_target = self.current_target();
-        let brand_title = self
-            .debug_bridge
-            .as_ref()
-            .map(|b| b.window_title.clone())
-            .unwrap_or_else(|| "GitNest".to_string());
-        let search_w = if vw <= 920.0 {
-            210.0
-        } else if vw <= 1140.0 {
-            264.0
-        } else {
-            314.0
-        };
+        let app_version = self.app_version();
+        let version_pill = format!("v{app_version}");
+        let version_menu_label = format!("版本 v{app_version}");
+        let search_open = self.global_search_open;
+        let runtime_ready = self.runtime_ready;
+        let is_maximized = window.is_maximized();
+        let search_w = (vw * 0.36).clamp(220.0, 314.0);
 
-        TitleBar::new().child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .h_full()
-                .pr_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
+        TitleBar::new()
+            .window_controls(false)
+            .h(px(CONTROL_H_REGULAR))
+            .pl_0()
+            .pr_0()
+            .bg(p.titlebar)
+            .border_color(p.border_soft)
+            .child(
+                div()
+                    .id("app-titlebar")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .h_full()
+                    .min_w_0()
+                    .child(render_titlebar_brand(&version_pill, vw > 1140.0, p))
+                    .child(render_titlebar_menus(
+                        entity_file,
+                        entity_help,
+                        version_menu_label,
+                        p,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("titlebar-drag-spacer")
+                            .flex_1()
+                            .h_full()
+                            .min_w(px(16.)),
+                    )
+                    .when(!runtime_ready && vw > 1240.0, |el| {
+                        el.child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .pr_2()
-                                .child(
-                                    div()
-                                        .w(px(26.))
-                                        .h(px(26.))
-                                        .rounded(px(RADIUS_MD))
-                                        .bg(p.accent)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_color(p.on_accent)
-                                        .child(icon_layers().with_size(px(15.))),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .text_color(p.text)
-                                        .child(brand_title),
-                                )
-                                .when(vw > 1140.0, |el| {
-                                    el.child(
-                                        div()
-                                            .h(px(20.))
-                                            .px_2()
-                                            .rounded(px(999.))
-                                            .bg(p.accent_soft)
-                                            .flex()
-                                            .items_center()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(p.accent)
-                                            .child("v0.0.3"),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    style_rect_button(
-                                        Button::new("titlebar-menu-file"),
-                                        CONTROL_H_COMPACT,
-                                        true,
-                                        vw,
-                                    )
-                                    .min_w(px(44.))
-                                    .px_2()
-                                    .text_sm()
-                                    .custom(flat_ghost_variant(cx, p.muted))
-                                    .label("文件")
-                                    .dropdown_menu(move |mut menu, _, _| {
-                                        let e1 = entity_file.clone();
-                                        let e2 = entity_file.clone();
-                                        let e3 = entity_file.clone();
-                                        let e4 = entity_file.clone();
-                                        let tgt = current_target.clone();
-                                        menu = menu
-                                            .item(
-                                                PopupMenuItem::new("新建 Workspace")
-                                                    .icon(Icon::new(IconName::Plus).small())
-                                                    .on_click(move |_, window, cx| {
-                                                        e1.update(cx, |app, cx| {
-                                                            app.open_create_workspace_dialog(
-                                                                window, cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            )
-                                            .item(
-                                                PopupMenuItem::new("添加目录到当前 Workspace")
-                                                    .icon(Icon::new(IconName::FolderOpen).small())
-                                                    .on_click(move |_, window, cx| {
-                                                        e2.update(cx, |app, cx| {
-                                                            app.pick_and_add_directory(window, cx);
-                                                        });
-                                                    }),
-                                            )
-                                            .separator()
-                                            .item(
-                                                PopupMenuItem::new("克隆 / 初始化新仓库...")
-                                                    .icon(icon_repository().small())
-                                                    .on_click(move |_, window, cx| {
-                                                        e3.update(cx, |app, cx| {
-                                                            app.open_clone_or_init_dialog(window, cx);
-                                                        });
-                                                    }),
-                                            );
-                                        if let Some(t) = tgt {
-                                            menu = menu.item(
-                                                PopupMenuItem::new("当前仓库远端与标签管理...")
-                                                    .icon(icon_tag().small())
-                                                    .on_click(move |_, window, cx| {
-                                                        let t_open = t.clone();
-                                                        e4.update(cx, |app, cx| {
-                                                            app.open_repository_management_dialog(
-                                                                t_open, window, cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            );
-                                        }
-                                        menu
-                                    }),
-                                )
-                                .child(
-                                    style_rect_button(
-                                        Button::new("titlebar-menu-help"),
-                                        CONTROL_H_COMPACT,
-                                        true,
-                                        vw,
-                                    )
-                                    .min_w(px(44.))
-                                    .px_2()
-                                    .text_sm()
-                                    .custom(flat_ghost_variant(cx, p.muted))
-                                    .label("帮助")
-                                    .dropdown_menu(move |menu, _, _| {
-                                        let e1 = entity_help.clone();
-                                        let e2 = entity_help.clone();
-                                        menu.item(
-                                            PopupMenuItem::new("快捷键与命令面板")
-                                                .icon(Icon::new(IconName::Search).small())
-                                                .on_click(move |_, window, cx| {
-                                                    e1.update(cx, |app, cx| {
-                                                        app.open_quick_jump_dialog(window, cx);
-                                                    });
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new("反馈问题")
-                                                .icon(Icon::new(IconName::ExternalLink).small())
-                                                .on_click(|_, _, _| {
-                                                    let _ =
-                                                        gitnest_runtime::ExternalToolLauncher::open_url(
-                                                            "https://github.com/juneszh/GitNest/issues",
-                                                        );
-                                                }),
-                                        )
-                                        .separator()
-                                        .item(
-                                            PopupMenuItem::new("版本 v0.0.3")
-                                                .icon(icon_sparkles().small())
-                                                .on_click(move |_, window, cx| {
-                                                    e2.update(cx, |app, cx| {
-                                                        app.open_version_about_dialog(window, cx);
-                                                    });
-                                                }),
-                                        )
-                                    }),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("titlebar-global-search")
-                        .w(px(search_w))
-                        .h(px(32.))
-                        .px_2()
-                        .rounded(px(RADIUS_MD))
-                        .bg(p.surface_2)
-                        .border_1()
-                        .border_color(p.border_soft)
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_quick_jump_dialog(window, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_sm()
-                                .text_color(p.muted)
-                                .child(Icon::new(IconName::Search).with_size(px(15.)))
-                                .child(div().truncate().child("搜索仓库、变更文件、分支或命令")),
-                        )
-                        .child(
-                            div()
-                                .h(px(22.))
-                                .px_1p5()
-                                .flex_shrink_0()
-                                .rounded(px(4.))
-                                .bg(p.surface)
-                                .border_1()
-                                .border_color(p.border)
-                                .flex()
-                                .items_center()
-                                .justify_center()
+                                .id("titlebar-runtime-status")
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label("运行时信息")
+                                .px_3()
+                                .font_family("Cascadia Code")
                                 .text_xs()
                                 .text_color(p.muted)
-                                .child("Ctrl K"),
-                        ),
-                ),
-        )
+                                .truncate()
+                                .child("正在连接本地服务…"),
+                        )
+                    })
+                    .child(render_titlebar_search_trigger(
+                        search_w,
+                        search_open,
+                        p,
+                        cx.listener(|this, _, window, cx| {
+                            this.open_global_search(window, cx);
+                        }),
+                    ))
+                    .child(render_titlebar_window_controls(
+                        is_maximized,
+                        p,
+                        cx.listener(|this, _, window, cx| {
+                            this.request_close_main_window(window, cx);
+                        }),
+                    )),
+            )
     }
 
-    /// 1:1 还原原版 `ActivityRail.tsx` + `shell.css`：
-    /// 48px 纵向主导航栏，36×36 按钮热区 + 20px 标准导航图标（未激活 `p.muted`，激活 `p.accent` + `p.accent_soft`）
+    /// 1:1 还原旧版 `ActivityRail.tsx` + `shell.css` + `overlays.css`：
+    /// 宽屏 52px / `<= 1240px` 48px，按钮 35×35，图标 20px，无代码分析项、无操作中心角标、无左侧额外竖条
     pub fn render_activity_rail(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
+        let vw = viewport_width_px(window);
+        let rail_w = if vw <= 1240.0 { 48.0 } else { 52.0 };
         let full_page = self.surface.is_full_page();
         let sidebar_hidden = self.sidebar_collapsed || full_page;
         let ws_active = matches!(
@@ -282,22 +124,53 @@ impl GitNestApp {
         );
         let ops_active = self.surface == ActiveMainSurface::Operations;
         let settings_active = self.surface == ActiveMainSurface::Settings;
-        let active_ops_count = self
-            .runtime_snap
-            .operations
-            .iter()
-            .filter(|op| op.state.is_active() && !op.background)
-            .count();
-        let selected_wt_path = self
+        let search_open = self.global_search_open;
+
+        let selected_wt_dir = self
             .current_target()
             .and_then(|t| self.runtime_snap.workspace.find_worktree(&t.worktree_id))
-            .map(|w| w.path.clone())
-            .or_else(|| self.runtime_snap.workspace.path.clone());
-        let is_dark = p.canvas.l < 0.5;
+            .filter(|w| !w.is_bare)
+            .map(|w| w.path.clone());
+        let resolved_terminal = self.resolve_default_terminal();
+        let terminal_disabled = selected_wt_dir.is_none()
+            || self.terminal_detecting
+            || self.terminal_launching
+            || resolved_terminal.is_none();
+        let terminal_tooltip: SharedString = if let Some(kind) = resolved_terminal {
+            format!("使用 {} 打开当前 Worktree", kind.label()).into()
+        } else if self.terminal_detecting {
+            "正在检测外部终端".into()
+        } else {
+            "未检测到支持的外部终端".into()
+        };
+
+        let is_light = resolve_effective_is_light(
+            self.runtime_snap.settings.appearance.theme,
+            self.runtime_snap
+                .settings
+                .appearance
+                .background_color
+                .as_deref(),
+        );
+        let is_dark = !is_light;
+        let sidebar_label = if sidebar_hidden {
+            "展开仓库目录"
+        } else {
+            "折叠仓库目录"
+        };
+        let sidebar_tooltip = (!full_page).then(|| SharedString::from(sidebar_label));
+        let theme_label = if is_dark {
+            "切换浅色主题"
+        } else {
+            "切换深色主题"
+        };
 
         div()
             .id("activity-rail")
-            .w(px(48.))
+            .test_support()
+            .role(Role::Navigation)
+            .aria_label("主导航")
+            .w(px(rail_w))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -315,98 +188,88 @@ impl GitNestApp {
                 } else {
                     icon_sidebar_collapse()
                 },
+                sidebar_label,
                 false,
                 full_page,
-                if sidebar_hidden {
-                    "展开仓库目录 (Ctrl+B)"
-                } else {
-                    "折叠仓库目录 (Ctrl+B)"
-                },
+                sidebar_tooltip,
                 p,
                 cx,
                 cx.listener(|this, _, _, cx| {
                     this.toggle_sidebar_collapsed(cx);
                 }),
             ))
-            .child(div().w(px(32.)).h(px(1.)).mb_1().bg(p.border_soft))
+            .child(
+                div()
+                    .w(px(rail_w - 12.0))
+                    .h(px(1.))
+                    .mb_1()
+                    .bg(p.border_soft),
+            )
             .child(rail_icon_slot(
                 "rail-nav-workspace",
                 icon_grid(),
+                "Workspace 总览",
                 ws_active,
                 false,
-                "Workspace 总览",
+                Some("Workspace 总览".into()),
                 p,
                 cx,
                 cx.listener(|this, _, _, cx| {
                     this.set_main_surface(ActiveMainSurface::WorkspaceMatrix, cx);
                 }),
             ))
-            .child(
-                Badge::new()
-                    .count(active_ops_count)
-                    .small()
-                    .child(rail_icon_slot(
-                        "rail-nav-operations",
-                        icon_operations(),
-                        ops_active,
-                        false,
-                        "操作中心",
-                        p,
-                        cx,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_main_surface(ActiveMainSurface::Operations, cx);
-                        }),
-                    )),
-            )
+            .child(rail_icon_slot(
+                "rail-nav-operations",
+                icon_operations(),
+                "操作中心",
+                ops_active,
+                false,
+                Some("操作中心".into()),
+                p,
+                cx,
+                cx.listener(|this, _, _, cx| {
+                    this.set_main_surface(ActiveMainSurface::Operations, cx);
+                }),
+            ))
             .child(rail_icon_slot(
                 "rail-open-search",
-                IconName::Search.into(),
+                icon_search(),
+                "全局搜索",
+                search_open,
                 false,
-                false,
-                "全局搜索 (Ctrl+K)",
+                Some("全局搜索".into()),
                 p,
                 cx,
                 cx.listener(|this, _, window, cx| {
-                    this.open_quick_jump_dialog(window, cx);
+                    this.open_global_search(window, cx);
                 }),
             ))
             .child(div().flex_1())
             .child({
-                let term_dir = selected_wt_path.clone();
-                let disabled = term_dir.is_none();
+                let term_dir = selected_wt_dir;
                 rail_icon_slot(
                     "rail-open-terminal",
                     icon_terminal(),
+                    "打开终端",
                     false,
-                    disabled,
-                    if disabled {
-                        "请先选择仓库或设置根目录"
-                    } else {
-                        "打开外部终端"
-                    },
+                    terminal_disabled,
+                    Some(terminal_tooltip),
                     p,
                     cx,
                     cx.listener(move |this, _, window, cx| {
-                        if let Some(dir) = &term_dir {
-                            this.launch_preferred_terminal(dir, window, cx);
+                        if let (Some(dir), Some(kind)) = (&term_dir, resolved_terminal) {
+                            this.launch_external_tool(kind, dir, window, cx);
                         }
                     }),
                 )
             })
             .child(rail_icon_slot(
                 "rail-toggle-theme",
-                if is_dark {
-                    IconName::Sun.into()
-                } else {
-                    IconName::Moon.into()
-                },
+                if is_dark { icon_sun() } else { icon_moon() },
+                theme_label,
                 false,
                 false,
-                if is_dark {
-                    "切换浅色主题"
-                } else {
-                    "切换深色主题"
-                },
+                Some(theme_label.into()),
                 p,
                 cx,
                 cx.listener(|this, _, _, cx| {
@@ -415,202 +278,743 @@ impl GitNestApp {
             ))
             .child(rail_icon_slot(
                 "rail-nav-settings",
-                IconName::Settings.into(),
+                icon_settings(),
+                "设置",
                 settings_active,
                 false,
-                "设置",
+                Some("设置".into()),
                 p,
                 cx,
                 cx.listener(|this, _, _, cx| {
-                    this.navigate_to_settings_section(SettingsSection::General, cx);
+                    this.set_main_surface(ActiveMainSurface::Settings, cx);
                 }),
             ))
     }
 
-    /// 1:1 还原原版 `StatusBar.tsx` + `overlays.css` (`<= 1240px` 隐藏首尾两段文案避免挤压裁切)
+    /// 1:1 还原旧版 `StatusBar.tsx` + `operation-center.css` + `overlays.css:948-950` (`<= 1240px` 隐藏首尾两段)
     pub fn render_status_bar(
         &self,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = GitNestPalette::from_cx(cx);
+        let p = GitNestPalette::from_cx(_cx);
         let wide = viewport_width_px(window) > 1240.0;
         let snap = &self.runtime_snap;
         let active_ops = snap
             .operations
             .iter()
-            .filter(|op| op.state.is_active() && !op.background)
+            .filter(|op| op.state.is_active())
             .count();
-        let dirty_repos = snap
-            .workspace
-            .targets()
-            .iter()
-            .filter(|t| {
-                snap.snapshots
-                    .get(&t.key())
-                    .is_some_and(|s| s.total_changes() > 0)
-            })
+        let changed_repos = snap
+            .snapshots
+            .values()
+            .filter(|s| s.staged + s.unstaged + s.untracked + s.conflicted > 0)
             .count();
-        let git_label = snap
-            .git_version
-            .as_deref()
-            .map(|v| format!("Git {v}"))
-            .unwrap_or_else(|| "正在检测 Git…".to_string());
-        let ws_summary = format!(
-            "{} 个仓库 · {} 个 Worktree · {} 个有变更",
-            snap.workspace.repositories.len(),
-            snap.workspace.worktrees.len(),
-            dirty_repos
-        );
-        let (monitor_text, is_warn) = if active_ops > 0 {
-            (format!("{active_ops} 个后台操作"), false)
+
+        let git_has_error = snap.git_error.is_some();
+        let git_label = if git_has_error {
+            "Git 不可用".to_string()
+        } else if let Some(v) = snap.git_version.as_deref() {
+            format!("Git {v}")
+        } else {
+            "正在检测 Git…".to_string()
+        };
+
+        let is_scanning = self.workspace_busy_op == Some("scanning");
+        let ws_summary = if self.workspace_busy_op == Some("switching") {
+            "正在切换 Workspace…".to_string()
+        } else if is_scanning {
+            "正在扫描 Workspace…".to_string()
+        } else if !self.workspace_restored {
+            "正在恢复 Workspace…".to_string()
+        } else {
+            format!(
+                "{} 个仓库 · {} 个 Worktree · {} 个有变更",
+                snap.workspace.repositories.len(),
+                snap.workspace.worktrees.len(),
+                changed_repos
+            )
+        };
+
+        let is_polling = snap.monitor.mode == MonitorMode::Polling;
+        let monitor_text = if active_ops > 0 {
+            format!("{active_ops} 个后台操作")
         } else {
             match snap.monitor.mode {
-                MonitorMode::Watching => ("文件监听中".to_string(), false),
-                MonitorMode::Polling => ("低频轮询".to_string(), true),
-                MonitorMode::Inactive => ("监听未启动".to_string(), false),
+                MonitorMode::Watching => "文件监听中".to_string(),
+                MonitorMode::Polling => "低频轮询".to_string(),
+                MonitorMode::Inactive => "监听未启动".to_string(),
             }
         };
 
         div()
             .id("app-status-bar")
+            .test_support()
+            .role(Role::ContentInfo)
+            .aria_label("状态栏")
             .h(px(24.))
             .w_full()
             .px_3()
             .flex_shrink_0()
             .flex()
             .items_center()
-            .justify_between()
+            .gap_4()
             .bg(p.titlebar)
             .border_t_1()
             .border_color(p.border_soft)
             .text_xs()
             .text_color(p.muted)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .when(wide, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(div().text_color(p.green).child(icon_check().xsmall()))
-                                .child("GitNest 已就绪"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(icon_repository().xsmall())
-                            .child(git_label),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(icon_layers().xsmall())
-                            .child(ws_summary),
-                    )
-                    .child(
-                        div()
-                            .id("status-bar-ops-trigger")
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .cursor_pointer()
-                            .text_color(if is_warn {
-                                p.yellow
-                            } else if active_ops > 0 {
-                                p.accent
-                            } else {
-                                p.muted
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_main_surface(ActiveMainSurface::Operations, cx);
-                            }))
-                            .child(if is_warn {
-                                Icon::new(IconName::TriangleAlert).xsmall()
-                            } else if active_ops > 0 {
-                                icon_refresh().xsmall()
-                            } else {
-                                icon_operations().xsmall()
-                            })
-                            .child(monitor_text),
-                    ),
-            )
+            .overflow_hidden()
             .when(wide, |el| {
                 el.child(
                     div()
+                        .id("status-bar-ready")
+                        .test_support()
                         .flex()
                         .items_center()
-                        .gap_3()
-                        .child(div().text_color(p.muted).child("v0.0.3")),
+                        .gap_1()
+                        .text_color(p.green)
+                        .child(icon_check().with_size(px(12.)))
+                        .child("GitNest 已就绪"),
+                )
+            })
+            .child(
+                div()
+                    .id("status-bar-git")
+                    .test_support()
+                    .aria_label(git_label.clone())
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(git_has_error, |el| el.text_color(p.yellow))
+                    .child(
+                        if git_has_error {
+                            icon_warning()
+                        } else {
+                            icon_repository()
+                        }
+                        .with_size(px(12.)),
+                    )
+                    .child(git_label),
+            )
+            .child(
+                div()
+                    .id("status-bar-workspace")
+                    .test_support()
+                    .aria_label(ws_summary.clone())
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        if is_scanning {
+                            icon_refresh()
+                        } else {
+                            icon_layers()
+                        }
+                        .with_size(px(12.)),
+                    )
+                    .child(ws_summary),
+            )
+            .child(
+                div()
+                    .id("status-bar-monitor")
+                    .test_support()
+                    .aria_label(monitor_text.clone())
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(is_polling, |el| el.text_color(p.yellow))
+                    .child(
+                        if is_polling {
+                            icon_warning()
+                        } else {
+                            icon_activity()
+                        }
+                        .with_size(px(12.)),
+                    )
+                    .child(monitor_text),
+            )
+            .child(div().flex_1().min_w_0())
+            .when_some(snap.cleanup_warning.clone(), |el, warn| {
+                el.child(
+                    Button::new("status-bar-cleanup-warning")
+                        .h(px(20.))
+                        .px_1()
+                        .gap_1()
+                        .custom(
+                            ButtonCustomVariant::new(_cx)
+                                .color(transparent_black())
+                                .foreground(p.yellow)
+                                .hover_foreground(p.yellow)
+                                .hover(transparent_black())
+                                .active(transparent_black()),
+                        )
+                        .icon(icon_warning().with_size(px(12.)))
+                        .label("Workspace 清理未完成")
+                        .tooltip(warn),
+                )
+            })
+            .when(wide, |el| {
+                el.child(
+                    div()
+                        .id("status-bar-version")
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .text_color(p.muted)
+                        .child(format!("v{}", self.app_version())),
                 )
             })
     }
+}
+
+fn render_titlebar_brand(version_pill: &str, show_pill: bool, p: GitNestPalette) -> Div {
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_2()
+        .h_full()
+        .px_3()
+        .child(
+            div()
+                .w(px(26.))
+                .h(px(26.))
+                .rounded(px(RADIUS_MD))
+                .bg(p.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(p.on_accent)
+                .child(icon_layers().with_size(px(15.))),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .text_color(p.text)
+                .child("GitNest"),
+        )
+        .when(show_pill, |el| {
+            el.child(
+                div()
+                    .id("titlebar-build-pill")
+                    .test_support()
+                    .h(px(20.))
+                    .px_2()
+                    .rounded(px(999.))
+                    .bg(p.accent_soft)
+                    .flex()
+                    .items_center()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(p.accent_strong)
+                    .child(version_pill.to_string()),
+            )
+        })
+}
+
+fn render_titlebar_menus(
+    entity_file: Entity<GitNestApp>,
+    entity_help: Entity<GitNestApp>,
+    version_menu_label: String,
+    p: GitNestPalette,
+    cx: &App,
+) -> impl IntoElement {
+    let menu_btn_variant = || {
+        ButtonCustomVariant::new(cx)
+            .color(transparent_black())
+            .foreground(p.muted)
+            .hover_foreground(p.text)
+            .hover(p.surface_hover)
+            .active(p.surface_hover)
+    };
+
+    div()
+        .id("titlebar-app-menu")
+        .test_support()
+        .role(Role::Navigation)
+        .aria_label("应用菜单")
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1()
+        .child(
+            Button::new("titlebar-menu-file")
+                .h(px(CONTROL_H_COMPACT))
+                .px_2()
+                .rounded(px(RADIUS_SM))
+                .text_sm()
+                .custom(menu_btn_variant())
+                .label("文件")
+                .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                    let e1 = entity_file.clone();
+                    menu.min_w(px(222.)).item(
+                        PopupMenuItem::new("新建 Workspace")
+                            .icon(icon_plus().with_size(px(14.)))
+                            .on_click(move |_, window, cx| {
+                                e1.update(cx, |app, cx| {
+                                    app.open_create_workspace_dialog(window, cx);
+                                });
+                            }),
+                    )
+                }),
+        )
+        .child(
+            Button::new("titlebar-menu-help")
+                .h(px(CONTROL_H_COMPACT))
+                .px_2()
+                .rounded(px(RADIUS_SM))
+                .text_sm()
+                .custom(menu_btn_variant())
+                .label("帮助")
+                .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                    let e1 = entity_help.clone();
+                    let e2 = entity_help.clone();
+                    menu.min_w(px(222.))
+                        .item(
+                            PopupMenuItem::new("快捷键与命令面板")
+                                .icon(icon_search().with_size(px(14.)))
+                                .on_click(move |_, window, cx| {
+                                    e1.update(cx, |app, cx| {
+                                        app.open_global_search(window, cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("反馈问题")
+                                .icon(icon_external().with_size(px(14.)))
+                                .on_click(|_, _, cx| {
+                                    cx.open_url(GITNEST_ISSUES_NEW_URL);
+                                }),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new(version_menu_label.clone())
+                                .icon(icon_sparkles().with_size(px(14.)))
+                                .on_click(move |_, window, cx| {
+                                    e2.update(cx, |app, cx| {
+                                        app.open_version_dialog_from_titlebar(window, cx);
+                                    });
+                                }),
+                        )
+                }),
+        )
+}
+
+fn render_titlebar_search_trigger(
+    search_w: f32,
+    search_open: bool,
+    p: GitNestPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let bg = if search_open {
+        p.surface_hover
+    } else {
+        p.surface_2
+    };
+    let border = if search_open { p.border } else { p.border_soft };
+    let fg = if search_open { p.text } else { p.muted };
+
+    div()
+        .id("titlebar-global-search")
+        .test_support()
+        .role(Role::Button)
+        .aria_label("搜索仓库、变更文件、分支或命令")
+        .w(px(search_w))
+        .h(px(CONTROL_H_COMPACT))
+        .mx_2()
+        .px_2()
+        .flex_shrink_0()
+        .rounded(px(RADIUS_MD))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(|s| {
+            s.bg(p.surface_hover)
+                .border_color(p.border)
+                .text_color(p.text)
+        })
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .tooltip(|window, cx| Tooltip::new("全局搜索（Ctrl K）").build(window, cx))
+        .on_mouse_down(MouseButton::Left, |_, window, _| {
+            window.prevent_default();
+        })
+        .on_click(on_click)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .text_sm()
+                .child(icon_search().with_size(px(15.)))
+                .child(div().truncate().child("搜索仓库、变更文件、分支或命令")),
+        )
+        .child(
+            div()
+                .h(px(22.))
+                .px_1()
+                .flex_shrink_0()
+                .rounded(px(RADIUS_SM))
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(p.muted)
+                .child("Ctrl K"),
+        )
+}
+
+fn render_titlebar_window_controls(
+    is_maximized: bool,
+    p: GitNestPalette,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let max_label: &'static str = if is_maximized { "还原" } else { "最大化" };
+    let white: Hsla = rgb(0xffffff).into();
+
+    div()
+        .id("titlebar-window-actions")
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .h_full()
+        .child(
+            div()
+                .id("titlebar-win-minimize")
+                .test_support()
+                .role(Role::Button)
+                .aria_label("最小化")
+                .window_control_area(WindowControlArea::Min)
+                .w(px(CONTROL_H_REGULAR))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(p.muted)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.surface_hover).text_color(p.text))
+                .tooltip(|window, cx| Tooltip::new("最小化").build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.prevent_default();
+                })
+                .on_click(|_, window, _| window.minimize_window())
+                .child(icon_minimize().with_size(px(16.))),
+        )
+        .child(
+            div()
+                .id("titlebar-win-maximize")
+                .test_support()
+                .role(Role::Button)
+                .aria_label(max_label)
+                .window_control_area(WindowControlArea::Max)
+                .w(px(CONTROL_H_REGULAR))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(p.muted)
+                .cursor_pointer()
+                .hover(|s| s.bg(p.surface_hover).text_color(p.text))
+                .tooltip(move |window, cx| Tooltip::new(max_label).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.prevent_default();
+                })
+                .on_click(|_, window, _| window.zoom_window())
+                .child(
+                    if is_maximized {
+                        icon_restore()
+                    } else {
+                        icon_maximize()
+                    }
+                    .with_size(px(14.)),
+                ),
+        )
+        .child(
+            div()
+                .id("titlebar-win-close")
+                .test_support()
+                .role(Role::Button)
+                .aria_label("关闭")
+                .window_control_area(WindowControlArea::Close)
+                .w(px(CONTROL_H_REGULAR))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(p.muted)
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.window_close).text_color(white))
+                .tooltip(|window, cx| Tooltip::new("关闭").build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.prevent_default();
+                })
+                .on_click(on_close)
+                .child(icon_close().with_size(px(16.))),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn rail_icon_slot(
     id: &'static str,
     icon: Icon,
+    aria_label: &'static str,
     active: bool,
     disabled: bool,
-    tooltip: &'static str,
+    tooltip: Option<SharedString>,
     p: GitNestPalette,
     cx: &App,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let fg = if active { p.accent } else { p.muted };
+    let hover_fg = if active { p.accent } else { p.text };
     let bg = if active {
         p.accent_soft
     } else {
         transparent_black()
     };
+    let hover_bg = if active {
+        p.accent_soft
+    } else {
+        p.surface_hover
+    };
 
-    div()
-        .relative()
+    Button::new(id)
+        .accessibility_label(aria_label)
         .w(px(CONTROL_H_REGULAR))
         .h(px(CONTROL_H_REGULAR))
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(active, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .left(px(-6.))
-                    .top(px(8.))
-                    .w(px(3.))
-                    .h(px(20.))
-                    .rounded_r(px(2.))
-                    .bg(p.accent),
-            )
-        })
-        .child(
-            Button::new(id)
-                .w(px(CONTROL_H_REGULAR))
-                .h(px(CONTROL_H_REGULAR))
-                .p(px(0.))
-                .rounded(px(RADIUS_MD))
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(bg)
-                        .foreground(fg)
-                        .hover_foreground(fg)
-                        .hover(bg)
-                        .active(p.surface_3),
-                )
-                .when(active, |b| b.bg(p.accent_soft))
-                .disabled(disabled)
-                .icon(icon.with_size(px(20.)))
-                .tooltip(tooltip)
-                .on_click(on_click),
+        .p(px(0.))
+        .rounded(px(RADIUS_MD))
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .color(bg)
+                .foreground(fg)
+                .hover_foreground(hover_fg)
+                .hover(hover_bg)
+                .active(p.surface_3),
         )
+        .when(active, |b| b.bg(p.accent_soft))
+        .disabled(disabled)
+        .icon(icon.with_size(px(20.)))
+        .when_some(tooltip, |b, tip| b.tooltip(tip))
+        .on_click(on_click)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{
+        RepoWorkbenchTab, repository_tab_for_target_switch, resolve_startup_navigation,
+        should_open_global_search,
+    };
+    use core::prelude::v1::test;
+    use gitnest_core::{AppSettings, LastContentView, ThemePolarity, WorkspaceTabPreference};
+    use gitnest_storage::{DataRegistry, GitNestStorage};
+    use gpui_kit::base::Root;
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
+
+    fn make_isolated_runtime(tag: &str) -> std::sync::Arc<gitnest_runtime::WorkspaceRuntime> {
+        let dir =
+            std::env::temp_dir().join(format!("gitnest_m0_test_{}_{}", tag, uuid::Uuid::new_v4()));
+        let registry = DataRegistry::from_root(dir).expect("init isolated data registry");
+        let storage = GitNestStorage::from_registry(registry);
+        gitnest_runtime::WorkspaceRuntime::bootstrap_with_storage(storage)
+            .expect("bootstrap isolated runtime")
+    }
+
+    fn open_test_app_window(
+        cx: &mut TestAppContext,
+        tag: &str,
+    ) -> (WindowHandle<Root>, Entity<GitNestApp>) {
+        let rt = make_isolated_runtime(tag);
+        let mut content = None;
+        let handle = cx.open_window(size(px(1440.), px(900.)), |window, cx| {
+            let view = cx.new(|cx| GitNestApp::new(rt, window, cx));
+            content = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        (handle, content.expect("window builder created GitNestApp"))
+    }
+
+    #[core::prelude::v1::test]
+    fn navigation_shortcuts_and_target_switch_match_legacy_navigation_test_ts() {
+        for tab in [
+            RepoWorkbenchTab::Overview,
+            RepoWorkbenchTab::Changes,
+            RepoWorkbenchTab::History,
+            RepoWorkbenchTab::BranchesAndStashes,
+            RepoWorkbenchTab::Worktrees,
+        ] {
+            assert_eq!(repository_tab_for_target_switch(Some(tab)), tab);
+        }
+        assert_eq!(
+            repository_tab_for_target_switch(None),
+            RepoWorkbenchTab::Overview
+        );
+
+        assert!(!should_open_global_search(
+            "k", true, false, true, false, false
+        ));
+        assert!(should_open_global_search(
+            "k", true, false, false, false, false
+        ));
+        assert!(should_open_global_search(
+            "K", true, false, false, false, false
+        ));
+        assert!(!should_open_global_search(
+            "k", true, false, false, true, false
+        ));
+        assert!(!should_open_global_search(
+            "k", true, false, false, false, true
+        ));
+        assert!(!should_open_global_search(
+            "k", false, false, false, false, false
+        ));
+        assert!(!should_open_global_search(
+            "k", true, true, false, false, false
+        ));
+
+        let mut settings = AppSettings::default();
+        settings.general.restore_last_view = true;
+        settings.navigation.last_content_view = LastContentView::Repository;
+        settings.navigation.workspace_tab = WorkspaceTabPreference::Activity;
+        assert_eq!(
+            resolve_startup_navigation(&settings, false),
+            (
+                ActiveMainSurface::WorkspaceMatrix,
+                WorkspaceTabPreference::Overview,
+                RepoWorkbenchTab::Overview,
+            )
+        );
+    }
+
+    #[gpui_kit::test]
+    fn global_ctrl_k_opens_search_without_input_focus_and_activity_rail_follows_legacy_rules(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        cx.update(|_cx| gpui_kit::component::set_locale("zh-CN"));
+        let (handle, app) = open_test_app_window(cx, "ctrl_k_rail");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            // 1. 启动后无输入框聚焦，直接按下真实 Ctrl+K 立即打开全局搜索，再次按 Esc 关闭
+            assert!(!window.has_focused_input(cx));
+            window.press("ctrl-k", cx);
+            assert!(
+                app.read(cx).global_search_open,
+                "Ctrl+K without input focus must open global search"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+
+            // 2. 活动栏主导航顺序：Workspace 总览 在 操作中心 上方，且无“代码分析”按钮
+            let ws_bounds = window.find("rail-nav-workspace").bounds();
+            let ops_bounds = window.find("rail-nav-operations").bounds();
+            assert!(
+                ws_bounds.origin.y < ops_bounds.origin.y,
+                "Workspace 总览 must appear above 操作中心"
+            );
+            assert!(window.try_find_by_label("代码分析").is_none());
+
+            // 3. 非全页视图可点击折叠/展开侧栏；进入“设置”全页视图后侧栏开关禁用且自动关闭详情面板
+            app.update(cx, |a, cx| {
+                a.inspector_open = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("rail-toggle-sidebar", cx);
+            assert!(app.read(cx).sidebar_collapsed);
+
+            window.click("rail-nav-settings", cx);
+            assert_eq!(
+                (app.read(cx).surface, app.read(cx).inspector_open),
+                (ActiveMainSurface::Settings, false)
+            );
+            assert_eq!(
+                window.find("rail-toggle-sidebar").disabled(),
+                Some(true),
+                "sidebar toggle must be disabled on full-page Settings view"
+            );
+
+            // 4. 在点击导航按钮后（焦点不在任何输入框）再次按 Ctrl+K 依然打开全局搜索
+            window.press("ctrl-k", cx);
+            assert!(app.read(cx).global_search_open);
+        })
+        .expect("update test window");
+    }
+
+    #[gpui_kit::test]
+    fn titlebar_menus_and_theme_toggle_match_legacy_behavior(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|_cx| gpui_kit::component::set_locale("zh-CN"));
+        let (handle, app) = open_test_app_window(cx, "titlebar_menus");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            // 1. “文件”菜单仅有“新建 Workspace”一项（已移除新版多余的 3 项）
+            window.click("titlebar-menu-file", cx);
+            assert!(window.try_find_by_label("新建 Workspace").is_some());
+            assert!(
+                window
+                    .try_find_by_label("添加目录到当前 Workspace")
+                    .is_none()
+            );
+            assert!(window.try_find_by_label("克隆 / 初始化新仓库...").is_none());
+            window.press("escape", cx);
+            window.render_frame(cx);
+
+            // 2. “帮助” → “反馈问题”打开 junxin367/GitNest/issues/new（而非 juneszh）
+            window.click("titlebar-menu-help", cx);
+            let feedback_center = window.find_by_label("反馈问题").bounds().center();
+            window.pointer_down(feedback_center, MouseButton::Left, cx);
+            window.pointer_up(feedback_center, MouseButton::Left, cx);
+
+            // 3. 主题切换保留自定义 ui_color，仅在自定义 background_color 极性与目标主题相反时清除它
+            app.update(cx, |a, cx| {
+                let mut s = a.runtime_snap.settings.clone();
+                s.appearance.theme = ThemePolarity::Dark;
+                s.appearance.ui_color = Some("#7aa2f7".into());
+                s.appearance.background_color = Some("#1a1b26".into());
+                let _ = a.runtime.update_settings(s, None);
+                a.sync_from_runtime(cx);
+            });
+            window.render_frame(cx);
+            window.click("rail-toggle-theme", cx);
+            let ap = app.read(cx).runtime_snap.settings.appearance.clone();
+            assert_eq!(ap.theme, ThemePolarity::Light);
+            assert_eq!(ap.ui_color.as_deref(), Some("#7aa2f7"));
+            assert_eq!(
+                ap.background_color, None,
+                "conflicting dark custom backgroundColor must clear when toggling to Light"
+            );
+
+            // 4. 页面骨架屏在切换 Workspace 等待态展示对应中文无障碍标签
+            app.update(cx, |a, cx| {
+                a.surface = ActiveMainSurface::Settings;
+                a.workspace_busy_op = Some("switching");
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let skel = window.find("app-page-loading-skeleton");
+            assert_eq!(skel.label(), Some("正在读取应用设置"));
+        })
+        .expect("update test window");
+
+        assert_eq!(cx.opened_url().as_deref(), Some(GITNEST_ISSUES_NEW_URL));
+    }
 }

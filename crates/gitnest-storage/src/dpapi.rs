@@ -33,7 +33,9 @@ impl CredentialVault {
         }
         if let Err(err) = fs::rename(&tmp, &target) {
             let _ = fs::remove_file(&tmp);
-            return Err(GitNestError::Storage(format!("保存凭据原子替换失败: {err}")));
+            return Err(GitNestError::Storage(format!(
+                "保存凭据原子替换失败: {err}"
+            )));
         }
         Ok(())
     }
@@ -118,7 +120,11 @@ fn protect_bytes_with_entropy(plain: &[u8], entropy: Option<&[u8]>) -> Result<Ve
         }
     }
 
-    let mut input_vec = if plain.is_empty() { vec![0u8; 1] } else { plain.to_vec() };
+    let mut input_vec = if plain.is_empty() {
+        vec![0u8; 1]
+    } else {
+        plain.to_vec()
+    };
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: plain.len() as u32,
         pbData: input_vec.as_mut_ptr(),
@@ -262,7 +268,11 @@ mod tests {
 
         vault.save_secret(key_ref, secret).expect("save secret");
         let on_disk = fs::read(vault.secret_path(key_ref)).expect("read cipher bytes");
-        assert!(!on_disk.windows(secret.len()).any(|w| w == secret.as_bytes()));
+        assert!(
+            !on_disk
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes())
+        );
         assert_eq!(
             vault.read_secret(key_ref).expect("read secret").as_deref(),
             Some(secret)

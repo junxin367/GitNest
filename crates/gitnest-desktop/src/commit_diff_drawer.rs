@@ -1,17 +1,25 @@
 use crate::app::GitNestApp;
-use crate::icons::{icon_file_code, icon_history};
+use crate::icons::{icon_file_code, icon_files, icon_history, icon_warning};
 use crate::theme::GitNestPalette;
-use crate::ui_primitives::{CONTROL_H_COMPACT, flat_bordered_button, flat_icon_button};
-use gitnest_core::{
-    MAX_DIFF_COMMIT_DETAIL_WIDTH, MIN_DIFF_COMMIT_DETAIL_WIDTH, RepositoryTarget,
+use crate::ui_primitives::{
+    AppToastTone, CONTROL_H_COMPACT, empty_state_block, flat_bordered_button, flat_icon_button,
+    push_app_toast, style_rect_button,
 };
+use gitnest_core::{
+    DiffDisplayPreference, MAX_DIFF_COMMIT_DETAIL_WIDTH, MIN_DIFF_COMMIT_DETAIL_WIDTH,
+    MediaPreviewKind, RepositoryTarget,
+};
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
     Icon, IconName, Sizable as _, StyledExt as _,
-    diff::{Diff, DiffChangeIndicator, DiffFile},
+    button::{Button, ButtonVariants as _},
+    diff::{Diff, DiffChangeIndicator, DiffFile, DiffMode},
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     resizable::{HandleEdge, resize_handle},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -36,21 +44,37 @@ impl GitNestApp {
         cx: &mut Context<Self>,
     ) {
         self.commit_drawer_file = Some((commit_hash.clone(), file_path.clone()));
+        self.commit_drawer_loading = true;
+        self.commit_drawer_error = None;
+        self.commit_drawer_media = None;
         self.diff_search_open = false;
         self.diff_search_hits.clear();
         self.diff_search_active_ix = 0;
+        let pref_mode = match self.runtime_snap.settings.diff.layout {
+            DiffDisplayPreference::Split => DiffMode::Split,
+            DiffDisplayPreference::Unified => DiffMode::Unified,
+        };
+        let ctx_lines = self.runtime_snap.settings.diff.context_lines;
+        self.commit_drawer_diff_state.update(cx, |d, cx| {
+            d.set_mode(pref_mode, cx);
+            d.set_context_lines(Some(ctx_lines), cx);
+        });
         cx.notify();
 
         let rt = Arc::clone(&self.runtime);
-        let ctx_lines = self.runtime_snap.settings.diff.context_lines;
         let expect_hash = commit_hash.clone();
         let expect_file = file_path.clone();
         self._commit_drawer_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let res = cx
+            let t_media = target.clone();
+            let fp_media = file_path.clone();
+            let (media_opt, patch_res) = cx
                 .background_spawn(async move {
                     rt.block_on(async {
-                        rt.load_commit_file_patch(&target, &commit_hash, &file_path, ctx_lines)
-                            .await
+                        let media = rt.inspect_media_preview(&t_media, &fp_media).await;
+                        let patch: gitnest_core::Result<String> = rt
+                            .load_commit_file_patch(&target, &commit_hash, &file_path, ctx_lines)
+                            .await;
+                        (media, patch)
                     })
                 })
                 .await;
@@ -58,18 +82,30 @@ impl GitNestApp {
                 if app.commit_drawer_file.as_ref() != Some(&(expect_hash, expect_file.clone())) {
                     return;
                 }
-                if let Ok(patch) = res {
-                    let parsed = DiffFile::parse(&patch).unwrap_or_default();
-                    app.commit_drawer_last_patch = Some((expect_file, patch));
-                    app.commit_drawer_diff_state
-                        .update(cx, |d, cx| d.set_files(parsed, cx));
+                app.commit_drawer_loading = false;
+                app.commit_drawer_media = media_opt;
+                match patch_res {
+                    Ok(patch) => {
+                        let parsed = DiffFile::parse(&patch).unwrap_or_default();
+                        app.commit_drawer_last_patch = Some((expect_file, patch));
+                        app.commit_drawer_diff_state
+                            .update(cx, |d, cx| d.set_files(parsed, cx));
+                    }
+                    Err(err) => {
+                        app.commit_drawer_error = Some(err.to_string());
+                    }
                 }
                 cx.notify();
             });
         }));
     }
 
-    pub fn set_commit_drawer_width(&mut self, width_px: u32, persist: bool, cx: &mut Context<Self>) {
+    pub fn set_commit_drawer_width(
+        &mut self,
+        width_px: u32,
+        persist: bool,
+        cx: &mut Context<Self>,
+    ) {
         let clamped = width_px.clamp(MIN_DIFF_COMMIT_DETAIL_WIDTH, MAX_DIFF_COMMIT_DETAIL_WIDTH);
         if self.runtime_snap.settings.diff.commit_detail_width == clamped && !persist {
             return;
@@ -85,32 +121,36 @@ impl GitNestApp {
         }
     }
 
-    pub fn adjust_commit_drawer_width(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let updated = (self.runtime_snap.settings.diff.commit_detail_width as i32 + delta)
-            .clamp(
-                MIN_DIFF_COMMIT_DETAIL_WIDTH as i32,
-                MAX_DIFF_COMMIT_DETAIL_WIDTH as i32,
-            ) as u32;
-        self.set_commit_drawer_width(updated, true, cx);
-    }
-
     pub fn render_commit_diff_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
-        let (_hash, file_path) = self.commit_drawer_file.clone().unwrap_or_default();
+        let (commit_hash, file_path) = self.commit_drawer_file.clone().unwrap_or_default();
         let file_stats = self
             .selected_commit_detail
             .as_ref()
             .and_then(|d| d.files.iter().find(|f| f.path == file_path))
             .map(|f| (f.additions.unwrap_or(0), f.deletions.unwrap_or(0), f.binary));
-        let width_px = (self.runtime_snap.settings.diff.commit_detail_width)
-            .clamp(MIN_DIFF_COMMIT_DETAIL_WIDTH, MAX_DIFF_COMMIT_DETAIL_WIDTH) as f32;
-        let ctx_expanded = self.commit_drawer_diff_state.read(cx).context_lines().is_none();
+        let is_binary = file_stats.is_some_and(|(_, _, b)| b);
+        let is_media = self.commit_drawer_media.is_some();
+        let width_px = self
+            .runtime_snap
+            .settings
+            .diff
+            .commit_detail_width
+            .clamp(MIN_DIFF_COMMIT_DETAIL_WIDTH, MAX_DIFF_COMMIT_DETAIL_WIDTH)
+            as f32;
+        let cur_mode = self.commit_drawer_diff_state.read(cx).mode();
+        let ctx_expanded = self
+            .commit_drawer_diff_state
+            .read(cx)
+            .context_lines()
+            .is_none();
         let target_opt = self.current_target();
         let fp_copy = file_path.clone();
         let fp_hist = file_path.clone();
 
         div()
             .id("commit-diff-drawer")
+            .test_support()
             .relative()
             .w(px(width_px))
             .max_w(relative(0.65))
@@ -162,7 +202,6 @@ impl GitNestApp {
                 ),
             )
             .child(
-                // 顶栏 `.commit-diff-drawer-head` + `.diff-viewer-file-header` 合一，杜绝双层重复文件头
                 div()
                     .h(px(40.))
                     .px_3()
@@ -186,10 +225,17 @@ impl GitNestApp {
                                 flat_icon_button("drawer-copy-path", CONTROL_H_COMPACT, false, cx)
                                     .icon(icon_file_code().small())
                                     .tooltip("复制完整文件路径")
-                                    .on_click(move |_, _, cx| {
+                                    .on_click(move |_, window, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             fp_copy.clone(),
                                         ));
+                                        push_app_toast(
+                                            window,
+                                            cx,
+                                            "文件路径已复制",
+                                            fp_copy.clone(),
+                                            AppToastTone::Success,
+                                        );
                                     }),
                             )
                             .child(
@@ -198,14 +244,14 @@ impl GitNestApp {
                                     .font_semibold()
                                     .truncate()
                                     .text_color(p.text)
-                                    .child(file_path),
+                                    .child(file_path.clone()),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1p5()
+                            .gap_1()
                             .flex_shrink_0()
                             .when_some(file_stats, |el, (add, del, bin)| {
                                 if bin {
@@ -224,11 +270,94 @@ impl GitNestApp {
                                                     .text_color(p.green)
                                                     .child(format!("+{add}")),
                                             )
-                                            .child(div().text_color(p.red).child(format!("-{del}"))),
+                                            .child(
+                                                div().text_color(p.red).child(format!("-{del}")),
+                                            ),
                                     )
                                 }
                             })
-                            .when_some(target_opt, |el, t| {
+                            .when(!is_binary && !is_media, |el| {
+                                let split = cur_mode == DiffMode::Split;
+                                let wrap = self.commit_drawer_wrap;
+                                el.child(
+                                    if split {
+                                        style_rect_button(
+                                            Button::new("drawer-mode-split").primary(),
+                                            CONTROL_H_COMPACT,
+                                            true,
+                                            1200.0,
+                                        )
+                                    } else {
+                                        flat_bordered_button(
+                                            "drawer-mode-split",
+                                            CONTROL_H_COMPACT,
+                                            true,
+                                            1200.0,
+                                            cx,
+                                        )
+                                    }
+                                    .label("并排")
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.commit_drawer_diff_state.update(cx, |d, cx| {
+                                                d.set_mode(DiffMode::Split, cx)
+                                            });
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    if !split {
+                                        style_rect_button(
+                                            Button::new("drawer-mode-unified").primary(),
+                                            CONTROL_H_COMPACT,
+                                            true,
+                                            1200.0,
+                                        )
+                                    } else {
+                                        flat_bordered_button(
+                                            "drawer-mode-unified",
+                                            CONTROL_H_COMPACT,
+                                            true,
+                                            1200.0,
+                                            cx,
+                                        )
+                                    }
+                                    .label("统一")
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.commit_drawer_diff_state.update(cx, |d, cx| {
+                                                d.set_mode(DiffMode::Unified, cx)
+                                            });
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    if wrap {
+                                        style_rect_button(
+                                            Button::new("drawer-toggle-wrap").primary(),
+                                            CONTROL_H_COMPACT,
+                                            true,
+                                            1200.0,
+                                        )
+                                    } else {
+                                        flat_bordered_button(
+                                            "drawer-toggle-wrap",
+                                            CONTROL_H_COMPACT,
+                                            true,
+                                            1200.0,
+                                            cx,
+                                        )
+                                    }
+                                    .label("自动换行")
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.commit_drawer_wrap = !this.commit_drawer_wrap;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            })
+                            .when_some(target_opt.clone(), |el, t| {
                                 el.child(
                                     flat_bordered_button(
                                         "drawer-file-history",
@@ -239,58 +368,18 @@ impl GitNestApp {
                                     )
                                     .icon(icon_history().xsmall())
                                     .label("文件历史")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_file_history_dialog(
-                                            t.clone(),
-                                            fp_hist.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.open_file_history_dialog(
+                                                t.clone(),
+                                                fp_hist.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
                                 )
                             })
-                            .child(
-                                flat_icon_button(
-                                    "drawer-search-toggle",
-                                    CONTROL_H_COMPACT,
-                                    self.diff_search_open,
-                                    cx,
-                                )
-                                .icon(Icon::new(IconName::Search).small())
-                                .tooltip("在提交 Diff 中搜索 (Ctrl+F)")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.diff_search_open {
-                                        this.close_diff_search(window, cx);
-                                    } else {
-                                        this.open_diff_search(window, cx);
-                                    }
-                                })),
-                            )
-                            .child(
-                                flat_bordered_button(
-                                    "drawer-ctx-toggle",
-                                    CONTROL_H_COMPACT,
-                                    true,
-                                    1200.0,
-                                    cx,
-                                )
-                                .label(if ctx_expanded { "恢复精简" } else { "展开全部" })
-                                .tooltip(if ctx_expanded {
-                                    "恢复默认 3 行上下文"
-                                } else {
-                                    "展开当前已加载的全部上下文"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.commit_drawer_diff_state.update(cx, |d, cx| {
-                                        let next = if d.context_lines().is_some() {
-                                            None
-                                        } else {
-                                            Some(3)
-                                        };
-                                        d.set_context_lines(next, cx);
-                                    });
-                                })),
-                            )
                             .child(
                                 flat_icon_button("drawer-close", CONTROL_H_COMPACT, false, cx)
                                     .icon(IconName::Close)
@@ -303,25 +392,176 @@ impl GitNestApp {
                             ),
                     ),
             )
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .size_full()
-                    .overflow_hidden()
-                    .bg(p.canvas)
-                    .child(
-                        Diff::new(&self.commit_drawer_diff_state)
+            .child(self.render_commit_drawer_body(
+                target_opt,
+                commit_hash,
+                file_path,
+                is_binary,
+                ctx_expanded,
+                p,
+                cx,
+            ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_commit_drawer_body(
+        &self,
+        target_opt: Option<RepositoryTarget>,
+        commit_hash: String,
+        file_path: String,
+        is_binary: bool,
+        ctx_expanded: bool,
+        p: GitNestPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let entity_ctx = cx.entity().clone();
+        let has_parsed_files = !self.commit_drawer_diff_state.read(cx).files().is_empty();
+
+        let inner = if self.commit_drawer_loading {
+            empty_state_block(
+                Icon::new(IconName::LoaderCircle),
+                "读取提交 Diff…",
+                "正在读取该提交中的变更文件。",
+                None,
+                p,
+            )
+            .into_any_element()
+        } else if let Some(ref err) = self.commit_drawer_error {
+            let retry_btn = target_opt.map(|t| {
+                let h = commit_hash.clone();
+                let fp = file_path.clone();
+                flat_bordered_button("drawer-retry", CONTROL_H_COMPACT, true, 1200.0, cx)
+                    .label("重试")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_commit_diff_drawer(t.clone(), h.clone(), fp.clone(), window, cx);
+                    }))
+                    .into_any_element()
+            });
+            empty_state_block(
+                icon_warning(),
+                "提交 Diff 读取失败",
+                err.clone(),
+                retry_btn,
+                p,
+            )
+            .into_any_element()
+        } else if let Some(ref media) = self.commit_drawer_media {
+            match media.kind {
+                MediaPreviewKind::Oversized => empty_state_block(
+                    icon_warning(),
+                    "媒体文件超过 50 MB 预览上限",
+                    "媒体文件超过 50 MB 预览上限，请通过外部应用打开查看。",
+                    None,
+                    p,
+                )
+                .into_any_element(),
+                MediaPreviewKind::Unavailable | MediaPreviewKind::DecodeError => empty_state_block(
+                    icon_warning(),
+                    "媒体预览不可用",
+                    media
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "无法解码该媒体文件。".to_string()),
+                    None,
+                    p,
+                )
+                .into_any_element(),
+                MediaPreviewKind::Image => {
+                    if let Some(ref p_str) = media.temp_file_path {
+                        div()
+                            .id("drawer-media-preview")
+                            .test_support()
                             .size_full()
-                            .line_number(true)
-                            .syntax_highlight(true)
-                            .header_visible(false)
-                            .soft_wrap(false)
-                            .change_indicator(DiffChangeIndicator::Signs),
-                    )
-                    .when(self.diff_search_open, |el| {
-                        el.child(self.render_floating_diff_search_popover(cx))
-                    }),
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .p_4()
+                            .child(img(PathBuf::from(p_str)).max_w(px(520.)).max_h(px(420.)))
+                            .into_any_element()
+                    } else {
+                        empty_state_block(
+                            icon_files(),
+                            "图片预览",
+                            format!("{} ({} 字节)", media.mime_type, media.byte_size),
+                            None,
+                            p,
+                        )
+                        .into_any_element()
+                    }
+                }
+                MediaPreviewKind::Video | MediaPreviewKind::Audio => empty_state_block(
+                    icon_files(),
+                    "音视频媒体文件",
+                    format!("{} ({} 字节)", media.mime_type, media.byte_size),
+                    None,
+                    p,
+                )
+                .into_any_element(),
+            }
+        } else if is_binary {
+            empty_state_block(
+                icon_files(),
+                "二进制文件",
+                "二进制文件不在 Renderer 中加载内容。",
+                None,
+                p,
+            )
+            .into_any_element()
+        } else if !has_parsed_files {
+            empty_state_block(
+                icon_files(),
+                "没有文本内容差异",
+                "该文件在本次提交中没有可显示的文本行差异。",
+                None,
+                p,
+            )
+            .into_any_element()
+        } else {
+            let menu_label = if ctx_expanded {
+                "恢复精简"
+            } else {
+                "展开全部上下文"
+            };
+            div()
+                .size_full()
+                .context_menu(move |menu: PopupMenu, _, _| {
+                    let ent = entity_ctx.clone();
+                    menu.item(PopupMenuItem::new(menu_label).on_click(move |_, _, cx| {
+                        ent.update(cx, |app, cx| {
+                            let def_ctx = app.runtime_snap.settings.diff.context_lines;
+                            app.commit_drawer_diff_state.update(cx, |d, cx| {
+                                let next = if d.context_lines().is_some() {
+                                    None
+                                } else {
+                                    Some(def_ctx)
+                                };
+                                d.set_context_lines(next, cx);
+                            });
+                        });
+                    }))
+                })
+                .child(
+                    Diff::new(&self.commit_drawer_diff_state)
+                        .size_full()
+                        .line_number(true)
+                        .syntax_highlight(true)
+                        .header_visible(false)
+                        .soft_wrap(self.commit_drawer_wrap)
+                        .change_indicator(DiffChangeIndicator::Signs),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .relative()
+            .flex_1()
+            .size_full()
+            .overflow_hidden()
+            .bg(p.canvas)
+            .child(inner)
+            .when(
+                self.diff_search_open && self.commit_drawer_media.is_none(),
+                |el| el.child(self.render_floating_diff_search_popover(cx)),
             )
     }
 }

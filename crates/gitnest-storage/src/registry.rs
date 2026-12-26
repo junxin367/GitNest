@@ -23,6 +23,8 @@ pub struct DataRegistry {
     pub workspace_operations_dir: PathBuf,
     pub legacy_default_operations: PathBuf,
     pub credential_vault_dir: PathBuf,
+    pub update_state: PathBuf,
+    pub update_downloads_dir: PathBuf,
 }
 
 impl DataRegistry {
@@ -111,6 +113,8 @@ impl DataRegistry {
             workspace_operations_dir: root.join("operations").join("items"),
             legacy_default_operations: root.join("operations").join("default.operations.json"),
             credential_vault_dir: root.join("accounts").join("credentials"),
+            update_state: root.join("updates").join("update-state.json"),
+            update_downloads_dir: root.join("updates").join("downloads"),
             root,
         };
 
@@ -123,6 +127,8 @@ impl DataRegistry {
             &reg.repository_snapshots_dir,
             &reg.workspace_operations_dir,
             &reg.credential_vault_dir,
+            &reg.update_state,
+            &reg.update_downloads_dir,
         ] {
             if !p.starts_with(&reg.root) {
                 return Err(GitNestError::Storage(format!(
@@ -417,7 +423,10 @@ mod tests {
         let log_path = temp.join("gitnest.log");
         let logger = DiagnosticLogger::new(log_path.clone());
 
-        logger.info("auth", "Bearer secret-tok-123 sk-proj_1234567890 apiKey=abcxyz");
+        logger.info(
+            "auth",
+            "Bearer secret-tok-123 sk-proj_1234567890 apiKey=abcxyz",
+        );
         let first = fs::read_to_string(&log_path).expect("read log");
         assert!(!first.contains("secret-tok-123"));
         assert!(!first.contains("sk-proj_1234567890"));
@@ -470,5 +479,19 @@ mod tests {
 
         let _ = fs::remove_dir_all(&empty_dir);
         let _ = fs::remove_dir_all(&pop_dir);
+    }
+
+    #[test]
+    fn resolves_update_state_and_downloads_under_data_root() {
+        let root = std::env::temp_dir().join(format!("gitnest-reg-upd-{}", uuid::Uuid::new_v4()));
+        let reg = DataRegistry::from_root(root.clone()).expect("from_root");
+        assert_eq!(
+            reg.update_state,
+            root.join("updates").join("update-state.json")
+        );
+        assert_eq!(
+            reg.update_downloads_dir,
+            root.join("updates").join("downloads")
+        );
     }
 }

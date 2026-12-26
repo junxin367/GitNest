@@ -34,10 +34,7 @@ impl WorkspaceWatcherManager {
     }
 
     pub fn status(&self) -> MonitorStatus {
-        self.status
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.status.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     /// 绑定当前 Workspace 下各 Worktree 的 `.git` 目录监听；若超出句柄阈值或网络盘失败则自动降级为 Polling

@@ -259,6 +259,30 @@ impl Default for WorkspaceCatalog {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeTypeFacet {
+    Primary,
+    Linked,
+    Detached,
+    Locked,
+    Prunable,
+    Bare,
+}
+
+impl WorktreeTypeFacet {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Primary => "主工作目录",
+            Self::Linked => "已登记",
+            Self::Detached => "游离 HEAD",
+            Self::Locked => "已锁定",
+            Self::Prunable => "可清理登记",
+            Self::Bare => "裸仓库",
+        }
+    }
+}
+
 /// 快速过滤多仓库视图的五大高频维度
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkspaceFacetFilter {

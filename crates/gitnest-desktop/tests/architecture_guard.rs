@@ -84,10 +84,7 @@ fn find_oversized_functions(source: &str, max_lines: usize) -> Vec<(String, usiz
         if let Some(hashes) = raw_string_hashes {
             if b == b'"' {
                 let mut matched = 0usize;
-                while matched < hashes
-                    && i + 1 + matched < len
-                    && bytes[i + 1 + matched] == b'#'
-                {
+                while matched < hashes && i + 1 + matched < len && bytes[i + 1 + matched] == b'#' {
                     matched += 1;
                 }
                 if matched == hashes {
@@ -259,7 +256,10 @@ fn enforces_hexagonal_crate_dependency_boundaries() {
                 "gpui-fast",
             ],
         ),
-        ("gitnest-runtime", &["gitnest-desktop", "gpui-kit", "gpui-fast"]),
+        (
+            "gitnest-runtime",
+            &["gitnest-desktop", "gpui-kit", "gpui-fast"],
+        ),
         ("gitnest-desktop", &["gpui-fast"]),
     ];
 

@@ -2,10 +2,11 @@ use crate::app::{
     ActiveMainSurface, CommitInspectorView, GitNestApp, OperationFilterTab, RepoWorkbenchTab,
     SettingsSection,
 };
-use crate::dialogs::HistoryOpDialogKind;
+use crate::history_dialogs::HistoryOpDialogKind;
 use crate::theme::{GitNestPalette, THEME_PRESETS, hsla_to_hex};
 use gitnest_core::{
-    DiffFileView, RepositoryTarget, WorkspaceFacetFilter, WorkspaceTabPreference,
+    ApplicationUpdateState, DiffFileView, RepositoryTarget, Workspace, WorkspaceFacetFilter,
+    WorkspaceTabPreference,
 };
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
@@ -28,6 +29,9 @@ pub struct DebugWindowMetrics {
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub maximized: bool,
+    pub hidden_to_tray: bool,
+    pub standalone_diff_window_count: usize,
+    pub auto_fetch_foreground: bool,
     pub has_active_dialog: bool,
     pub has_active_sheet: bool,
     pub notification_count: usize,
@@ -98,7 +102,10 @@ pub struct DebugWorkspaceSummary {
     pub repo_count: usize,
     pub worktree_count: usize,
     pub group_count: usize,
+    pub group_names: Vec<String>,
+    pub excludes: Vec<String>,
     pub scan_issue_count: usize,
+    pub workspace_data_blocked: Option<String>,
     pub selected_target: Option<RepositoryTarget>,
     pub targets: Vec<RepositoryTarget>,
 }
@@ -140,6 +147,67 @@ pub struct DebugWorkbenchSummary {
     pub push_after_commit: bool,
     pub operations_total: usize,
     pub operations_active: usize,
+    pub worktree_create_open: bool,
+    pub worktree_filter_open: bool,
+    pub worktree_facet: Option<String>,
+    pub worktree_only_dirty: bool,
+    pub worktree_query: String,
+    pub worktree_repo_filter: String,
+    pub worktree_filter_btn_focused: bool,
+    pub worktree_last_opened_dir: Option<String>,
+    pub branch_create_open: bool,
+    pub branch_checkout_new: bool,
+    pub branch_renaming: Option<String>,
+    pub last_opened_commit_url: Option<String>,
+    pub last_open_commit_error: Option<String>,
+    pub last_branch_cmd_error: Option<String>,
+    pub sidebar_changed_only: bool,
+    pub sidebar_scroll_y: f32,
+    pub tapd_keyword: String,
+    pub overview_status_collapsed: bool,
+    pub overview_commits_collapsed: bool,
+    pub activity_filter_open: bool,
+    pub activity_filter_query: String,
+    pub activity_filter_btn_focused: bool,
+    pub settings_card: String,
+    pub settings_scroll_y: f32,
+    pub settings_loaded: bool,
+    pub settings_blocked: Option<String>,
+    pub settings_close_behavior: String,
+    pub settings_restore_last_view: bool,
+    pub settings_default_terminal: Option<String>,
+    pub settings_terminal_count: usize,
+    pub settings_ui_color: Option<String>,
+    pub settings_bg_color: Option<String>,
+    pub settings_ai_enabled: bool,
+    pub settings_ai_enabled_draft: bool,
+    pub settings_ai_key_configured: bool,
+    pub settings_ai_key_visible: bool,
+    pub settings_ai_key_display: String,
+    pub settings_ai_feedback: Option<(bool, String, String)>,
+    pub settings_notice: Option<(bool, String, String)>,
+    pub settings_auto_fetch: bool,
+    pub settings_fetch_mode: String,
+    pub settings_push_strategy: String,
+    pub settings_git_exe: Option<String>,
+    pub operations_visible: usize,
+    pub operations_timer_active: bool,
+    pub operations_tick_count: u64,
+    pub operations_feedback: Option<(bool, String, String)>,
+    pub selected_change_section: Option<String>,
+    pub global_search_open: bool,
+    pub global_search_query: String,
+    pub global_search_input_focused: bool,
+    pub global_search_result_count: usize,
+    pub global_search_selected_index: usize,
+    pub global_search_selected_id: Option<String>,
+    pub global_search_selected_title: Option<String>,
+    pub global_search_group_labels: Vec<String>,
+    pub global_search_scroll_y: f32,
+    pub global_search_loading: bool,
+    pub global_search_loaded: bool,
+    pub global_search_failed_count: usize,
+    pub global_search_indexed_targets: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -154,39 +222,69 @@ pub struct DebugUiSnapshot {
     pub workspace: DebugWorkspaceSummary,
     pub current_repo: Option<DebugCurrentRepoSnapshot>,
     pub workbench: DebugWorkbenchSummary,
+    pub update_state: Option<ApplicationUpdateState>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum DebugAction {
     Ping,
-    SetSurface { surface: String },
-    SetWorkspaceTab { tab: String },
-    SetRepoTab { tab: String },
-    SetSettingsSection { section: String },
-    SetOperationsFilter { filter: String },
-    SetFacetFilter { filter: String },
+    SetSurface {
+        surface: String,
+    },
+    SetWorkspaceTab {
+        tab: String,
+    },
+    SetRepoTab {
+        tab: String,
+    },
+    SetSettingsSection {
+        section: String,
+    },
+    SetOperationsFilter {
+        filter: String,
+    },
+    SetFacetFilter {
+        filter: String,
+    },
     SelectTarget {
         index: Option<usize>,
         repository_id: Option<String>,
         worktree_id: Option<String>,
     },
-    SetSidebarCollapsed { collapsed: Option<bool> },
-    SetInspectorOpen { open: Option<bool> },
-    SetInspectorCommitView { view: String },
-    SetChangesStashMode { enabled: bool },
+    SetSidebarCollapsed {
+        collapsed: Option<bool>,
+    },
+    SetInspectorOpen {
+        open: Option<bool>,
+    },
+    SetInspectorCommitView {
+        view: String,
+    },
+    SetChangesStashMode {
+        enabled: bool,
+    },
     ToggleFileView,
-    SetInput { field: String, value: String },
-    ApplyThemePreset { id: String },
+    SetInput {
+        field: String,
+        value: String,
+    },
+    ApplyThemePreset {
+        id: String,
+    },
     ToggleTheme,
     OpenCommitDrawer {
         commit_hash: Option<String>,
         file_path: Option<String>,
     },
     CloseCommitDrawer,
-    OpenDialog { kind: String },
+    OpenDialog {
+        kind: String,
+    },
     CloseDialog,
-    AddDirectory { path: String },
+    AddDirectory {
+        path: String,
+    },
     Refresh,
     Quit,
 }
@@ -211,7 +309,10 @@ pub struct DebugBridgeHandle {
 
 pub fn maybe_start_debug_server(
     window_title: String,
-) -> Option<(Arc<DebugBridgeHandle>, mpsc::UnboundedReceiver<DebugEnvelope>)> {
+) -> Option<(
+    Arc<DebugBridgeHandle>,
+    mpsc::UnboundedReceiver<DebugEnvelope>,
+)> {
     let port: u16 = std::env::var("GITNEST_DEBUG_PORT")
         .ok()
         .and_then(|raw| raw.trim().parse::<u16>().ok())
@@ -264,7 +365,11 @@ fn handle_single_http_conn(
     cmd_tx: &mpsc::UnboundedSender<DebugEnvelope>,
 ) {
     let Some((method, path, body)) = read_http_request(stream) else {
-        write_json_response(stream, 400, r#"{"ok":false,"error":"malformed_http_request"}"#);
+        write_json_response(
+            stream,
+            400,
+            r#"{"ok":false,"error":"malformed_http_request"}"#,
+        );
         return;
     };
 
@@ -440,7 +545,7 @@ impl GitNestApp {
             WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
         };
         let vp = window.viewport_size();
-        let has_dialog = window.has_active_dialog(cx);
+        let has_dialog = window.has_active_dialog(cx) || self.global_search_open;
         let has_sheet = window.has_active_sheet(cx);
         let note_count = window.notifications(cx).len();
         let p = GitNestPalette::from_cx(cx);
@@ -499,6 +604,9 @@ impl GitNestApp {
                 viewport_width: f32::from(vp.width),
                 viewport_height: f32::from(vp.height),
                 maximized,
+                hidden_to_tray: self.hidden_to_tray,
+                standalone_diff_window_count: self.standalone_diff_windows.len(),
+                auto_fetch_foreground: self.runtime.is_auto_fetch_foreground(),
                 has_active_dialog: has_dialog,
                 has_active_sheet: has_sheet,
                 notification_count: note_count,
@@ -544,40 +652,201 @@ impl GitNestApp {
                 repo_count: ws.repositories.len(),
                 worktree_count: ws.worktrees.len(),
                 group_count: ws.groups.len(),
+                group_names: ws
+                    .groups
+                    .iter()
+                    .map(|g| self.sidebar_group_display_name(g))
+                    .collect(),
+                excludes: ws
+                    .excludes
+                    .iter()
+                    .cloned()
+                    .chain(
+                        ws.additional_roots
+                            .iter()
+                            .flat_map(|r| r.excludes.iter().cloned()),
+                    )
+                    .collect(),
                 scan_issue_count: ws.scan_issues.len(),
+                workspace_data_blocked: self.runtime_snap.workspace_data_blocked.clone(),
                 selected_target: target_opt,
                 targets: ws.targets(),
             },
             current_repo: cur_repo_snap,
-            workbench: DebugWorkbenchSummary {
-                selected_change_path: self.selected_change.as_ref().map(|c| c.path.clone()),
-                branches_count: self.branches.len(),
-                local_branches: self
-                    .branches
-                    .iter()
-                    .filter(|b| !b.is_remote)
-                    .map(|b| b.name.clone())
-                    .collect(),
-                stashes_count: self.stashes.len(),
-                history_count: self.history_rows.len(),
-                history_limit: self.history_limit,
-                history_has_more: self.history_has_more,
-                history_loading: self.history_loading,
-                selected_commit_hash: self.selected_commit_hash.clone(),
-                commit_drawer_file: self.commit_drawer_file.clone(),
-                discovered_tools: self
-                    .discovered_tools
-                    .iter()
-                    .map(|t| t.kind.label().to_string())
-                    .collect(),
-                sidebar_search: self.sidebar_search_input.read(cx).value().to_string(),
-                changes_file_filter: self.changes_file_filter_input.read(cx).value().to_string(),
-                changes_diff_filter: self.changes_diff_filter_input.read(cx).value().to_string(),
-                commit_subject: self.commit_subject_input.read(cx).value().to_string(),
-                push_after_commit: self.push_after_commit,
-                operations_total: self.runtime_snap.operations.len(),
-                operations_active: ops_active,
+            workbench: self.build_debug_workbench_summary(ws, ops_active, window, cx),
+            update_state: Some(self.update_state.clone()),
+        }
+    }
+
+    fn build_debug_workbench_summary(
+        &self,
+        ws: &Workspace,
+        ops_active: usize,
+        window: &Window,
+        cx: &App,
+    ) -> DebugWorkbenchSummary {
+        let (_, gs_res) = self.current_global_search_results(cx);
+        let gs_ix = crate::global_search::resolve_selected_index(
+            &gs_res,
+            self.gs_ui.selected_result_id.as_deref(),
+        );
+        let mut gs_groups = Vec::new();
+        for (i, item) in gs_res.iter().enumerate() {
+            if i == 0 || item.kind() != gs_res[i - 1].kind() {
+                gs_groups.push(item.kind().group_label().to_string());
+            }
+        }
+        DebugWorkbenchSummary {
+            selected_change_path: self.selected_change.as_ref().map(|c| c.path.clone()),
+            branches_count: self.branches.len(),
+            local_branches: self
+                .branches
+                .iter()
+                .filter(|b| !b.is_remote)
+                .map(|b| b.name.clone())
+                .collect(),
+            stashes_count: self.stashes.len(),
+            history_count: self.history_rows.len(),
+            history_limit: self.history_limit,
+            history_has_more: self.history_has_more,
+            history_loading: self.history_loading,
+            selected_commit_hash: self.selected_commit_hash.clone(),
+            commit_drawer_file: self.commit_drawer_file.clone(),
+            discovered_tools: self
+                .discovered_tools
+                .iter()
+                .map(|t| t.kind.label().to_string())
+                .collect(),
+            sidebar_search: self.sidebar_search_input.read(cx).value().to_string(),
+            changes_file_filter: self.changes_file_filter_input.read(cx).value().to_string(),
+            changes_diff_filter: self.changes_diff_filter_input.read(cx).value().to_string(),
+            commit_subject: self
+                .composed_commit_message(cx)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            push_after_commit: self.push_after_commit,
+            operations_total: self.runtime_snap.operations.len(),
+            operations_active: ops_active,
+            worktree_create_open: self.wt_ui.create_open,
+            worktree_filter_open: if self.surface == ActiveMainSurface::WorkspaceMatrix {
+                self.wt_ui.ws_filter_open
+            } else {
+                self.wt_ui.repo_filter_open
             },
+            worktree_facet: if self.surface == ActiveMainSurface::WorkspaceMatrix {
+                self.wt_ui.ws_filters.facet.map(|f| f.slug().to_string())
+            } else {
+                self.wt_ui.repo_filters.facet.map(|f| f.slug().to_string())
+            },
+            worktree_only_dirty: if self.surface == ActiveMainSurface::WorkspaceMatrix {
+                self.wt_ui.ws_filters.only_dirty
+            } else {
+                self.wt_ui.repo_filters.only_dirty
+            },
+            worktree_query: if self.surface == ActiveMainSurface::WorkspaceMatrix {
+                self.wt_ui.ws_filters.query.clone()
+            } else {
+                self.wt_ui.repo_filters.query.clone()
+            },
+            worktree_repo_filter: self.wt_ui.ws_filters.repository_id.clone(),
+            worktree_filter_btn_focused: if self.surface == ActiveMainSurface::WorkspaceMatrix {
+                self.wt_ui.ws_filter_btn_focus.is_focused(window)
+            } else {
+                self.wt_ui.repo_filter_btn_focus.is_focused(window)
+            },
+            worktree_last_opened_dir: self.wt_ui.last_opened_dir.clone(),
+            branch_create_open: self.br_ui.create_open,
+            branch_checkout_new: self.br_ui.checkout_new_branch,
+            branch_renaming: self.br_ui.renaming_branch.clone(),
+            last_opened_commit_url: self.br_ui.last_opened_commit_url.clone(),
+            last_open_commit_error: self.br_ui.last_open_commit_error.clone(),
+            last_branch_cmd_error: self.br_ui.last_branch_cmd_error.clone(),
+            sidebar_changed_only: self
+                .runtime_snap
+                .settings
+                .changed_repositories_only_for_workspace(&ws.id),
+            sidebar_scroll_y: self.current_sidebar_scroll_y(),
+            tapd_keyword: self
+                .runtime_snap
+                .settings
+                .tapd_keyword_for_workspace(&ws.id),
+            overview_status_collapsed: self.ws_ui.overview_status_collapsed,
+            overview_commits_collapsed: self.ws_ui.overview_commits_collapsed,
+            activity_filter_open: self.ws_ui.activity_filter_open,
+            activity_filter_query: self
+                .ws_ui
+                .activity_filter_input
+                .read(cx)
+                .value()
+                .to_string(),
+            activity_filter_btn_focused: self.ws_ui.activity_filter_btn_focus.is_focused(window),
+            settings_card: self.settings_ui.active_card.to_string(),
+            settings_scroll_y: f32::from(self.settings_ui.scroll_handle.offset().y),
+            settings_loaded: self.runtime_snap.settings_write_blocked.is_none(),
+            settings_blocked: self.runtime_snap.settings_write_blocked.clone(),
+            settings_close_behavior: format!(
+                "{:?}",
+                self.runtime_snap.settings.general.close_behavior
+            ),
+            settings_restore_last_view: self.runtime_snap.settings.general.restore_last_view,
+            settings_default_terminal: self
+                .runtime_snap
+                .settings
+                .general
+                .default_terminal_kind
+                .map(|k| format!("{k:?}")),
+            settings_terminal_count: self.available_terminal_profiles().len(),
+            settings_ui_color: self.runtime_snap.settings.appearance.ui_color.clone(),
+            settings_bg_color: self
+                .runtime_snap
+                .settings
+                .appearance
+                .background_color
+                .clone(),
+            settings_ai_enabled: self.runtime_snap.settings.ai.enabled,
+            settings_ai_enabled_draft: self.settings_ui.ai_enabled_draft,
+            settings_ai_key_configured: self
+                .runtime_snap
+                .settings
+                .ai
+                .api_key_credential_ref
+                .is_some(),
+            settings_ai_key_visible: self.settings_ai_key_visible,
+            settings_ai_key_display: self.current_ai_key_display_value(cx),
+            settings_ai_feedback: self.settings_ui.ai_feedback.clone(),
+            settings_notice: self.settings_ui.settings_feedback.clone(),
+            settings_auto_fetch: self.runtime_snap.settings.git.auto_fetch,
+            settings_fetch_mode: format!("{:?}", self.runtime_snap.settings.git.fetch_mode),
+            settings_push_strategy: format!("{:?}", self.runtime_snap.settings.git.push_strategy),
+            settings_git_exe: self.runtime_snap.git_executable_path.clone(),
+            operations_visible: self.visible_operations().len(),
+            operations_timer_active: self.ops_ui.timer_active,
+            operations_tick_count: self.ops_ui.tick_count,
+            operations_feedback: self.ops_ui.feedback.clone(),
+            selected_change_section: self
+                .selected_change
+                .as_ref()
+                .map(|c| format!("{:?}", c.section)),
+            global_search_open: self.global_search_open,
+            global_search_query: self.quick_jump_input.read(cx).value().to_string(),
+            global_search_input_focused: self
+                .quick_jump_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            global_search_result_count: gs_res.len(),
+            global_search_selected_index: gs_ix,
+            global_search_selected_id: self.gs_ui.selected_result_id.clone(),
+            global_search_selected_title: gs_res.get(gs_ix).map(|r| r.title().to_string()),
+            global_search_group_labels: gs_groups,
+            global_search_scroll_y: -f32::from(self.gs_ui.scroll_handle.offset().y),
+            global_search_loading: self.gs_ui.changes_loading,
+            global_search_loaded: self.gs_ui.changes_loaded,
+            global_search_failed_count: self.gs_ui.failed_target_count,
+            global_search_indexed_targets: self.gs_ui.indexed_changes.len(),
         }
     }
 
@@ -754,12 +1023,10 @@ impl GitNestApp {
                 Ok("closed all dialogs".into())
             }
             DebugAction::Quit => {
-                cx.quit();
+                self.request_force_quit(cx);
                 Ok("quitting".into())
             }
-            DebugAction::AddDirectory { .. } | DebugAction::Refresh => {
-                Ok("handled_async".into())
-            }
+            DebugAction::AddDirectory { .. } | DebugAction::Refresh => Ok("handled_async".into()),
         }
     }
 
@@ -1052,7 +1319,6 @@ impl GitNestApp {
         Ok(format!("opened dialog {kind}"))
     }
 }
-
 
 fn build_debug_palette(p: GitNestPalette, preset_name: &str) -> DebugPaletteSnapshot {
     DebugPaletteSnapshot {

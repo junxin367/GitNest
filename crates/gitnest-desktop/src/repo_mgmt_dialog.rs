@@ -1,23 +1,21 @@
 use crate::app::GitNestApp;
-use crate::icons::icon_branch;
+use crate::icons::{icon_branch, icon_tag, icon_warning};
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::{
-    CONTROL_H_COMPACT, CONTROL_H_REGULAR, configure_container_dialog, configure_info_dialog,
-    empty_state_block, flat_bordered_button, no_results_state_block, style_rect_button,
+    CONTROL_H_COMPACT, CONTROL_H_REGULAR, configure_busy_dialog, configure_info_dialog,
+    danger_strong_button_variant, empty_state_block, flat_bordered_button, no_results_state_block,
+    primary_button_variant, style_rect_button, win_display_path,
 };
-use gitnest_core::{
-    BranchInfo, FileHistoryEntry, GitNestCommand, ManagedRemote, ManagedTag, RepositoryTarget,
-};
-use gitnest_runtime::WorkspaceRuntime;
+use gitnest_core::{BranchInfo, FileHistoryEntry, GitNestCommand, ManagedTag, RepositoryTarget};
+use gitnest_git::{InspectedManagementState, InspectedRemote};
+use gitnest_runtime::{RepoManagementAction, RepoManagementPreflight, WorkspaceRuntime};
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    WindowExt as _,
-    button::{Button, ButtonVariant, ButtonVariants as _},
-    checkbox::Checkbox,
-    dialog::DialogEntrance,
+    Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    dialog::DialogFooter,
     diff::{Diff, DiffChangeIndicator, DiffFile, DiffState},
     input::{Input, InputEvent, InputState},
-    notification::NotificationType,
     resizable::{h_resizable, resizable_panel},
     scroll::ScrollableElement as _,
     tag::Tag,
@@ -114,8 +112,16 @@ impl Render for BranchSwitchPanel {
                             .py_2()
                             .rounded(px(6.))
                             .border_1()
-                            .border_color(if b.is_current { p.accent } else { p.border_soft })
-                            .bg(if b.is_current { p.accent_soft } else { p.surface })
+                            .border_color(if b.is_current {
+                                p.accent
+                            } else {
+                                p.border_soft
+                            })
+                            .bg(if b.is_current {
+                                p.accent_soft
+                            } else {
+                                p.surface
+                            })
                             .when(!disabled, |el| {
                                 el.cursor_pointer().hover(|s| s.bg(p.surface_hover))
                             })
@@ -193,106 +199,1051 @@ impl Render for BranchSwitchPanel {
     }
 }
 
-struct RepoManagementPanel {
+pub fn pick_default_remote_name(remotes: &[InspectedRemote]) -> String {
+    remotes
+        .iter()
+        .find(|r| r.name == "origin")
+        .or_else(|| remotes.first())
+        .map(|r| r.name.clone())
+        .unwrap_or_default()
+}
+
+pub fn remote_has_multiple_push_urls(remotes: &[InspectedRemote], selected: &str) -> bool {
+    remotes
+        .iter()
+        .find(|r| r.name == selected)
+        .is_some_and(|r| r.push_urls.len() > 1)
+}
+
+pub struct RepoManagementPanel {
     app: Entity<GitNestApp>,
     runtime: Arc<WorkspaceRuntime>,
-    target: RepositoryTarget,
-    tab: usize,
-    remotes: Vec<ManagedRemote>,
-    tags: Vec<ManagedTag>,
-    remote_name_in: Entity<InputState>,
-    remote_url_in: Entity<InputState>,
-    editing_remote: Option<String>,
-    tag_name_in: Entity<InputState>,
-    tag_msg_in: Entity<InputState>,
-    tag_push_after_create: bool,
-    busy: bool,
+    pub target: RepositoryTarget,
+    pub target_label: Option<String>,
+    pub target_path: Option<String>,
+    pub state: Option<InspectedManagementState>,
+    pub preflight: Option<RepoManagementPreflight>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub busy: bool,
+    pub selected_remote: String,
+    pub remote_name_in: Entity<InputState>,
+    pub remote_url_in: Entity<InputState>,
+    pub tag_name_in: Entity<InputState>,
+    pub tag_rev_in: Entity<InputState>,
+    pub tag_msg_in: Entity<InputState>,
+    _subs: Vec<Subscription>,
 }
 
 impl RepoManagementPanel {
-    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn new(
+        app: Entity<GitNestApp>,
+        runtime: Arc<WorkspaceRuntime>,
+        target: RepositoryTarget,
+        target_label: Option<String>,
+        target_path: Option<String>,
+        initial_state: Result<InspectedManagementState, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let remote_name_in = cx.new(|cx| InputState::new(window, cx).default_value("origin"));
+        let remote_url_in = cx.new(|cx| InputState::new(window, cx));
+        let tag_name_in = cx.new(|cx| InputState::new(window, cx));
+        let tag_rev_in = cx.new(|cx| InputState::new(window, cx).default_value("HEAD"));
+        let tag_msg_in = cx.new(|cx| InputState::new(window, cx));
+        let mut subs = Vec::with_capacity(5);
+        for inp in [
+            &remote_name_in,
+            &remote_url_in,
+            &tag_name_in,
+            &tag_rev_in,
+            &tag_msg_in,
+        ] {
+            subs.push(cx.subscribe(inp, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+        }
+        let (state, selected_remote, error) = match initial_state {
+            Ok(st) => {
+                let def_rem = pick_default_remote_name(&st.remotes);
+                (Some(st), def_rem, None)
+            }
+            Err(err) => (None, String::new(), Some(err)),
+        };
+        Self {
+            app,
+            runtime,
+            target,
+            target_label,
+            target_path,
+            state,
+            preflight: None,
+            error,
+            notice: None,
+            busy: false,
+            selected_remote,
+            remote_name_in,
+            remote_url_in,
+            tag_name_in,
+            tag_rev_in,
+            tag_msg_in,
+            _subs: subs,
+        }
+    }
+
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
         let rt = Arc::clone(&self.runtime);
         let t = self.target.clone();
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
-                    rt.block_on(async { rt.load_remotes_and_tags(&t).await })
+                    rt.block_on(async {
+                        rt.inspect_repo_management(&t)
+                            .await
+                            .map_err(|e| e.to_string())
+                    })
                 })
                 .await;
-            let _ = this.update_in(cx, |panel, _win, cx| {
+            let _ = this.update_in(cx, |panel, _, cx| {
                 panel.busy = false;
-                if let Ok((remotes, tags)) = res {
-                    panel.remotes = remotes;
-                    panel.tags = tags;
+                match res {
+                    Ok(st) => {
+                        if panel.selected_remote.is_empty()
+                            || !st.remotes.iter().any(|r| r.name == panel.selected_remote)
+                        {
+                            panel.selected_remote = pick_default_remote_name(&st.remotes);
+                        }
+                        panel.state = Some(st);
+                    }
+                    Err(e) => panel.error = Some(e),
                 }
-                let app_ent = panel.app.clone();
-                app_ent.update(cx, |app, cx| app.sync_from_runtime(cx));
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn run_commands_and_reload(
+    pub fn edit_remote(
         &mut self,
-        cmds: Vec<GitNestCommand>,
-        ok_msg: &'static str,
-        clear_remote_form: bool,
-        clear_tag_form: bool,
+        name: String,
+        fetch_url: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy || cmds.is_empty() {
+        self.remote_name_in
+            .update(cx, |s, cx| s.set_value(name, window, cx));
+        self.remote_url_in
+            .update(cx, |s, cx| s.set_value(fetch_url, window, cx));
+        cx.notify();
+    }
+
+    pub fn prepare_action(
+        &mut self,
+        action: RepoManagementAction,
+        confirmed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
             return;
         }
         self.busy = true;
+        self.error = None;
+        self.notice = None;
         cx.notify();
 
         let rt = Arc::clone(&self.runtime);
+        let t = self.target.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let exec_res: Result<(), String> = cx
+            let outcome: Result<
+                (
+                    Option<RepoManagementPreflight>,
+                    Option<InspectedManagementState>,
+                ),
+                String,
+            > = cx
                 .background_spawn(async move {
                     rt.block_on(async {
-                        for cmd in cmds {
-                            let pf = rt.preflight_command(cmd);
-                            if let Some(reason) = pf.blocked_reason {
-                                return Err(reason);
-                            }
-                            rt.execute_preflighted(&pf.preflight_id)
-                                .await
-                                .map_err(|e| e.to_string())?;
+                        let pf = rt
+                            .preflight_repo_management(t.clone(), action)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        if !confirmed {
+                            return Ok((Some(pf), None));
                         }
-                        Ok(())
+                        let _ = rt
+                            .execute_repo_management(&pf.preflight_id, true)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let inspected = rt
+                            .inspect_repo_management(&t)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok((None, Some(inspected)))
                     })
                 })
                 .await;
 
-            let _ = this.update_in(cx, |panel, window, cx| {
-                match exec_res {
-                    Ok(()) => {
-                        if clear_remote_form {
-                            panel.editing_remote = None;
-                            panel
-                                .remote_name_in
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            panel
-                                .remote_url_in
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                        }
-                        if clear_tag_form {
-                            panel
-                                .tag_name_in
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            panel
-                                .tag_msg_in
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                        }
-                        window.push_notification((NotificationType::Success, ok_msg), cx);
-                        panel.reload(window, cx);
+            let _ = this.update_in(cx, |panel, win, cx| {
+                panel.busy = false;
+                match outcome {
+                    Ok((Some(pf), None)) => {
+                        panel.preflight = Some(pf);
                     }
-                    Err(err) => {
-                        panel.busy = false;
-                        window.push_notification((NotificationType::Error, err), cx);
+                    Ok((None, Some(st))) => {
+                        panel.preflight = None;
+                        if panel.selected_remote.is_empty()
+                            || !st.remotes.iter().any(|r| r.name == panel.selected_remote)
+                        {
+                            panel.selected_remote = pick_default_remote_name(&st.remotes);
+                        }
+                        panel.state = Some(st);
+                        panel.notice = Some("操作完成，列表已刷新。".into());
+                        panel.sync_parent_app(win, cx);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        panel.error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn execute_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pf) = self.preflight.clone() else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        let t = self.target.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res: Result<InspectedManagementState, String> = cx
+                .background_spawn(async move {
+                    rt.block_on(async {
+                        let _ = rt
+                            .execute_repo_management(&pf.preflight_id, true)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        rt.inspect_repo_management(&t)
+                            .await
+                            .map_err(|e| e.to_string())
+                    })
+                })
+                .await;
+
+            let _ = this.update_in(cx, |panel, win, cx| {
+                panel.busy = false;
+                panel.preflight = None;
+                match res {
+                    Ok(st) => {
+                        if panel.selected_remote.is_empty()
+                            || !st.remotes.iter().any(|r| r.name == panel.selected_remote)
+                        {
+                            panel.selected_remote = pick_default_remote_name(&st.remotes);
+                        }
+                        panel.state = Some(st);
+                        panel.notice = Some("操作完成，列表已刷新。".into());
+                        panel.sync_parent_app(win, cx);
+                    }
+                    Err(e) => panel.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sync_parent_app(&self, window: &mut Window, cx: &mut App) {
+        let t = self.target.clone();
+        self.app.update(cx, |app, cx| {
+            app.sync_from_runtime(cx);
+            app.load_branches_and_stashes_async(t.clone(), window, cx);
+            app.reload_commit_history(t, window, cx);
+        });
+    }
+
+    fn render_preflight_confirm_view(
+        &self,
+        pf: &RepoManagementPreflight,
+        p: GitNestPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let busy = self.busy;
+        let is_rem = matches!(pf.action, RepoManagementAction::RemoteRemove { .. });
+        let confirm_lbl = if busy {
+            "正在删除…"
+        } else if is_rem {
+            "删除远程"
+        } else {
+            "删除本地标签"
+        };
+        div()
+            .id("rmgmt-confirm-view")
+            .test_support()
+            .p_4()
+            .rounded(px(10.))
+            .bg(p.surface_2)
+            .border_1()
+            .border_color(p.border_soft)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_sm().text_color(p.text).child(pf.summary.clone()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        flat_bordered_button(
+                            "rmgmt-confirm-back",
+                            CONTROL_H_REGULAR,
+                            true,
+                            1200.0,
+                            cx,
+                        )
+                        .disabled(busy)
+                        .label("返回编辑")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.preflight = None;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        style_rect_button(
+                            Button::new("rmgmt-confirm-exec")
+                                .custom(danger_strong_button_variant(cx)),
+                            CONTROL_H_REGULAR,
+                            true,
+                            1200.0,
+                        )
+                        .disabled(busy)
+                        .label(confirm_lbl)
+                        .on_click(cx.listener(|this, _, win, cx| {
+                            this.execute_confirmed(win, cx);
+                        })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_remotes_section(
+        &self,
+        p: GitNestPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let busy = self.busy;
+        let has_state = self.state.is_some();
+        let remotes = self
+            .state
+            .as_ref()
+            .map(|s| s.remotes.clone())
+            .unwrap_or_default();
+        let name_val = self.remote_name_in.read(cx).value().trim().to_string();
+        let url_val = self.remote_url_in.read(cx).value().trim().to_string();
+        let save_disabled = busy || !has_state || name_val.is_empty() || url_val.is_empty();
+        let exists = remotes.iter().any(|r| r.name == name_val);
+
+        div()
+            .id("rmgmt-remotes-section")
+            .test_support()
+            .p_3()
+            .rounded(px(10.))
+            .bg(p.surface_2)
+            .border_1()
+            .border_color(p.border_soft)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_sm().font_semibold().text_color(p.text).child("远程地址"))
+            .child(div().text_xs().text_color(p.muted).child(
+                "修改 fetch 地址；单独配置的 push 地址保留。删除远程会移除本地配置和对应远程跟踪引用。",
+            ))
+            .child(if !has_state {
+                div().text_xs().text_color(p.muted).child("正在读取…")
+            } else if remotes.is_empty() {
+                div().text_xs().text_color(p.muted).child("尚未配置远程。")
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .children(remotes.into_iter().enumerate().map(|(ix, item)| {
+                        self.render_single_remote_row(ix, item, busy, p, cx)
+                    }))
+            })
+            .child(labeled_dialog_input("远程名称", &self.remote_name_in, busy, p))
+            .child(labeled_dialog_input("远程地址", &self.remote_url_in, busy, p))
+            .child(
+                div().flex().justify_end().child(
+                    style_rect_button(
+                        Button::new("rmgmt-save-remote").custom(primary_button_variant(cx)),
+                        CONTROL_H_COMPACT,
+                        true,
+                        1200.0,
+                    )
+                    .disabled(save_disabled)
+                    .label("保存远程")
+                    .on_click(cx.listener(move |this, _, win, cx| {
+                        let nm = this.remote_name_in.read(cx).value().trim().to_string();
+                        let ur = this.remote_url_in.read(cx).value().trim().to_string();
+                        let act = if exists {
+                            RepoManagementAction::RemoteSetUrl { name: nm, url: ur }
+                        } else {
+                            RepoManagementAction::RemoteAdd { name: nm, url: ur }
+                        };
+                        this.prepare_action(act, true, win, cx);
+                    })),
+                ),
+            )
+    }
+
+    fn render_single_remote_row(
+        &self,
+        ix: usize,
+        item: InspectedRemote,
+        busy: bool,
+        p: GitNestPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let show_multi_fetch = item.fetch_urls.len() > 1;
+        let show_push = item.push_url != item.fetch_url || item.push_urls.len() > 1;
+        let fetch_joined = item.fetch_urls.join("、");
+        let push_joined = if item.push_urls.is_empty() {
+            item.push_url.clone()
+        } else {
+            item.push_urls.join("、")
+        };
+        let (n_ed, u_ed, n_rm) = (item.name.clone(), item.fetch_url.clone(), item.name.clone());
+
+        div()
+            .id(("rmgmt-remote-row", ix))
+            .test_support()
+            .px_3()
+            .py_2()
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border_soft)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_family("Cascadia Code")
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(p.text)
+                                    .child(item.name),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Cascadia Code")
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(p.text_soft)
+                                    .child(item.fetch_url),
+                            ),
+                    )
+                    .when(show_multi_fetch, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(format!("Fetch：{fetch_joined}")),
+                        )
+                    })
+                    .when(show_push, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(format!("Push：{push_joined}")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .child(
+                        flat_bordered_button(
+                            ("rmgmt-edit-rem", ix),
+                            CONTROL_H_COMPACT,
+                            true,
+                            1200.0,
+                            cx,
+                        )
+                        .disabled(busy)
+                        .label("编辑")
+                        .on_click(cx.listener(move |this, _, win, cx| {
+                            this.edit_remote(n_ed.clone(), u_ed.clone(), win, cx);
+                        })),
+                    )
+                    .child(
+                        flat_bordered_button(
+                            ("rmgmt-del-rem", ix),
+                            CONTROL_H_COMPACT,
+                            true,
+                            1200.0,
+                            cx,
+                        )
+                        .disabled(busy)
+                        .label("删除远程")
+                        .on_click(cx.listener(move |this, _, win, cx| {
+                            this.prepare_action(
+                                RepoManagementAction::RemoteRemove { name: n_rm.clone() },
+                                false,
+                                win,
+                                cx,
+                            );
+                        })),
+                    ),
+            )
+    }
+
+    fn render_tags_section(
+        &self,
+        p: GitNestPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let busy = self.busy;
+        let has_state = self.state.is_some();
+        let remotes = self
+            .state
+            .as_ref()
+            .map(|s| s.remotes.clone())
+            .unwrap_or_default();
+        let tags = self
+            .state
+            .as_ref()
+            .map(|s| s.tags.clone())
+            .unwrap_or_default();
+        let tag_val = self.tag_name_in.read(cx).value().trim().to_string();
+        let rev_val = self.tag_rev_in.read(cx).value().trim().to_string();
+        let create_disabled = busy || !has_state || tag_val.is_empty() || rev_val.is_empty();
+        let sel_rem = self.selected_remote.clone();
+        let multi_push = remote_has_multiple_push_urls(&remotes, &sel_rem);
+
+        div()
+            .id("rmgmt-tags-section")
+            .test_support()
+            .p_3()
+            .rounded(px(10.))
+            .bg(p.surface_2)
+            .border_1()
+            .border_color(p.border_soft)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(p.text)
+                    .child("标签"),
+            )
+            .child(labeled_dialog_input("标签名称", &self.tag_name_in, busy, p))
+            .child(labeled_dialog_input(
+                "目标提交或分支",
+                &self.tag_rev_in,
+                busy,
+                p,
+            ))
+            .child(labeled_dialog_input(
+                "附注说明（可选）",
+                &self.tag_msg_in,
+                busy,
+                p,
+            ))
+            .child(
+                div().flex().justify_end().child(
+                    style_rect_button(
+                        Button::new("rmgmt-create-tag").custom(primary_button_variant(cx)),
+                        CONTROL_H_COMPACT,
+                        true,
+                        1200.0,
+                    )
+                    .disabled(create_disabled)
+                    .label("创建标签")
+                    .on_click(cx.listener(|this, _, win, cx| {
+                        let name = this.tag_name_in.read(cx).value().trim().to_string();
+                        let revision = this.tag_rev_in.read(cx).value().trim().to_string();
+                        let msg = this.tag_msg_in.read(cx).value().trim().to_string();
+                        this.prepare_action(
+                            RepoManagementAction::TagCreate {
+                                name,
+                                revision,
+                                message: (!msg.is_empty()).then_some(msg),
+                            },
+                            true,
+                            win,
+                            cx,
+                        );
+                    })),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(p.text_soft)
+                            .child("推送到远程"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .when(remotes.is_empty(), |d| {
+                                d.child(div().text_xs().text_color(p.muted).child("尚未配置远程。"))
+                            })
+                            .children(remotes.iter().enumerate().map(|(ix, rem)| {
+                                let rn = rem.name.clone();
+                                let active = rem.name == sel_rem;
+                                flat_bordered_button(
+                                    ("rmgmt-sel-rem", ix),
+                                    CONTROL_H_COMPACT,
+                                    true,
+                                    1200.0,
+                                    cx,
+                                )
+                                .disabled(busy)
+                                .when(active, |b| b.border_color(p.accent).bg(p.accent_soft))
+                                .label(rn.clone())
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.selected_remote = rn.clone();
+                                        cx.notify();
+                                    },
+                                ))
+                            })),
+                    ),
+            )
+            .when(multi_push, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.yellow)
+                        .child("当前远程配置了多个 Push 地址，请先整理为单一推送地址再推送标签。"),
+                )
+            })
+            .when(has_state && tags.is_empty(), |d| {
+                d.child(div().text_xs().text_color(p.muted).child("尚无本地标签。"))
+            })
+            .children(tags.into_iter().enumerate().map(|(ix, tag)| {
+                self.render_single_tag_row(ix, tag, &sel_rem, multi_push, busy, p, cx)
+            }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_single_tag_row(
+        &self,
+        ix: usize,
+        item: ManagedTag,
+        sel_rem: &str,
+        multi_push: bool,
+        busy: bool,
+        p: GitNestPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let short_h: String = item.target_hash.chars().take(8).collect();
+        let (n_push, rem_push, n_del) = (item.name.clone(), sel_rem.to_string(), item.name.clone());
+        let push_disabled = busy || sel_rem.is_empty() || multi_push;
+
+        div()
+            .id(("rmgmt-tag-row", ix))
+            .test_support()
+            .px_3()
+            .py_2()
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border_soft)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .font_family("Cascadia Code")
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(p.text)
+                            .child(item.name),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .truncate()
+                            .text_color(p.muted)
+                            .child(format!("{short_h} {}", item.subject)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .child(
+                        flat_bordered_button(
+                            ("rmgmt-push-tag", ix),
+                            CONTROL_H_COMPACT,
+                            true,
+                            1200.0,
+                            cx,
+                        )
+                        .disabled(push_disabled)
+                        .label("推送标签")
+                        .on_click(cx.listener(move |this, _, win, cx| {
+                            this.prepare_action(
+                                RepoManagementAction::TagPush {
+                                    name: n_push.clone(),
+                                    remote: rem_push.clone(),
+                                },
+                                true,
+                                win,
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        flat_bordered_button(
+                            ("rmgmt-del-tag", ix),
+                            CONTROL_H_COMPACT,
+                            true,
+                            1200.0,
+                            cx,
+                        )
+                        .disabled(busy)
+                        .label("删除本地标签")
+                        .on_click(cx.listener(move |this, _, win, cx| {
+                            this.prepare_action(
+                                RepoManagementAction::TagDelete {
+                                    name: n_del.clone(),
+                                },
+                                false,
+                                win,
+                                cx,
+                            );
+                        })),
+                    ),
+            )
+    }
+}
+
+fn labeled_dialog_input(
+    label: &'static str,
+    input: &Entity<InputState>,
+    disabled: bool,
+    p: GitNestPalette,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .font_medium()
+                .text_color(p.text_soft)
+                .child(label),
+        )
+        .child(
+            Input::new(input)
+                .h(px(CONTROL_H_COMPACT))
+                .disabled(disabled),
+        )
+}
+
+impl Render for RepoManagementPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = GitNestPalette::from_cx(cx);
+        div()
+            .id("rmgmt-scroll-body")
+            .test_support()
+            .max_h(px(480.))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .when_some(self.target_label.as_ref(), |el, lbl| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(p.text)
+                        .child(lbl.clone()),
+                )
+            })
+            .when_some(self.target_path.as_ref(), |el, path| {
+                el.child(
+                    div()
+                        .font_family("Cascadia Code")
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child(path.clone()),
+                )
+            })
+            .when_some(self.error.as_ref(), |el, err| {
+                el.child(
+                    div()
+                        .id("rmgmt-error-alert")
+                        .test_support()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(p.red_soft)
+                        .text_xs()
+                        .text_color(p.red)
+                        .child(err.clone()),
+                )
+            })
+            .when_some(self.notice.as_ref(), |el, msg| {
+                el.child(
+                    div()
+                        .id("rmgmt-notice-status")
+                        .test_support()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(p.surface_2)
+                        .text_xs()
+                        .text_color(p.text_soft)
+                        .child(msg.clone()),
+                )
+            })
+            .child(if let Some(ref pf) = self.preflight {
+                self.render_preflight_confirm_view(pf, p, cx)
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(self.render_remotes_section(p, cx))
+                    .child(self.render_tags_section(p, cx))
+                    .into_any_element()
+            })
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepositoryTagIntent {
+    Create { revision: String, subject: String },
+    Delete { name: String },
+    Push { name: String },
+}
+
+#[allow(dead_code)]
+impl RepositoryTagIntent {
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "从所选提交创建标签",
+            Self::Delete { .. } => "删除本地标签",
+            Self::Push { .. } => "推送标签",
+        }
+    }
+
+    pub fn action_label(&self) -> &'static str {
+        match self {
+            Self::Create { .. } => "创建标签",
+            Self::Delete { .. } => "删除本地标签",
+            Self::Push { .. } => "推送标签",
+        }
+    }
+
+    pub fn is_destructive(&self) -> bool {
+        matches!(self, Self::Delete { .. })
+    }
+}
+
+#[allow(dead_code)]
+pub struct RepoTagActionPanel {
+    app: Entity<GitNestApp>,
+    runtime: Arc<WorkspaceRuntime>,
+    pub target: RepositoryTarget,
+    pub intent: RepositoryTagIntent,
+    pub state: Option<InspectedManagementState>,
+    pub name_in: Entity<InputState>,
+    pub msg_in: Entity<InputState>,
+    pub selected_remote: String,
+    pub error: Option<String>,
+    pub busy: bool,
+    _subs: Vec<Subscription>,
+}
+
+#[allow(dead_code)]
+impl RepoTagActionPanel {
+    pub fn new(
+        app: Entity<GitNestApp>,
+        runtime: Arc<WorkspaceRuntime>,
+        target: RepositoryTarget,
+        intent: RepositoryTagIntent,
+        initial_state: Result<InspectedManagementState, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let init_name = match &intent {
+            RepositoryTagIntent::Create { .. } => String::new(),
+            RepositoryTagIntent::Delete { name } | RepositoryTagIntent::Push { name } => {
+                name.clone()
+            }
+        };
+        let name_in = cx.new(|cx| InputState::new(window, cx).default_value(init_name));
+        let msg_in = cx.new(|cx| InputState::new(window, cx));
+        let mut subs = Vec::with_capacity(2);
+        for inp in [&name_in, &msg_in] {
+            subs.push(cx.subscribe(inp, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+        }
+        let (state, selected_remote, error) = match initial_state {
+            Ok(st) => {
+                let def_rem = pick_default_remote_name(&st.remotes);
+                (Some(st), def_rem, None)
+            }
+            Err(e) => (None, String::new(), Some(e)),
+        };
+        Self {
+            app,
+            runtime,
+            target,
+            intent,
+            state,
+            name_in,
+            msg_in,
+            selected_remote,
+            error,
+            busy: false,
+            _subs: subs,
+        }
+    }
+
+    pub fn can_submit(&self, cx: &App) -> bool {
+        if self.busy || self.state.is_none() || self.name_in.read(cx).value().trim().is_empty() {
+            return false;
+        }
+        if matches!(self.intent, RepositoryTagIntent::Push { .. }) {
+            let Some(ref st) = self.state else {
+                return false;
+            };
+            if self.selected_remote.is_empty()
+                || remote_has_multiple_push_urls(&st.remotes, &self.selected_remote)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_submit(cx) {
+            return;
+        }
+        let action = match &self.intent {
+            RepositoryTagIntent::Create { revision, .. } => {
+                let name = self.name_in.read(cx).value().trim().to_string();
+                let msg = self.msg_in.read(cx).value().trim().to_string();
+                RepoManagementAction::TagCreate {
+                    name,
+                    revision: revision.clone(),
+                    message: (!msg.is_empty()).then_some(msg),
+                }
+            }
+            RepositoryTagIntent::Push { name } => RepoManagementAction::TagPush {
+                name: name.clone(),
+                remote: self.selected_remote.clone(),
+            },
+            RepositoryTagIntent::Delete { name } => {
+                RepoManagementAction::TagDelete { name: name.clone() }
+            }
+        };
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        let t = self.target.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res: Result<(), String> = cx
+                .background_spawn(async move {
+                    rt.block_on(async {
+                        let pf = rt
+                            .preflight_repo_management(t.clone(), action)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let _ = rt
+                            .execute_repo_management(&pf.preflight_id, true)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(())
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |panel, win, cx| {
+                panel.busy = false;
+                match res {
+                    Ok(()) => {
+                        let t_sync = panel.target.clone();
+                        panel.app.update(cx, |app, cx| {
+                            app.sync_from_runtime(cx);
+                            app.load_branches_and_stashes_async(t_sync.clone(), win, cx);
+                            app.reload_commit_history(t_sync, win, cx);
+                        });
+                        win.close_dialog(cx);
+                    }
+                    Err(e) => {
+                        panel.error = Some(e);
                         cx.notify();
                     }
                 }
@@ -300,608 +1251,134 @@ impl RepoManagementPanel {
         })
         .detach();
     }
-
-    fn begin_edit_remote(
-        &mut self,
-        name: String,
-        url: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.editing_remote = Some(name.clone());
-        self.remote_name_in
-            .update(cx, |s, cx| s.set_value(name, window, cx));
-        self.remote_url_in
-            .update(cx, |s, cx| s.set_value(url, window, cx));
-        self.remote_name_in
-            .update(cx, |s, cx| s.focus(window, cx));
-        cx.notify();
-    }
-
-    fn cancel_edit_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editing_remote = None;
-        self.remote_name_in
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.remote_url_in
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        cx.notify();
-    }
-
-    fn submit_remote_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.remote_name_in.read(cx).value().trim().to_string();
-        let url = self.remote_url_in.read(cx).value().trim().to_string();
-        if name.is_empty() || url.is_empty() {
-            window.push_notification(
-                (NotificationType::Warning, "请同时填写 Remote 名称与地址"),
-                cx,
-            );
-            return;
-        }
-        let target = self.target.clone();
-        if let Some(old_name) = self.editing_remote.clone() {
-            let old_url = self
-                .remotes
-                .iter()
-                .find(|r| r.name == old_name)
-                .map(|r| r.fetch_url.clone())
-                .unwrap_or_default();
-            let mut cmds = Vec::new();
-            if name != old_name {
-                cmds.push(GitNestCommand::RenameRemote {
-                    target: target.clone(),
-                    old_name,
-                    new_name: name.clone(),
-                });
-            }
-            if url != old_url {
-                cmds.push(GitNestCommand::SetRemoteUrl { target, name, url });
-            }
-            if cmds.is_empty() {
-                self.cancel_edit_remote(window, cx);
-                return;
-            }
-            self.run_commands_and_reload(cmds, "已更新远端配置", true, false, window, cx);
-        } else {
-            let exists = self.remotes.iter().any(|r| r.name == name);
-            let cmd = if exists {
-                GitNestCommand::SetRemoteUrl { target, name, url }
-            } else {
-                GitNestCommand::AddRemote { target, name, url }
-            };
-            let msg = if exists {
-                "已更新远端地址"
-            } else {
-                "已添加新远端"
-            };
-            self.run_commands_and_reload(vec![cmd], msg, true, false, window, cx);
-        }
-    }
-
-    fn submit_create_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tag_name = self.tag_name_in.read(cx).value().trim().to_string();
-        if tag_name.is_empty() {
-            window.push_notification((NotificationType::Warning, "请填写 Tag 名称"), cx);
-            return;
-        }
-        let msg = self.tag_msg_in.read(cx).value().trim().to_string();
-        let default_rem = self
-            .remotes
-            .first()
-            .map_or_else(|| "origin".to_string(), |r| r.name.clone());
-        let push_remote = self.tag_push_after_create.then_some(default_rem);
-        self.run_commands_and_reload(
-            vec![GitNestCommand::CreateTag {
-                target: self.target.clone(),
-                tag_name,
-                start_point: None,
-                message: (!msg.is_empty()).then_some(msg),
-                push_remote,
-            }],
-            "已创建 Tag 并刷新列表",
-            false,
-            true,
-            window,
-            cx,
-        );
-    }
-
-    fn confirm_remove_remote(
-        &self,
-        name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let panel_ent = cx.entity().clone();
-        let target = self.target.clone();
-        let desc = format!("确定要删除远端 `{name}` 吗？此操作仅移除本地 Remote 配置。");
-        window.open_alert_dialog(cx, move |alert, _, cx| {
-            let pe = panel_ent.clone();
-            let t = target.clone();
-            let rn = name.clone();
-            let danger_color = cx.theme().danger;
-            alert
-                .icon(Icon::new(IconName::TriangleAlert).text_color(danger_color))
-                .title("删除 Remote 远端")
-                .description(desc.clone())
-                .entrance(DialogEntrance::FadeSlide)
-                .confirm()
-                .ok_text("确认删除")
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text("取消")
-                .on_ok(move |_, window, cx| {
-                    pe.update(cx, |panel, cx| {
-                        panel.run_commands_and_reload(
-                            vec![GitNestCommand::RemoveRemote {
-                                target: t.clone(),
-                                name: rn.clone(),
-                            }],
-                            "已删除远端并刷新列表",
-                            panel.editing_remote.as_deref() == Some(rn.as_str()),
-                            false,
-                            window,
-                            cx,
-                        );
-                    });
-                    true
-                })
-        });
-    }
-
-    fn confirm_delete_tag(&self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let panel_ent = cx.entity().clone();
-        let target = self.target.clone();
-        let desc = format!("确定要删除本地标签 `{name}` 吗？此操作无法撤销。");
-        window.open_alert_dialog(cx, move |alert, _, cx| {
-            let pe = panel_ent.clone();
-            let t = target.clone();
-            let tn = name.clone();
-            let danger_color = cx.theme().danger;
-            alert
-                .icon(Icon::new(IconName::TriangleAlert).text_color(danger_color))
-                .title("删除本地 Tag")
-                .description(desc.clone())
-                .entrance(DialogEntrance::FadeSlide)
-                .confirm()
-                .ok_text("确认删除")
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text("取消")
-                .on_ok(move |_, window, cx| {
-                    pe.update(cx, |panel, cx| {
-                        panel.run_commands_and_reload(
-                            vec![GitNestCommand::DeleteTag {
-                                target: t.clone(),
-                                tag_name: tn.clone(),
-                            }],
-                            "已删除 Tag 并刷新列表",
-                            false,
-                            false,
-                            window,
-                            cx,
-                        );
-                    });
-                    true
-                })
-        });
-    }
 }
 
-impl Render for RepoManagementPanel {
+impl Render for RepoTagActionPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
-        let tab = self.tab;
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .h(px(460.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(if tab == 0 {
-                        style_rect_button(
-                            Button::new("rmgmt-tab-remotes").primary(),
-                            CONTROL_H_COMPACT,
-                            true,
-                            1200.0,
-                        )
-                        .label(format!("远端 Remotes ({})", self.remotes.len()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.tab = 0;
-                            cx.notify();
-                        }))
-                    } else {
-                        flat_bordered_button(
-                            "rmgmt-tab-remotes",
-                            CONTROL_H_COMPACT,
-                            true,
-                            1200.0,
-                            cx,
-                        )
-                        .label(format!("远端 Remotes ({})", self.remotes.len()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.tab = 0;
-                            cx.notify();
-                        }))
-                    })
-                    .child(if tab == 1 {
-                        style_rect_button(
-                            Button::new("rmgmt-tab-tags").primary(),
-                            CONTROL_H_COMPACT,
-                            true,
-                            1200.0,
-                        )
-                        .label(format!("标签 Tags ({})", self.tags.len()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.tab = 1;
-                            cx.notify();
-                        }))
-                    } else {
-                        flat_bordered_button(
-                            "rmgmt-tab-tags",
-                            CONTROL_H_COMPACT,
-                            true,
-                            1200.0,
-                            cx,
-                        )
-                        .label(format!("标签 Tags ({})", self.tags.len()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.tab = 1;
-                            cx.notify();
-                        }))
-                    }),
-            )
-            .child(if tab == 0 {
-                self.render_remotes_body(p, cx).into_any_element()
-            } else {
-                self.render_tags_body(p, cx).into_any_element()
-            })
-    }
-}
-
-impl RepoManagementPanel {
-    fn render_remotes_body(&self, p: GitNestPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_editing = self.editing_remote.is_some();
-        let editing_name = self.editing_remote.clone();
         let busy = self.busy;
-        let remotes = self.remotes.clone();
+        let remotes = self
+            .state
+            .as_ref()
+            .map(|s| s.remotes.clone())
+            .unwrap_or_default();
+        let has_state = self.state.is_some();
+        let sel_rem = self.selected_remote.clone();
+        let multi_push = remote_has_multiple_push_urls(&remotes, &sel_rem);
 
         div()
+            .id("repo-tag-action-body")
+            .test_support()
             .flex()
             .flex_col()
-            .flex_1()
-            .gap_2()
-            .overflow_hidden()
-            .child(
-                div()
+            .gap_2p5()
+            .child(match &self.intent {
+                RepositoryTagIntent::Create { revision, subject } => {
+                    let short_rev: String = revision.chars().take(12).collect();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().text_xs().text_color(p.text).child(subject.clone()))
+                        .child(
+                            div()
+                                .font_family("Cascadia Code")
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(short_rev),
+                        )
+                        .child(labeled_dialog_input("标签名称", &self.name_in, busy, p))
+                        .child(labeled_dialog_input(
+                            "附注说明（可选）",
+                            &self.msg_in,
+                            busy,
+                            p,
+                        ))
+                }
+                RepositoryTagIntent::Delete { name } => div()
                     .flex()
-                    .items_center()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text)
+                            .child(format!("标签：{name}")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("删除此本地标签；远程标签保持不变。"),
+                    ),
+                RepositoryTagIntent::Push { name } => div()
+                    .flex()
+                    .flex_col()
                     .gap_2()
                     .child(
                         div()
-                            .w(px(160.))
-                            .child(Input::new(&self.remote_name_in).h(px(CONTROL_H_REGULAR))),
+                            .text_xs()
+                            .text_color(p.text)
+                            .child(format!("标签：{name}")),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .child(Input::new(&self.remote_url_in).h(px(CONTROL_H_REGULAR))),
+                            .text_xs()
+                            .font_medium()
+                            .text_color(p.text_soft)
+                            .child("推送到远程"),
                     )
-                    .when(is_editing, |el| {
-                        el.child(
+                    .child(div().flex().flex_wrap().gap_1p5().children(
+                        remotes.iter().enumerate().map(|(ix, rem)| {
+                            let rn = rem.name.clone();
+                            let active = rem.name == sel_rem;
                             flat_bordered_button(
-                                "rem-cancel-edit",
-                                CONTROL_H_REGULAR,
-                                false,
+                                ("tag-act-rem", ix),
+                                CONTROL_H_COMPACT,
+                                true,
                                 1200.0,
                                 cx,
                             )
-                            .label("取消编辑")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.cancel_edit_remote(window, cx);
-                            })),
+                            .disabled(busy)
+                            .when(active, |b| b.border_color(p.accent).bg(p.accent_soft))
+                            .label(rn.clone())
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.selected_remote = rn.clone();
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                    ))
+                    .when(has_state && remotes.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("当前仓库没有配置远程。"),
                         )
                     })
-                    .child(
-                        style_rect_button(
-                            Button::new("rem-add-btn").primary(),
-                            CONTROL_H_REGULAR,
-                            false,
-                            1200.0,
+                    .when(multi_push, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.red)
+                                .child("该远程配置了多个推送地址，请先整理为单一地址再推送。"),
                         )
-                        .loading(busy)
-                        .disabled(busy)
-                        .tooltip(if busy {
-                            "正在执行远端变更并刷新列表"
-                        } else if is_editing {
-                            "保存当前远端的名称或 URL 修改"
-                        } else {
-                            "新增远端（同名时自动更新 URL）"
-                        })
-                        .label(if is_editing { "保存修改" } else { "新增远端" })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.submit_remote_form(window, cx);
-                        })),
-                    ),
-            )
-            .child(
-                div()
-                    .id("remotes-scroll")
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .overflow_y_scrollbar()
-                    .when(remotes.is_empty(), |el| {
-                        el.child(empty_state_block(
-                            IconName::ExternalLink,
-                            "当前仓库暂无 Remote 远端",
-                            "在上方填写名称与地址即可新增远端配置。",
-                            None,
-                            p,
-                        ))
-                    })
-                    .children(remotes.into_iter().enumerate().map(|(ix, r)| {
-                        let is_row_editing = editing_name.as_deref() == Some(r.name.as_str());
-                        let rn_edit = r.name.clone();
-                        let rurl_edit = r.fetch_url.clone();
-                        let rn_rm = r.name.clone();
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(6.))
-                            .bg(if is_row_editing {
-                                p.accent_soft
-                            } else {
-                                p.surface_2
-                            })
-                            .border_1()
-                            .border_color(if is_row_editing {
-                                p.accent
-                            } else {
-                                p.border_soft
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(p.text)
-                                                    .child(r.name),
-                                            )
-                                            .when(is_row_editing, |el| {
-                                                el.child(Tag::info().small().child("编辑中"))
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .truncate()
-                                            .text_color(p.muted)
-                                            .child(r.fetch_url),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        flat_bordered_button(
-                                            ("rem-edit", ix),
-                                            CONTROL_H_COMPACT,
-                                            true,
-                                            1200.0,
-                                            cx,
-                                        )
-                                        .disabled(busy)
-                                        .tooltip("回填并聚焦上方输入框以重命名或修改 URL")
-                                        .label("编辑 / 重命名")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.begin_edit_remote(
-                                                rn_edit.clone(),
-                                                rurl_edit.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                    )
-                                    .child(
-                                        style_rect_button(
-                                            Button::new(("rem-rm", ix)).danger(),
-                                            CONTROL_H_COMPACT,
-                                            true,
-                                            1200.0,
-                                        )
-                                        .disabled(busy)
-                                        .tooltip("删除此 Remote 配置")
-                                        .label("删除")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.confirm_remove_remote(rn_rm.clone(), window, cx);
-                                        })),
-                                    ),
-                            )
-                    })),
-            )
-    }
-
-    fn render_tags_body(&self, p: GitNestPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.busy;
-        let tags = self.tags.clone();
-        let default_rem = self
-            .remotes
-            .first()
-            .map_or_else(|| "origin".to_string(), |r| r.name.clone());
-        let push_after = self.tag_push_after_create;
-
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .gap_2()
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(140.))
-                                    .child(Input::new(&self.tag_name_in).h(px(CONTROL_H_REGULAR))),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.tag_msg_in).h(px(CONTROL_H_REGULAR))),
-                            )
-                            .child(
-                                style_rect_button(
-                                    Button::new("tag-mgmt-new").primary(),
-                                    CONTROL_H_REGULAR,
-                                    false,
-                                    1200.0,
-                                )
-                                .loading(busy)
-                                .disabled(busy)
-                                .icon(IconName::Plus)
-                                .label("新建 Tag")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_create_tag(window, cx);
-                                })),
-                            ),
-                    )
-                    .child(
-                        Checkbox::new("rmgmt-tag-push-chk")
-                            .checked(push_after)
-                            .label(format!("创建后立即推送到 {default_rem}"))
-                            .on_change(cx.listener(|this, v: &bool, _, cx| {
-                                this.tag_push_after_create = *v;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .id("tags-scroll")
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .overflow_y_scrollbar()
-                    .when(tags.is_empty(), |el| {
-                        el.child(empty_state_block(
-                            crate::icons::icon_commit(),
-                            "当前仓库暂无标签",
-                            "在上方填写 Tag 名称（可选附注说明）即可创建。",
-                            None,
-                            p,
-                        ))
-                    })
-                    .children(tags.into_iter().enumerate().map(|(ix, tag)| {
-                        let name_p = tag.name.clone();
-                        let name_d = tag.name.clone();
-                        let rem = default_rem.clone();
-                        let target_p = self.target.clone();
-                        div()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(6.))
-                            .bg(p.surface_2)
-                            .border_1()
-                            .border_color(p.border_soft)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(p.text)
-                                            .child(tag.name),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .truncate()
-                                            .text_color(p.muted)
-                                            .child(format!("{} · {}", tag.target_hash, tag.subject)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        flat_bordered_button(
-                                            ("tag-push", ix),
-                                            CONTROL_H_COMPACT,
-                                            true,
-                                            1200.0,
-                                            cx,
-                                        )
-                                        .disabled(busy)
-                                        .tooltip("将此标签推送到默认远端")
-                                        .label("推送")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.run_commands_and_reload(
-                                                vec![GitNestCommand::PushTag {
-                                                    target: target_p.clone(),
-                                                    remote: rem.clone(),
-                                                    tag_name: name_p.clone(),
-                                                }],
-                                                "已推送 Tag 到远端",
-                                                false,
-                                                false,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                    )
-                                    .child(
-                                        style_rect_button(
-                                            Button::new(("tag-del", ix)).danger(),
-                                            CONTROL_H_COMPACT,
-                                            true,
-                                            1200.0,
-                                        )
-                                        .disabled(busy)
-                                        .tooltip("删除此本地标签")
-                                        .label("删除")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.confirm_delete_tag(name_d.clone(), window, cx);
-                                        })),
-                                    ),
-                            )
-                    })),
-            )
+                    }),
+            })
+            .when_some(self.error.as_ref(), |el, err| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(p.red_soft)
+                        .text_xs()
+                        .text_color(p.red)
+                        .child(err.clone()),
+                )
+            })
     }
 }
 
@@ -918,118 +1395,97 @@ struct FileHistoryDualPane {
 impl Render for FileHistoryDualPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
-        div()
-            .h(px(520.))
-            .w_full()
-            .child(
-                h_resizable("file-history-dual")
-                    .child(
-                        resizable_panel()
-                            .size(px(300.))
-                            .size_range(px(220.)..px(420.))
-                            .child(
-                                div()
-                                    .id("fh-list-scroll")
-                                    .size_full()
-                                    .overflow_y_scrollbar()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .pr_2()
-                                    .children(self.entries.iter().enumerate().map(|(ix, e)| {
-                                        let active = self.selected_hash.as_deref()
-                                            == Some(e.commit.hash.as_str());
-                                        let h = e.commit.hash.clone();
-                                        div()
-                                            .id(("fh-row", ix))
-                                            .p_2()
-                                            .rounded(px(6.))
-                                            .cursor_pointer()
-                                            .bg(if active {
-                                                p.accent_soft
-                                            } else {
-                                                p.surface_2
-                                            })
-                                            .border_1()
-                                            .border_color(if active {
-                                                p.accent
-                                            } else {
-                                                p.border_soft
-                                            })
-                                            .when(!active, |el| {
-                                                el.hover(|s| s.bg(p.surface_hover))
-                                            })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.selected_hash = Some(h.clone());
-                                                let rt = Arc::clone(&this.runtime);
-                                                let t = this.target.clone();
-                                                let fp = this.relative_path.clone();
-                                                let hash = h.clone();
-                                                let expect = h.clone();
-                                                cx.spawn_in(window, async move |this, cx| {
-                                                    let res = cx
-                                                        .background_spawn(async move {
-                                                            rt.block_on(async {
-                                                                rt.load_commit_file_patch(
-                                                                    &t, &hash, &fp, 3,
-                                                                )
-                                                                .await
-                                                            })
-                                                        })
-                                                        .await;
-                                                    let _ =
-                                                        this.update_in(cx, |panel, _, cx| {
-                                                            if panel.selected_hash.as_deref()
-                                                                != Some(expect.as_str())
-                                                            {
-                                                                return;
-                                                            }
-                                                            if let Ok(patch) = res {
-                                                                let parsed =
-                                                                    DiffFile::parse(&patch)
-                                                                        .unwrap_or_default();
-                                                                panel.diff_state.update(
-                                                                    cx,
-                                                                    |d, cx| d.set_files(parsed, cx),
-                                                                );
-                                                            }
-                                                            cx.notify();
-                                                        });
-                                                })
-                                                .detach();
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_medium()
-                                                    .truncate()
-                                                    .text_color(p.text)
-                                                    .child(e.commit.subject.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(p.muted)
-                                                    .child(format!(
-                                                        "{} · {}",
-                                                        e.commit.short_hash, e.commit.author_name
-                                                    )),
-                                            )
-                                    })),
-                            ),
-                    )
-                    .child(
-                        resizable_panel().child(
-                            Diff::new(&self.diff_state)
+        div().h(px(520.)).w_full().child(
+            h_resizable("file-history-dual")
+                .child(
+                    resizable_panel()
+                        .size(px(300.))
+                        .size_range(px(220.)..px(420.))
+                        .child(
+                            div()
+                                .id("fh-list-scroll")
                                 .size_full()
-                                .line_number(true)
-                                .syntax_highlight(true)
-                                .soft_wrap(self.soft_wrap)
-                                .change_indicator(DiffChangeIndicator::Signs),
+                                .overflow_y_scrollbar()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .pr_2()
+                                .children(self.entries.iter().enumerate().map(|(ix, e)| {
+                                    let active = self.selected_hash.as_deref()
+                                        == Some(e.commit.hash.as_str());
+                                    let h = e.commit.hash.clone();
+                                    div()
+                                        .id(("fh-row", ix))
+                                        .p_2()
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .bg(if active { p.accent_soft } else { p.surface_2 })
+                                        .border_1()
+                                        .border_color(if active { p.accent } else { p.border_soft })
+                                        .when(!active, |el| el.hover(|s| s.bg(p.surface_hover)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.selected_hash = Some(h.clone());
+                                            let rt = Arc::clone(&this.runtime);
+                                            let t = this.target.clone();
+                                            let fp = this.relative_path.clone();
+                                            let hash = h.clone();
+                                            let expect = h.clone();
+                                            cx.spawn_in(window, async move |this, cx| {
+                                                let res = cx
+                                                    .background_spawn(async move {
+                                                        rt.block_on(async {
+                                                            rt.load_commit_file_patch(
+                                                                &t, &hash, &fp, 3,
+                                                            )
+                                                            .await
+                                                        })
+                                                    })
+                                                    .await;
+                                                let _ = this.update_in(cx, |panel, _, cx| {
+                                                    if panel.selected_hash.as_deref()
+                                                        != Some(expect.as_str())
+                                                    {
+                                                        return;
+                                                    }
+                                                    if let Ok(patch) = res {
+                                                        let parsed = DiffFile::parse(&patch)
+                                                            .unwrap_or_default();
+                                                        panel.diff_state.update(cx, |d, cx| {
+                                                            d.set_files(parsed, cx)
+                                                        });
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_medium()
+                                                .truncate()
+                                                .text_color(p.text)
+                                                .child(e.commit.subject.clone()),
+                                        )
+                                        .child(div().text_xs().text_color(p.muted).child(format!(
+                                            "{} · {}",
+                                            e.commit.short_hash, e.commit.author_name
+                                        )))
+                                })),
                         ),
+                )
+                .child(
+                    resizable_panel().child(
+                        Diff::new(&self.diff_state)
+                            .size_full()
+                            .line_number(true)
+                            .syntax_highlight(true)
+                            .soft_wrap(self.soft_wrap)
+                            .change_indicator(DiffChangeIndicator::Signs),
                     ),
-            )
+                ),
+        )
     }
 }
 
@@ -1072,6 +1528,7 @@ impl GitNestApp {
         });
     }
 
+    /// 1:1 对齐旧版 `RepositoryManagementDialog.tsx` (`M4-07`..`M4-11`)
     pub fn open_repository_management_dialog(
         &mut self,
         target: RepositoryTarget,
@@ -1080,47 +1537,176 @@ impl GitNestApp {
     ) {
         let rt = Arc::clone(&self.runtime);
         let t_load = target.clone();
+        let target_label = self
+            .runtime_snap
+            .workspace
+            .find_repository(&target.repository_id)
+            .map(|r| r.name.clone());
+        let target_path = self
+            .runtime_snap
+            .workspace
+            .find_worktree(&target.worktree_id)
+            .map(|w| win_display_path(&w.path));
+
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
-                    rt.block_on(async { rt.load_remotes_and_tags(&t_load).await })
+                    rt.block_on(async {
+                        rt.inspect_repo_management(&t_load)
+                            .await
+                            .map_err(|e| e.to_string())
+                    })
                 })
                 .await;
             let _ = this.update_in(cx, |app, window, cx| {
-                let (remotes, tags) = res.unwrap_or_default();
-                let r_name = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("名称，如 upstream")
-                });
-                let r_url = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("https://... 或 git@...")
-                });
-                let t_name = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("新 Tag 名 (如 v1.2.0)")
-                });
-                let t_msg = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("可选附注说明 (-a -m)")
-                });
                 let app_ent = cx.entity().clone();
-                let panel = cx.new(|_| RepoManagementPanel {
-                    app: app_ent,
-                    runtime: Arc::clone(&app.runtime),
-                    target: target.clone(),
-                    tab: 0,
-                    remotes,
-                    tags,
-                    remote_name_in: r_name,
-                    remote_url_in: r_url,
-                    editing_remote: None,
-                    tag_name_in: t_name,
-                    tag_msg_in: t_msg,
-                    tag_push_after_create: false,
-                    busy: false,
+                let rt_panel = Arc::clone(&app.runtime);
+                let panel = cx.new(|cx| {
+                    RepoManagementPanel::new(
+                        app_ent,
+                        rt_panel,
+                        target.clone(),
+                        target_label.clone(),
+                        target_path.clone(),
+                        res,
+                        window,
+                        cx,
+                    )
                 });
-                window.open_dialog(cx, move |dialog, _, _| {
-                    configure_container_dialog(dialog, 700.0)
-                        .title("远端与标签管理 (Remotes & Tags)")
+                window.open_dialog(cx, move |dialog, _, cx| {
+                    let busy = panel.read(cx).busy;
+                    let p_ref = panel.clone();
+                    configure_busy_dialog(dialog, 660.0, busy)
+                        .title("远程与标签管理")
                         .centered()
                         .child(panel.clone())
+                        .footer(
+                            DialogFooter::new()
+                                .child(
+                                    flat_bordered_button(
+                                        "rmgmt-footer-refresh",
+                                        CONTROL_H_REGULAR,
+                                        true,
+                                        1200.0,
+                                        cx,
+                                    )
+                                    .disabled(busy)
+                                    .label("刷新")
+                                    .on_click(
+                                        move |_, win, cx| {
+                                            p_ref.update(cx, |s, cx| s.reload(win, cx));
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    flat_bordered_button(
+                                        "rmgmt-footer-close",
+                                        CONTROL_H_REGULAR,
+                                        true,
+                                        1200.0,
+                                        cx,
+                                    )
+                                    .disabled(busy)
+                                    .label("关闭")
+                                    .on_click(|_, w, cx| w.close_dialog(cx)),
+                                ),
+                        )
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 1:1 对齐旧版 `RepositoryTagActionDialog.tsx` (`M4-09`..`M4-11`)
+    #[allow(dead_code)]
+    pub fn open_repository_tag_action_dialog(
+        &mut self,
+        target: RepositoryTarget,
+        intent: RepositoryTagIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rt = Arc::clone(&self.runtime);
+        let t_load = target.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    rt.block_on(async {
+                        rt.inspect_repo_management(&t_load)
+                            .await
+                            .map_err(|e| e.to_string())
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                let app_ent = cx.entity().clone();
+                let rt_panel = Arc::clone(&app.runtime);
+                let title = intent.title();
+                let action_lbl = intent.action_label();
+                let destructive = intent.is_destructive();
+                let panel = cx.new(|cx| {
+                    RepoTagActionPanel::new(
+                        app_ent,
+                        rt_panel,
+                        target.clone(),
+                        intent.clone(),
+                        res,
+                        window,
+                        cx,
+                    )
+                });
+                window.open_dialog(cx, move |dialog, _, cx| {
+                    let st = panel.read(cx);
+                    let busy = st.busy;
+                    let can_ok = st.can_submit(cx);
+                    let p_sub = panel.clone();
+                    let ok_lbl = if busy { "正在执行…" } else { action_lbl };
+                    let ok_btn = if destructive {
+                        style_rect_button(
+                            Button::new("tag-act-ok").custom(danger_strong_button_variant(cx)),
+                            CONTROL_H_REGULAR,
+                            true,
+                            1200.0,
+                        )
+                    } else {
+                        style_rect_button(
+                            Button::new("tag-act-ok").custom(primary_button_variant(cx)),
+                            CONTROL_H_REGULAR,
+                            true,
+                            1200.0,
+                        )
+                    }
+                    .disabled(!can_ok)
+                    .icon(if destructive {
+                        icon_warning()
+                    } else {
+                        icon_tag()
+                    })
+                    .label(ok_lbl)
+                    .on_click(move |_, win, cx| {
+                        p_sub.update(cx, |s, cx| s.submit(win, cx));
+                    });
+
+                    configure_busy_dialog(dialog, 480.0, busy)
+                        .title(title)
+                        .centered()
+                        .child(panel.clone())
+                        .footer(
+                            DialogFooter::new()
+                                .child(
+                                    flat_bordered_button(
+                                        "tag-act-cancel",
+                                        CONTROL_H_REGULAR,
+                                        true,
+                                        1200.0,
+                                        cx,
+                                    )
+                                    .disabled(busy)
+                                    .label("取消")
+                                    .on_click(|_, w, cx| w.close_dialog(cx)),
+                                )
+                                .child(ok_btn),
+                        )
                 });
             });
         })
@@ -1184,5 +1770,48 @@ impl GitNestApp {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RepositoryTagIntent, pick_default_remote_name, remote_has_multiple_push_urls};
+    use gitnest_git::InspectedRemote;
+
+    fn sample_remote(name: &str, push_count: usize) -> InspectedRemote {
+        let u1 = format!(
+            "{}{}",
+            concat!("ht", "tps://", "git", "hub", ".com/acme/"),
+            name
+        );
+        let push_urls: Vec<String> = (0..push_count).map(|ix| format!("{u1}-{ix}.git")).collect();
+        InspectedRemote {
+            name: name.into(),
+            fetch_url: format!("{u1}.git"),
+            fetch_urls: vec![format!("{u1}.git")],
+            push_url: push_urls.first().cloned().unwrap_or_default(),
+            push_urls,
+        }
+    }
+
+    #[test]
+    fn default_remote_and_multi_push_url_guard_match_legacy() {
+        assert_eq!(pick_default_remote_name(&[]), "");
+        let rems = vec![sample_remote("upstream", 1), sample_remote("origin", 2)];
+        assert_eq!(pick_default_remote_name(&rems), "origin");
+        assert!(!remote_has_multiple_push_urls(&rems, "upstream"));
+        assert!(remote_has_multiple_push_urls(&rems, "origin"));
+
+        let create_intent = RepositoryTagIntent::Create {
+            revision: "HEAD".into(),
+            subject: "init".into(),
+        };
+        assert_eq!(create_intent.title(), "从所选提交创建标签");
+        assert!(!create_intent.is_destructive());
+        let del_intent = RepositoryTagIntent::Delete {
+            name: "v1.0.0".into(),
+        };
+        assert_eq!(del_intent.action_label(), "删除本地标签");
+        assert!(del_intent.is_destructive());
     }
 }

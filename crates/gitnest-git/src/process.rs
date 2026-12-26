@@ -149,7 +149,10 @@ impl GitProcessRunner {
     ) -> Result<ProcessOutput> {
         let child = cmd.spawn().map_err(|err| GitNestError::Git {
             code: "GIT_SPAWN_FAILED".to_string(),
-            message: format!("无法启动 Git 进程 ({}): {err}", self.git_executable.display()),
+            message: format!(
+                "无法启动 Git 进程 ({}): {err}",
+                self.git_executable.display()
+            ),
             stderr: None,
         })?;
 
@@ -178,7 +181,11 @@ impl GitProcessRunner {
                 message: if stderr.is_empty() {
                     format!("Git 命令退出码 {status_code}")
                 } else {
-                    stderr.lines().next().unwrap_or("Git 命令执行失败").to_string()
+                    stderr
+                        .lines()
+                        .next()
+                        .unwrap_or("Git 命令执行失败")
+                        .to_string()
                 },
                 stderr: Some(stderr),
             });
@@ -196,8 +203,7 @@ pub fn discover_git_executable() -> PathBuf {
     #[cfg(windows)]
     {
         let candidates = [
-            std::env::var_os("ProgramFiles")
-                .map(|p| PathBuf::from(p).join(r"Git\cmd\git.exe")),
+            std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"Git\cmd\git.exe")),
             std::env::var_os("ProgramFiles(x86)")
                 .map(|p| PathBuf::from(p).join(r"Git\cmd\git.exe")),
             std::env::var_os("LOCALAPPDATA")

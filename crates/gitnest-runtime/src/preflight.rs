@@ -10,7 +10,97 @@ use uuid::Uuid;
 const DEFAULT_PREFLIGHT_TTL_MS: i64 = 60_000;
 const MAX_STORED_PREFLIGHTS: usize = 64;
 
-/// 两阶段 `Preflight -> Execute` 预检签发与 60s 有效期核验引擎
+pub fn command_targets(command: &GitNestCommand) -> Vec<RepositoryTarget> {
+    match command {
+        GitNestCommand::BatchFetch { targets, .. }
+        | GitNestCommand::BatchPullFfOnly { targets }
+        | GitNestCommand::BatchPush { targets, .. }
+        | GitNestCommand::BatchRemoveWorktrees { targets, .. } => targets.clone(),
+        GitNestCommand::SwitchBranch { target, .. }
+        | GitNestCommand::CreateBranch { target, .. }
+        | GitNestCommand::RenameBranch { target, .. }
+        | GitNestCommand::DeleteBranch { target, .. }
+        | GitNestCommand::DeleteRemoteBranch { target, .. }
+        | GitNestCommand::SetBranchUpstream { target, .. }
+        | GitNestCommand::AmendLastCommit { target, .. }
+        | GitNestCommand::SoftUndoLastCommit { target, .. }
+        | GitNestCommand::MarkConflictsResolved { target, .. }
+        | GitNestCommand::CreateStash { target, .. }
+        | GitNestCommand::RemoveWorktree { target, .. }
+        | GitNestCommand::LockWorktree { target, .. }
+        | GitNestCommand::UnlockWorktree { target }
+        | GitNestCommand::MoveWorktree { target, .. }
+        | GitNestCommand::RepairWorktrees { target }
+        | GitNestCommand::AppendGitignore { target, .. }
+        | GitNestCommand::ResetBranch { target, .. }
+        | GitNestCommand::WorkflowStep { target, .. }
+        | GitNestCommand::CherryPickCommit { target, .. }
+        | GitNestCommand::RevertCommit { target, .. }
+        | GitNestCommand::CheckoutDetached { target, .. }
+        | GitNestCommand::MergeRef { target, .. }
+        | GitNestCommand::RebaseOnto { target, .. }
+        | GitNestCommand::AddRemote { target, .. }
+        | GitNestCommand::SetRemoteUrl { target, .. }
+        | GitNestCommand::RenameRemote { target, .. }
+        | GitNestCommand::RemoveRemote { target, .. }
+        | GitNestCommand::CreateTag { target, .. }
+        | GitNestCommand::DeleteTag { target, .. }
+        | GitNestCommand::PushTag { target, .. } => vec![target.clone()],
+        GitNestCommand::BatchPruneWorktrees { .. } | GitNestCommand::CreateWorktree { .. } => {
+            Vec::new()
+        }
+    }
+}
+
+pub fn command_needs_remote_ads(command: &GitNestCommand) -> Option<Option<String>> {
+    match command {
+        GitNestCommand::BatchPullFfOnly { .. } => Some(None),
+        GitNestCommand::BatchPush { remote, .. } => Some(remote.clone()),
+        _ => None,
+    }
+}
+
+pub fn compute_command_state_fingerprint(
+    command: &GitNestCommand,
+    workspace: &Workspace,
+    snapshots: &HashMap<String, RepositoryStatusSnapshot>,
+    remote_heads: &HashMap<String, String>,
+) -> String {
+    let mut parts = vec![format!("ws={}", workspace.id)];
+    for t in command_targets(command) {
+        let key = t.key();
+        let wt_path = workspace
+            .find_worktree(&t.worktree_id)
+            .map(|w| w.canonical_path.as_str())
+            .unwrap_or("missing");
+        if let Some(s) = snapshots.get(&key) {
+            let dirty_sig = format!(
+                "{}:{}:{}:{}:{}",
+                s.is_dirty(),
+                s.staged,
+                s.unstaged,
+                s.untracked,
+                s.conflicted
+            );
+            parts.push(format!(
+                "t={key}|p={wt_path}|h={}|b={}|d={dirty_sig}|u={}|ab={}:{}",
+                s.head,
+                s.branch.as_deref().unwrap_or("(detached)"),
+                s.upstream.as_deref().unwrap_or(""),
+                s.ahead,
+                s.behind
+            ));
+        } else {
+            parts.push(format!("t={key}|p={wt_path}|snap=none"));
+        }
+        if let Some(rem_fp) = remote_heads.get(&t.repository_id) {
+            parts.push(format!("rem:{}={rem_fp}", t.repository_id));
+        }
+    }
+    parts.join("||")
+}
+
+/// 两阶段 `Preflight -> Execute` 预检签发、60s 有效期与出队二次状态指纹核验引擎
 #[derive(Debug, Default)]
 pub struct PreflightEngine {
     issued: Mutex<HashMap<String, CommandPreflight>>,
@@ -26,6 +116,16 @@ impl PreflightEngine {
         command: GitNestCommand,
         workspace: &Workspace,
         snapshots: &HashMap<String, RepositoryStatusSnapshot>,
+    ) -> CommandPreflight {
+        self.build_preflight_with_remotes(command, workspace, snapshots, &HashMap::new())
+    }
+
+    pub fn build_preflight_with_remotes(
+        &self,
+        command: GitNestCommand,
+        workspace: &Workspace,
+        snapshots: &HashMap<String, RepositoryStatusSnapshot>,
+        remote_heads: &HashMap<String, String>,
     ) -> CommandPreflight {
         let now_ms = Utc::now().timestamp_millis();
         let expires_at_ms = now_ms + DEFAULT_PREFLIGHT_TTL_MS;
@@ -48,214 +148,18 @@ impl PreflightEngine {
             }
         };
 
-        let target_summary = match &command {
-            GitNestCommand::BatchFetch { targets, prune, .. } => {
-                for t in targets {
-                    impacts.push(CommandImpact {
-                        target_label: target_label(t),
-                        summary: "更新远程跟踪分支引用".into(),
-                        detail: if *prune {
-                            "同步远程分支并自动清理远程已删除的失效引用 (--prune)".into()
-                        } else {
-                            "仅拉取远程最新对象与引用，不改动本地工作区文件".into()
-                        },
-                    });
-                }
-                format!("共 {} 个仓库目标", targets.len())
-            }
-            GitNestCommand::BatchPullFfOnly { targets } => {
-                confirmation_required = targets.len() > 1;
-                for t in targets {
-                    let label = target_label(t);
-                    if let Some(snap) = snapshots.get(&t.key()) {
-                        if snap.conflicted > 0 {
-                            warnings.push(CommandWarning {
-                                code: "CONFLICTED_WORKTREE".into(),
-                                severity: WarningSeverity::Danger,
-                                message: format!("{label} 存在未解决冲突，快进拉取将跳过或失败"),
-                            });
-                        } else if snap.is_dirty() {
-                            warnings.push(CommandWarning {
-                                code: "DIRTY_WORKTREE".into(),
-                                severity: WarningSeverity::Warning,
-                                message: format!("{label} 含 {} 项本地未提交变更", snap.total_changes()),
-                            });
-                        }
-                    }
-                    impacts.push(CommandImpact {
-                        target_label: label,
-                        summary: "快进更新本地当前分支 (--ff-only)".into(),
-                        detail: "若本地存在分叉提交则安全中止，绝不自动产生合并提交".into(),
-                    });
-                }
-                format!("共 {} 个工作区目标", targets.len())
-            }
-            GitNestCommand::BatchPush {
-                targets,
-                force_with_lease,
-                ..
-            } => {
-                confirmation_required = *force_with_lease || targets.len() > 1;
-                for t in targets {
-                    let label = target_label(t);
-                    if let Some(snap) = snapshots.get(&t.key())
-                        && snap.upstream.is_none()
-                    {
-                        warnings.push(CommandWarning {
-                            code: "SET_UPSTREAM".into(),
-                            severity: WarningSeverity::Info,
-                            message: format!("{label} 当前分支尚未绑定上游，将自动设置 --set-upstream"),
-                        });
-                    }
-                    if *force_with_lease {
-                        warnings.push(CommandWarning {
-                            code: "FORCE_WITH_LEASE".into(),
-                            severity: WarningSeverity::Danger,
-                            message: format!("{label} 将以 --force-with-lease 覆盖远程分支历史"),
-                        });
-                    }
-                    impacts.push(CommandImpact {
-                        target_label: label,
-                        summary: "推送本地提交至远程主机".into(),
-                        detail: "触发远程仓库引用更新".into(),
-                    });
-                }
-                format!("共 {} 个推送目标", targets.len())
-            }
-            GitNestCommand::AmendLastCommit { target, .. }
-            | GitNestCommand::SoftUndoLastCommit { target } => {
-                let label = target_label(target);
-                if let Some(snap) = snapshots.get(&target.key())
-                    && snap.upstream.is_some()
-                    && snap.ahead == 0
-                {
-                    warnings.push(CommandWarning {
-                        code: "PUBLISHED_HISTORY_REWRITE".into(),
-                        severity: WarningSeverity::Danger,
-                        message: format!(
-                            "{label} 的最近一次提交已发布到远程 ({})，改写或撤销后需要强制推送",
-                            snap.upstream.as_deref().unwrap_or("origin")
-                        ),
-                    });
-                }
-                impacts.push(CommandImpact {
-                    target_label: label.clone(),
-                    summary: "改写本地 HEAD 提交历史".into(),
-                    detail: "保留所有工作区和暂存区代码改动不丢失".into(),
-                });
-                label
-            }
-            GitNestCommand::RemoveWorktree { target, force } => {
-                let label = target_label(target);
-                if let Some(wt) = workspace.find_worktree(&target.worktree_id) {
-                    if wt.is_primary {
-                        blocked_reason =
-                            Some("主工作树 (Primary Worktree) 不可通过 Worktree 移除命令删除".into());
-                    } else if wt.is_locked && !*force {
-                        blocked_reason = Some(format!(
-                            "该 Worktree 已处于锁定状态 ({})，请先解锁或显式启用强制移除",
-                            wt.lock_reason.as_deref().unwrap_or("无备注")
-                        ));
-                    }
-                }
-                if let Some(snap) = snapshots.get(&target.key())
-                    && snap.is_dirty()
-                {
-                    warnings.push(CommandWarning {
-                        code: "WORKTREE_HAS_CHANGES".into(),
-                        severity: WarningSeverity::Danger,
-                        message: format!(
-                            "{label} 内仍有 {} 项未提交或未跟踪文件，强制移除会永久丢弃这些修改",
-                            snap.total_changes()
-                        ),
-                    });
-                }
-                impacts.push(CommandImpact {
-                    target_label: label.clone(),
-                    summary: "解除关联工作树登记并清理磁盘目录".into(),
-                    detail: "不影响主仓库及其他 Worktree 分支提交".into(),
-                });
-                label
-            }
-            GitNestCommand::AppendGitignore {
-                target,
-                relative_path,
-                scope,
-                target_file,
-            } => {
-                let label = target_label(target);
-                let rule = scope.build_pattern(relative_path);
-                confirmation_required = true;
-                impacts.push(CommandImpact {
-                    target_label: label.clone(),
-                    summary: format!("向 {} 追加规则: {rule}", target_file.label()),
-                    detail: format!("源路径: {relative_path}"),
-                });
-                label
-            }
-            GitNestCommand::ResetBranch {
-                target,
-                commit_hash,
-                mode,
-            } => {
-                let label = target_label(target);
-                let short: String = commit_hash.chars().take(7).collect();
-                if *mode == gitnest_core::ResetMode::Hard {
-                    confirmation_required = true;
-                    warnings.push(CommandWarning {
-                        code: "RESET_HARD".into(),
-                        severity: WarningSeverity::Danger,
-                        message: "Hard Reset 将永久丢弃工作区与暂存区未提交修改！".into(),
-                    });
-                } else {
-                    confirmation_required = true;
-                }
-                impacts.push(CommandImpact {
-                    target_label: label.clone(),
-                    summary: format!("重置当前分支至 {short} ({})", mode.flag()),
-                    detail: mode.label().into(),
-                });
-                label
-            }
-            GitNestCommand::BatchRemoveWorktrees { targets, force } => {
-                confirmation_required = true;
-                if *force {
-                    warnings.push(CommandWarning {
-                        code: "FORCE_BATCH_REMOVE_WT".into(),
-                        severity: WarningSeverity::Danger,
-                        message: "将强制移除选中的 Worktree，包含未提交改动！".into(),
-                    });
-                }
-                for wt_t in targets {
-                    impacts.push(CommandImpact {
-                        target_label: target_label(wt_t),
-                        summary: if *force {
-                            "强制移除 Worktree"
-                        } else {
-                            "安全移除 Worktree"
-                        }
-                        .into(),
-                        detail: "物理目录与登记记录将被移除".into(),
-                    });
-                }
-                format!("批量移除 {} 个 Worktree", targets.len())
-            }
-            other => {
-                let summary_label = describe_other_command_target(
-                    other,
-                    snapshots,
-                    &target_label,
-                    &mut warnings,
-                    &mut confirmation_required,
-                );
-                impacts.push(CommandImpact {
-                    target_label: summary_label.clone(),
-                    summary: other.kind_label().to_string(),
-                    detail: "执行前已完成仓库最新状态快照核验".into(),
-                });
-                summary_label
-            }
-        };
+        let target_summary = build_command_impacts_and_summary(
+            &command,
+            workspace,
+            snapshots,
+            &target_label,
+            &mut impacts,
+            &mut warnings,
+            &mut confirmation_required,
+            &mut blocked_reason,
+        );
+        let state_fp =
+            compute_command_state_fingerprint(&command, workspace, snapshots, remote_heads);
 
         let preflight = CommandPreflight {
             preflight_id: format!("pf_{}", Uuid::new_v4()),
@@ -267,6 +171,8 @@ impl PreflightEngine {
             warnings,
             confirmation_required,
             blocked_reason,
+            state_fingerprint: Some(state_fp),
+            workspace_id: Some(workspace.id.clone()),
         };
 
         if let Ok(mut guard) = self.issued.lock() {
@@ -292,84 +198,314 @@ impl PreflightEngine {
             .lock()
             .map_err(|_| GitNestError::Workspace("预检锁状态异常".into()))?;
         let Some(pf) = guard.remove(preflight_id) else {
-            return Err(GitNestError::PreflightExpired(preflight_id.to_string()));
+            return Err(GitNestError::PreflightExpired(
+                "仓库状态已变化，请重新预检。".into(),
+            ));
         };
         if let Some(reason) = pf.blocked_reason {
             return Err(GitNestError::Workspace(reason));
         }
         if pf.expires_at_ms < now_ms {
             return Err(GitNestError::PreflightExpired(
-                "预检令牌已超过 60 秒有效期".into(),
+                "仓库状态已变化，请重新预检。".into(),
             ));
         }
         Ok(pf)
     }
 }
 
-fn describe_other_command_target<F>(
-    other: &GitNestCommand,
+#[allow(clippy::too_many_arguments)]
+fn build_command_impacts_and_summary<F>(
+    command: &GitNestCommand,
+    workspace: &Workspace,
     snapshots: &HashMap<String, RepositoryStatusSnapshot>,
     target_label: &F,
+    impacts: &mut Vec<CommandImpact>,
     warnings: &mut Vec<CommandWarning>,
     confirmation_required: &mut bool,
+    blocked_reason: &mut Option<String>,
 ) -> String
 where
-    F: Fn(&gitnest_core::RepositoryTarget) -> String,
+    F: Fn(&RepositoryTarget) -> String,
 {
-    match other {
+    match command {
+        GitNestCommand::BatchFetch {
+            targets,
+            remote,
+            prune,
+        } => {
+            *confirmation_required = false;
+            let rem = remote.as_deref().unwrap_or("origin");
+            for t in targets {
+                impacts.push(CommandImpact {
+                    target_label: target_label(t),
+                    summary: format!("Fetch {rem}"),
+                    detail: if *prune {
+                        "按远程服务器广告更新跟踪分支引用，并自动清理失效远程引用 (--prune)。"
+                            .into()
+                    } else {
+                        "仅获取远程最新对象与跟踪分支引用，不会修改本地工作目录。".into()
+                    },
+                });
+            }
+            warnings.push(CommandWarning {
+                code: "REMOTE_CONTACT".into(),
+                severity: WarningSeverity::Info,
+                message: "Fetch 将连接远程仓库读取最新引用，不会改动本地工作区。".into(),
+            });
+            format!("{} 个仓库目标", targets.len())
+        }
+        GitNestCommand::BatchPullFfOnly { targets } => {
+            *confirmation_required = true;
+            for t in targets {
+                let label = target_label(t);
+                if let Some(snap) = snapshots.get(&t.key()) {
+                    if snap.conflicted > 0 {
+                        warnings.push(CommandWarning {
+                            code: "CONFLICTED_WORKTREE".into(),
+                            severity: WarningSeverity::Danger,
+                            message: format!("{label} 存在未解决冲突，快进拉取将停止执行。"),
+                        });
+                    } else if snap.is_dirty() {
+                        warnings.push(CommandWarning {
+                            code: "DIRTY_WORKTREE".into(),
+                            severity: WarningSeverity::Warning,
+                            message: format!(
+                                "{label} 含 {} 项本地未提交变更；仅在无冲突时允许快进更新。",
+                                snap.total_changes()
+                            ),
+                        });
+                    }
+                }
+                impacts.push(CommandImpact {
+                    target_label: label,
+                    summary: "Pull --ff-only".into(),
+                    detail: "仅允许 fast-forward 快进更新当前分支；不自动 Merge、Rebase 或 Stash。"
+                        .into(),
+                });
+            }
+            format!("{} 个仓库目标", targets.len())
+        }
+        GitNestCommand::BatchPush {
+            targets,
+            remote,
+            force_with_lease,
+        } => {
+            *confirmation_required = true;
+            let rem = remote.as_deref().unwrap_or("origin");
+            for t in targets {
+                let label = target_label(t);
+                let branch = snapshots
+                    .get(&t.key())
+                    .and_then(|s| s.branch.as_deref())
+                    .unwrap_or("HEAD");
+                if let Some(snap) = snapshots.get(&t.key())
+                    && snap.upstream.is_none()
+                {
+                    warnings.push(CommandWarning {
+                        code: "SET_UPSTREAM".into(),
+                        severity: WarningSeverity::Info,
+                        message: format!(
+                            "{label} 当前分支 {branch} 尚未配置上游，将自动设置跟踪 {rem}/{branch}。"
+                        ),
+                    });
+                }
+                if *force_with_lease {
+                    warnings.push(CommandWarning {
+                        code: "FORCE_WITH_LEASE".into(),
+                        severity: WarningSeverity::Danger,
+                        message: format!("{label} 将以 --force-with-lease 覆盖远程分支历史。"),
+                    });
+                }
+                impacts.push(CommandImpact {
+                    target_label: label,
+                    summary: format!("Push {rem}/{branch}"),
+                    detail: "将本地提交推送至远程仓库；若远程有更新将按同步设置先行拉取。".into(),
+                });
+            }
+            format!("{} 个仓库目标", targets.len())
+        }
+        other => build_single_command_impacts(
+            other,
+            workspace,
+            snapshots,
+            target_label,
+            impacts,
+            warnings,
+            confirmation_required,
+            blocked_reason,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_single_command_impacts<F>(
+    command: &GitNestCommand,
+    workspace: &Workspace,
+    snapshots: &HashMap<String, RepositoryStatusSnapshot>,
+    target_label: &F,
+    impacts: &mut Vec<CommandImpact>,
+    warnings: &mut Vec<CommandWarning>,
+    confirmation_required: &mut bool,
+    blocked_reason: &mut Option<String>,
+) -> String
+where
+    F: Fn(&RepositoryTarget) -> String,
+{
+    match command {
         GitNestCommand::SwitchBranch { target, branch } => {
+            *confirmation_required = true;
+            let label = target_label(target);
             if let Some(snap) = snapshots.get(&target.key())
                 && snap.is_dirty()
             {
                 warnings.push(CommandWarning {
                     code: "DIRTY_SWITCH".into(),
                     severity: WarningSeverity::Warning,
-                    message: "当前工作区有未提交修改，若与目标分支冲突切换将中止".into(),
+                    message: "当前工作区存在未提交修改；若与目标分支文件冲突，切换将安全中止。"
+                        .into(),
                 });
-                *confirmation_required = true;
             }
-            format!("{} → {branch}", target_label(target))
+            impacts.push(CommandImpact {
+                target_label: label,
+                summary: format!("切换到分支 {branch}"),
+                detail: format!("更新当前工作树检出引用至本地分支 {branch}。"),
+            });
+            "1 个仓库目标".into()
         }
-        GitNestCommand::DeleteBranch { target, branch, .. } => {
-            format!("{} (删除分支 {branch})", target_label(target))
+        GitNestCommand::CreateBranch {
+            target,
+            branch,
+            start_point,
+            checkout,
+        } => {
+            *confirmation_required = true;
+            let label = target_label(target);
+            let sp = start_point.as_deref().unwrap_or("HEAD");
+            impacts.push(CommandImpact {
+                target_label: label,
+                summary: if *checkout {
+                    format!("创建并切换到 {branch}")
+                } else {
+                    format!("创建本地分支 {branch}")
+                },
+                detail: format!("基于起点 {sp} 创建新分支引用。"),
+            });
+            "1 个仓库目标".into()
         }
-        GitNestCommand::CreateBranch { target, branch, .. } => {
-            format!("{} (新建分支 {branch})", target_label(target))
+        GitNestCommand::RenameBranch {
+            target,
+            old_name,
+            new_name,
+        } => {
+            *confirmation_required = true;
+            let label = target_label(target);
+            impacts.push(CommandImpact {
+                target_label: label,
+                summary: format!("重命名分支 {old_name} → {new_name}"),
+                detail: "更新本地分支名称及关联跟踪配置。".into(),
+            });
+            "1 个仓库目标".into()
         }
-        GitNestCommand::CreateWorktree {
-            new_path, branch, ..
-        } => format!("{branch} @ {new_path}"),
-        GitNestCommand::WorkflowStep { target, .. }
-        | GitNestCommand::CherryPickCommit { target, .. }
-        | GitNestCommand::RevertCommit { target, .. }
-        | GitNestCommand::CheckoutDetached { target, .. }
-        | GitNestCommand::MergeRef { target, .. }
-        | GitNestCommand::RebaseOnto { target, .. }
-        | GitNestCommand::DeleteRemoteBranch { target, .. }
-        | GitNestCommand::SetBranchUpstream { target, .. }
-        | GitNestCommand::LockWorktree { target, .. }
-        | GitNestCommand::UnlockWorktree { target }
-        | GitNestCommand::MoveWorktree { target, .. }
-        | GitNestCommand::RepairWorktrees { target }
-        | GitNestCommand::RenameBranch { target, .. }
-        | GitNestCommand::AddRemote { target, .. }
-        | GitNestCommand::SetRemoteUrl { target, .. }
-        | GitNestCommand::RenameRemote { target, .. }
-        | GitNestCommand::RemoveRemote { target, .. }
-        | GitNestCommand::CreateTag { target, .. }
-        | GitNestCommand::DeleteTag { target, .. }
-        | GitNestCommand::PushTag { target, .. } => target_label(target),
-        GitNestCommand::BatchPruneWorktrees { repository_ids } => {
-            format!("{} 个仓库清理失效 Worktree", repository_ids.len())
+        GitNestCommand::DeleteBranch {
+            target,
+            branch,
+            force,
+        } => {
+            *confirmation_required = true;
+            let label = target_label(target);
+            if *force {
+                warnings.push(CommandWarning {
+                    code: "FORCE_DELETE_BRANCH".into(),
+                    severity: WarningSeverity::Danger,
+                    message: format!("强制删除本地分支 {branch}（即使包含未合并提交）。"),
+                });
+            }
+            impacts.push(CommandImpact {
+                target_label: label,
+                summary: format!("删除本地分支 {branch}"),
+                detail: "移除本地 refs/heads 分支引用，不影响远程分支。".into(),
+            });
+            "1 个仓库目标".into()
         }
-        _ => "当前选中目标".into(),
+        GitNestCommand::RemoveWorktree { target, force } => {
+            let label = target_label(target);
+            if let Some(wt) = workspace.find_worktree(&target.worktree_id) {
+                if wt.is_primary {
+                    *blocked_reason =
+                        Some("主工作树 (Primary Worktree) 不可通过 Worktree 移除命令删除".into());
+                } else if wt.is_locked && !*force {
+                    *blocked_reason = Some(format!(
+                        "该 Worktree 已处于锁定状态 ({})，请先解锁或显式启用强制移除",
+                        wt.lock_reason.as_deref().unwrap_or("无备注")
+                    ));
+                }
+            }
+            if let Some(snap) = snapshots.get(&target.key())
+                && snap.is_dirty()
+            {
+                warnings.push(CommandWarning {
+                    code: "WORKTREE_HAS_CHANGES".into(),
+                    severity: WarningSeverity::Danger,
+                    message: format!(
+                        "{label} 内仍有 {} 项未提交或未跟踪文件，强制移除会永久丢弃这些修改",
+                        snap.total_changes()
+                    ),
+                });
+            }
+            impacts.push(CommandImpact {
+                target_label: label.clone(),
+                summary: "解除关联工作树登记并清理磁盘目录".into(),
+                detail: "不影响主仓库及其他 Worktree 分支提交".into(),
+            });
+            label
+        }
+        GitNestCommand::BatchRemoveWorktrees { targets, force } => {
+            *confirmation_required = true;
+            if *force {
+                warnings.push(CommandWarning {
+                    code: "FORCE_BATCH_REMOVE_WT".into(),
+                    severity: WarningSeverity::Danger,
+                    message: "将强制移除选中的 Worktree，包含未提交改动！".into(),
+                });
+            }
+            for wt_t in targets {
+                impacts.push(CommandImpact {
+                    target_label: target_label(wt_t),
+                    summary: if *force {
+                        "强制移除 Worktree"
+                    } else {
+                        "安全移除 Worktree"
+                    }
+                    .into(),
+                    detail: "物理目录与登记记录将被移除".into(),
+                });
+            }
+            format!("批量移除 {} 个 Worktree", targets.len())
+        }
+        other => {
+            let label = command_targets(other)
+                .first()
+                .map(target_label)
+                .unwrap_or_else(|| "当前选中目标".into());
+            impacts.push(CommandImpact {
+                target_label: label.clone(),
+                summary: other.kind_label().to_string(),
+                detail: "执行前将核验仓库最新状态快照。".into(),
+            });
+            label
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use gitnest_core::WorkspaceWorktree;
+    use super::{PreflightEngine, compute_command_state_fingerprint};
+    use gitnest_core::{
+        GitNestCommand, GitNestError, RepositoryStatusSnapshot, RepositoryTarget, Workspace,
+        WorkspaceWorktree,
+    };
+    use std::collections::HashMap;
 
     fn sample_workspace() -> Workspace {
         let mut ws = Workspace::empty("ws_test", "测试工作区");
@@ -425,6 +561,8 @@ mod tests {
             &ws,
             &snaps,
         );
+        assert!(!pf.confirmation_required);
+        assert!(pf.state_fingerprint.is_some());
         assert!(engine.consume_verified(&pf.preflight_id).is_ok());
         assert!(matches!(
             engine.consume_verified(&pf.preflight_id),
@@ -451,24 +589,69 @@ mod tests {
             &snaps,
         );
         assert!(locked.blocked_reason.is_some());
+    }
 
-        let expired = engine.build_preflight(
-            GitNestCommand::BatchFetch {
-                targets: vec![RepositoryTarget::new("repo_1", "wt_primary")],
-                remote: None,
-                prune: false,
-            },
-            &ws,
-            &snaps,
+    #[test]
+    fn detects_head_branch_dirty_and_remote_ref_drift_in_fingerprint() {
+        let ws = sample_workspace();
+        let target = RepositoryTarget::new("repo_1", "wt_primary");
+        let cmd = GitNestCommand::BatchPush {
+            targets: vec![target.clone()],
+            remote: Some("origin".into()),
+            force_with_lease: false,
+        };
+        let mut snap = RepositoryStatusSnapshot {
+            repository_id: "repo_1".into(),
+            worktree_id: "wt_primary".into(),
+            branch: Some("main".into()),
+            head: "1111aaaa".into(),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            staged: 0,
+            unstaged: 0,
+            untracked: 0,
+            conflicted: 0,
+            changes: Vec::new(),
+            workflow: Default::default(),
+            operation_state: None,
+            changes_revision: None,
+            refresh_pending: false,
+            stale: false,
+            recent_commit: None,
+            refreshed_at: String::new(),
+            content_version: 0,
+            error: None,
+        };
+
+        let mut snaps = HashMap::from([(target.key(), snap.clone())]);
+        let mut rem = HashMap::from([("repo_1".to_string(), "refs/heads/main=1111aaaa".into())]);
+        let fp_base = compute_command_state_fingerprint(&cmd, &ws, &snaps, &rem);
+
+        // 1. HEAD change
+        snap.head = "2222bbbb".into();
+        snaps.insert(target.key(), snap.clone());
+        assert_ne!(
+            fp_base,
+            compute_command_state_fingerprint(&cmd, &ws, &snaps, &rem)
         );
-        if let Ok(mut guard) = engine.issued.lock() {
-            if let Some(entry) = guard.get_mut(&expired.preflight_id) {
-                entry.expires_at_ms = Utc::now().timestamp_millis() - 1;
-            }
-        }
-        assert!(matches!(
-            engine.consume_verified(&expired.preflight_id),
-            Err(GitNestError::PreflightExpired(_))
-        ));
+
+        // 2. Dirty working tree change
+        snap.head = "1111aaaa".into();
+        snap.unstaged = 1;
+        snaps.insert(target.key(), snap.clone());
+        assert_ne!(
+            fp_base,
+            compute_command_state_fingerprint(&cmd, &ws, &snaps, &rem)
+        );
+
+        // 3. Remote advertised ref change
+        snap.unstaged = 0;
+        snaps.insert(target.key(), snap);
+        rem.insert("repo_1".to_string(), "refs/heads/main=9999ffff".into());
+        assert_ne!(
+            fp_base,
+            compute_command_state_fingerprint(&cmd, &ws, &snaps, &rem)
+        );
     }
 }

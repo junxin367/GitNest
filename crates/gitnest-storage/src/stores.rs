@@ -368,6 +368,27 @@ impl GitNestStorage {
         self.vault.read_secret(key_ref).ok().flatten()
     }
 
+    /// 1:1 对应旧版 `settings:read-ai-api-key`：校验并返回字符长度与可选明文（不吞掉 DPAPI 损坏错误）
+    pub fn read_ai_api_key_checked(
+        &self,
+        settings: &AppSettings,
+        reveal: bool,
+    ) -> Result<(usize, Option<String>)> {
+        let Some(key_ref) = settings.ai.api_key_credential_ref.as_deref() else {
+            return Ok((0, None));
+        };
+        let Some(secret) = self.vault.read_secret(key_ref)? else {
+            return Ok((0, None));
+        };
+        let len = secret.chars().count();
+        Ok((len, reveal.then_some(secret)))
+    }
+
+    /// 1:1 对应旧版 `settings:clear-ai-api-key`：删除 DPAPI 密文并清空 `api_key_credential_ref`
+    pub fn clear_ai_api_key(&self, settings: &mut AppSettings) -> Result<()> {
+        self.save_ai_api_key("", settings)
+    }
+
     /// 兼容原版 `settings/window-state.json`（含 v0 扁平字段迁移）
     pub fn load_window_state(&self) -> Option<gitnest_core::WindowState> {
         let raw = AtomicJsonStore::new(&self.registry.window_state)
@@ -526,6 +547,7 @@ fn from_stored_op(op: StoredOperationEntry) -> WorkspaceOperation {
         message: op.message,
         started_at: op.started_at,
         finished_at: op.finished_at,
+        retry_command: None,
     }
 }
 
@@ -535,8 +557,7 @@ mod tests {
     use std::fs;
 
     fn temp_storage(label: &str) -> (std::path::PathBuf, GitNestStorage) {
-        let root =
-            std::env::temp_dir().join(format!("gitnest-storage-{label}-{}", Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("gitnest-storage-{label}-{}", Uuid::new_v4()));
         let reg = DataRegistry::from_root(root.clone()).expect("build temp registry");
         (root, GitNestStorage::from_registry(reg))
     }
@@ -641,7 +662,8 @@ mod tests {
     #[test]
     fn roundtrips_and_migrates_window_state_v0_and_v1() {
         let (root, storage) = temp_storage("winstate");
-        let legacy_v0 = r#"{"schemaVersion":0,"x":120,"y":80,"width":1400,"height":900,"isMaximized":true}"#;
+        let legacy_v0 =
+            r#"{"schemaVersion":0,"x":120,"y":80,"width":1400,"height":900,"isMaximized":true}"#;
         fs::create_dir_all(storage.registry().window_state.parent().expect("p")).expect("mkdir");
         fs::write(&storage.registry().window_state, legacy_v0).expect("write v0");
         let loaded = storage.load_window_state().expect("load migrated v0");
@@ -672,6 +694,7 @@ mod tests {
             message: "执行中".into(),
             started_at: Some("2026-12-23T00:00:00Z".into()),
             finished_at: None,
+            retry_command: None,
         };
         storage.save_operations("default", &[op]).expect("save ops");
         let raw = fs::read_to_string(storage.registry().operations_file("default").expect("p"))
@@ -685,6 +708,40 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].progress, 45);
         assert_eq!(loaded[0].state, OperationState::Interrupted);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[::core::prelude::v1::test]
+    fn read_ai_api_key_checked_and_clear_never_store_plaintext_in_app_settings() {
+        let (root, storage) = temp_storage("apikey-checked");
+        let mut settings = AppSettings::default();
+        storage
+            .save_ai_api_key("sk-dpapi-only-8888", &mut settings)
+            .expect("save key");
+        let raw_json = fs::read_to_string(&storage.registry().app_settings).expect("read json");
+        assert!(!raw_json.contains("sk-dpapi-only-8888"));
+        assert_eq!(
+            storage
+                .read_ai_api_key_checked(&settings, false)
+                .expect("len only"),
+            (18, None)
+        );
+        assert_eq!(
+            storage
+                .read_ai_api_key_checked(&settings, true)
+                .expect("reveal"),
+            (18, Some("sk-dpapi-only-8888".into()))
+        );
+        storage
+            .clear_ai_api_key(&mut settings)
+            .expect("clear ai key");
+        assert!(settings.ai.api_key_credential_ref.is_none());
+        assert_eq!(
+            storage
+                .read_ai_api_key_checked(&settings, true)
+                .expect("cleared"),
+            (0, None)
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -15,7 +15,17 @@ pub enum StashAction {
 pub enum WorkflowAction {
     Continue,
     Skip,
+    KeepEmpty,
     Abort,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MergeMode {
+    #[default]
+    FastForward,
+    NoFf,
+    Squash,
 }
 
 /// 统一涵盖多仓库批量命令与单仓库/单工作树高风险操作的两阶段预检命令模型
@@ -71,19 +81,41 @@ pub enum GitNestCommand {
     CheckoutDetached {
         target: RepositoryTarget,
         commit_hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head: Option<String>,
     },
     ResetBranch {
         target: RepositoryTarget,
         commit_hash: String,
         mode: ResetMode,
+        #[serde(default)]
+        confirm_discard: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head: Option<String>,
     },
     MergeRef {
         target: RepositoryTarget,
         target_ref: String,
+        #[serde(default)]
+        mode: MergeMode,
+        #[serde(default)]
+        no_commit: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head: Option<String>,
     },
     RebaseOnto {
         target: RepositoryTarget,
         target_ref: String,
+        #[serde(default)]
+        rebase_merges: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head: Option<String>,
     },
     CherryPickCommit {
         target: RepositoryTarget,
@@ -91,20 +123,51 @@ pub enum GitNestCommand {
         #[serde(default)]
         no_commit: bool,
         #[serde(default)]
+        record_origin: bool,
+        #[serde(default)]
         mainline: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head: Option<String>,
     },
     RevertCommit {
         target: RepositoryTarget,
         commit_hash: String,
         #[serde(default)]
         no_commit: bool,
+        #[serde(default)]
+        mainline: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head: Option<String>,
     },
     AmendLastCommit {
         target: RepositoryTarget,
         new_message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head: Option<String>,
     },
     SoftUndoLastCommit {
         target: RepositoryTarget,
+        #[serde(default)]
+        unstage: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_head: Option<String>,
+    },
+    MarkConflictsResolved {
+        target: RepositoryTarget,
+        paths: Vec<String>,
+    },
+    CreateStash {
+        target: RepositoryTarget,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default)]
+        include_untracked: bool,
     },
     WorkflowStep {
         target: RepositoryTarget,
@@ -212,9 +275,12 @@ impl GitNestCommand {
             Self::RevertCommit { .. } => "反向撤销提交 (Revert)",
             Self::AmendLastCommit { .. } => "改写最近一次提交 (Amend)",
             Self::SoftUndoLastCommit { .. } => "撤销最近提交并保留改动 (Soft Reset)",
+            Self::MarkConflictsResolved { .. } => "标记已解决并暂存",
+            Self::CreateStash { .. } => "创建储藏",
             Self::WorkflowStep { action, .. } => match action {
                 WorkflowAction::Continue => "继续合并/变基流程 (Continue)",
                 WorkflowAction::Skip => "跳过当前冲突提交 (Skip)",
+                WorkflowAction::KeepEmpty => "保留空提交并继续",
                 WorkflowAction::Abort => "中止并回滚流程 (Abort)",
             },
             Self::CreateWorktree { .. } => "创建关联工作树 (Linked Worktree)",
@@ -294,6 +360,10 @@ pub struct CommandPreflight {
     pub warnings: Vec<CommandWarning>,
     pub confirmation_required: bool,
     pub blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +414,8 @@ pub struct WorkspaceOperation {
     pub started_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_command: Option<GitNestCommand>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -133,9 +133,21 @@ pub struct WorkflowProgress {
     pub total_steps: Option<u32>,
     pub head_name: Option<String>,
     pub onto_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_commit_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_commit_subject: Option<String>,
+    #[serde(default)]
+    pub is_empty_replay: bool,
+    #[serde(default)]
+    pub no_commit_replay: bool,
+    #[serde(default)]
+    pub can_keep_empty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_blocked_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitSummary {
     pub hash: String,
@@ -144,11 +156,15 @@ pub struct CommitSummary {
     pub author_name: String,
     pub author_email: String,
     pub authored_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_at: Option<String>,
     pub parent_hashes: Vec<String>,
     #[serde(default)]
     pub refs: Vec<String>,
     #[serde(default)]
     pub is_stash: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stash_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,7 +249,9 @@ pub struct RepositoryStatusSnapshot {
     pub error: Option<String>,
 }
 
-fn deserialize_snapshot_error<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+fn deserialize_snapshot_error<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -277,10 +295,12 @@ impl RepositoryStatusSnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchInfo {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_name: Option<String>,
     pub is_remote: bool,
     pub is_current: bool,
     pub head_hash: String,
@@ -288,33 +308,82 @@ pub struct BranchInfo {
     pub ahead: u32,
     pub behind: u32,
     pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub is_merged: bool,
     pub checked_out_worktree_path: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StashEntry {
     pub stash_ref: String,
     pub hash: String,
     pub subject: String,
     pub authored_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedRemote {
     pub name: String,
     pub fetch_url: String,
     pub push_url: String,
+    #[serde(default)]
+    pub push_urls: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagedTag {
     pub name: String,
     pub target_hash: String,
     pub subject: String,
     pub created_at: String,
+    #[serde(default)]
+    pub is_annotated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryQueryOptions {
+    pub refs: Vec<String>,
+    pub all_refs: bool,
+    pub keyword: Option<String>,
+    pub author: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub file_path: Option<String>,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MediaPreviewKind {
+    Image,
+    Video,
+    Audio,
+    Oversized,
+    Unavailable,
+    DecodeError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffMediaPreview {
+    pub kind: MediaPreviewKind,
+    pub mime_type: String,
+    pub byte_size: u64,
+    pub temp_file_path: Option<String>,
+    pub error_message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

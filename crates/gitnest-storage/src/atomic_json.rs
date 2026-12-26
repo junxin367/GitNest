@@ -35,7 +35,12 @@ impl AtomicJsonStore {
         let meta = match fs::metadata(&self.path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(GitNestError::Storage(format!("{}: {e}", self.path.display()))),
+            Err(e) => {
+                return Err(GitNestError::Storage(format!(
+                    "{}: {e}",
+                    self.path.display()
+                )));
+            }
         };
 
         if meta.len() > self.max_bytes {

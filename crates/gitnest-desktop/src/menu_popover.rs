@@ -1,15 +1,16 @@
-use crate::icons::{icon_branch, icon_file_code, icon_sparkles, icon_terminal};
+use crate::icons::{icon_branch, icon_file_code, icon_folder, icon_sparkles, icon_terminal};
 use crate::theme::GitNestPalette;
 use gitnest_core::ExternalToolKind;
+use gpui_kit::base::{A11yDisabledExt as _, TestSupportExt as _};
 use gpui_kit::component::{
-    Icon, IconName, Sizable as _, StyledExt as _,
+    Sizable as _, StyledExt as _,
     popover::{Popover, PopoverState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-/// 1:1 还原重构前 `shell.css` `.menu-surface` 浮层容器：
-/// 宽度默认 224px、内边距 8px、12px 圆角、`p.surface` 底色、`1px p.border` 边框与原生渐入阴影
+/// 1:1 还原旧版 `shell.css` `.menu-surface` 浮层容器：
+/// 默认宽度 222px、间距 4px、内边距 8px、12px 圆角、不透明 `p.surface` 底色与 `1px p.border` 边框
 pub fn gitnest_menu_popover(
     id: impl Into<ElementId>,
     width_px: f32,
@@ -28,23 +29,24 @@ pub fn gitnest_menu_popover(
         .border_color(p.border)
 }
 
-/// 1:1 还原重构前 `shell.css` `.menu-heading`：左对齐 8px 内边距，无左侧悬空勾选槽位
+/// 1:1 还原旧版 `shell.css` `.menu-heading`
 pub fn menu_heading(title: impl Into<SharedString>, p: GitNestPalette) -> Div {
     div()
         .px_2()
         .pt_1()
-        .pb_1p5()
+        .pb_2()
         .text_xs()
         .font_semibold()
         .text_color(p.muted)
         .child(title.into())
 }
 
-/// 1:1 还原重构前 `shell.css` `.menu-separator`
+/// 1:1 还原旧版 `shell.css` `.menu-separator`
 pub fn menu_separator(p: GitNestPalette) -> Div {
-    div().my_1().mx_neg_2().h(px(1.)).bg(p.border_soft)
+    div().my_2().h(px(1.)).bg(p.border_soft)
 }
-/// 1:1 还原重构前 `shell.css` `.menu-item` / `.menu-item.is-selected` / `.menu-item.danger`
+
+/// 1:1 还原旧版 `shell.css` `.menu-item` / `.menu-item.is-selected` / `.menu-item.danger`
 #[allow(clippy::too_many_arguments)]
 pub fn menu_item(
     id: impl Into<ElementId>,
@@ -57,9 +59,10 @@ pub fn menu_item(
     disabled: bool,
     p: GitNestPalette,
     on_select: impl Fn(&mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
+) -> impl IntoElement {
+    let label_str: SharedString = label.into();
     let fg = if disabled {
-        p.muted
+        p.text_disabled
     } else if danger {
         p.red
     } else if selected {
@@ -75,10 +78,12 @@ pub fn menu_item(
 
     div()
         .id(id)
+        .test_support()
+        .role(Role::MenuItem)
+        .aria_label(label_str.clone())
         .min_h(px(32.))
         .w_full()
         .px_2()
-        .py_1()
         .rounded(px(8.))
         .flex()
         .items_center()
@@ -86,7 +91,7 @@ pub fn menu_item(
         .gap_2()
         .bg(bg)
         .text_color(fg)
-        .when(disabled, |el| el.opacity(0.6).cursor_default())
+        .when(disabled, |el| el.opacity(0.72).cursor_not_allowed())
         .when(!disabled, |el| {
             let el = el.cursor_pointer();
             let el = if danger {
@@ -114,7 +119,7 @@ pub fn menu_item(
                 .when_some(leading, |el, icon_el| {
                     el.child(
                         div()
-                            .w(px(20.))
+                            .w(px(22.))
                             .h(px(20.))
                             .flex_shrink_0()
                             .flex()
@@ -123,12 +128,24 @@ pub fn menu_item(
                             .child(icon_el),
                     )
                 })
-                .child(div().text_xs().font_medium().truncate().child(label.into())),
+                .child(div().text_xs().truncate().child(label_str)),
         )
-        .when_some(trailing, |el, tr| el.child(div().flex_shrink_0().child(tr)))
+        .when_some(trailing, |el, tr| {
+            el.child(
+                div()
+                    .w(px(16.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(p.muted)
+                    .child(tr),
+            )
+        })
+        .a11y_disabled(disabled)
 }
 
-/// 1:1 还原重构前 `OpenInControl.tsx`：每款编辑器、终端与资源管理器独立彩色圆角品牌徽标
+/// 1:1 还原旧版 `OpenInControl.tsx`：每款编辑器、终端与资源管理器独立彩色圆角品牌徽标
 pub fn render_external_tool_badge(kind: ExternalToolKind) -> Div {
     let (bg_hex, fg_hex, txt): (u32, u32, Option<&'static str>) = match kind {
         ExternalToolKind::VsCode => (0x0078D4, 0xFFFFFF, None),
@@ -147,13 +164,18 @@ pub fn render_external_tool_badge(kind: ExternalToolKind) -> Div {
         ExternalToolKind::Explorer => (0xF59E0B, 0x111827, None),
     };
     let inner: AnyElement = if let Some(s) = txt {
-        div().font_family("Cascadia Code").text_size(px(9.)).font_semibold().child(s).into_any_element()
+        div()
+            .font_family("Cascadia Code")
+            .text_size(px(9.))
+            .font_semibold()
+            .child(s)
+            .into_any_element()
     } else {
         match kind {
             ExternalToolKind::VsCode => icon_file_code().xsmall().into_any_element(),
             ExternalToolKind::Cursor => icon_sparkles().xsmall().into_any_element(),
             ExternalToolKind::GitBash => icon_branch().xsmall().into_any_element(),
-            ExternalToolKind::Explorer => Icon::new(IconName::FolderOpen).xsmall().into_any_element(),
+            ExternalToolKind::Explorer => icon_folder().xsmall().into_any_element(),
             _ => icon_terminal().xsmall().into_any_element(),
         }
     };
@@ -161,7 +183,7 @@ pub fn render_external_tool_badge(kind: ExternalToolKind) -> Div {
         .w(px(18.))
         .h(px(18.))
         .flex_shrink_0()
-        .rounded(px(5.))
+        .rounded(px(4.))
         .bg(rgb(bg_hex))
         .text_color(rgb(fg_hex))
         .flex()

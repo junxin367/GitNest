@@ -1,32 +1,40 @@
+use gitnest_runtime::ExternalToolLauncher;
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+
 use crate::app::{ActiveMainSurface, GitNestApp, RepoWorkbenchTab};
 use crate::icons::{
-    icon_branch, icon_download, icon_file_code, icon_grid, icon_history,
-    icon_panel_right, icon_refresh, icon_repository, icon_worktree,
+    icon_activity, icon_branch, icon_check, icon_download, icon_file_code, icon_grid, icon_history,
+    icon_panel_right, icon_refresh, icon_repository, icon_warning, icon_worktree,
 };
-use crate::menu_popover::{gitnest_menu_popover, menu_heading, menu_item, menu_separator, render_external_tool_badge};
+use crate::menu_popover::{
+    gitnest_menu_popover, menu_heading, menu_item, menu_separator, render_external_tool_badge,
+};
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::{
-    CONTROL_H_COMPACT, CONTROL_H_REGULAR, RADIUS_MD, error_state_block, flat_bordered_button,
-    flat_ghost_button, flat_ghost_variant, flat_icon_button, metric_card, style_rect_button,
-    viewport_width_px, win_display_path,
+    AppToastTone, CONTROL_H_COMPACT, CONTROL_H_REGULAR, RADIUS_MD, configure_busy_dialog,
+    configure_container_dialog, danger_strong_button_variant, empty_state_block,
+    flat_bordered_button, flat_ghost_button, flat_ghost_variant, flat_icon_button, metric_card,
+    primary_button_variant, push_app_toast, style_rect_button, viewport_width_px, win_display_path,
 };
 use gitnest_core::{
-    ExternalToolKind, GitNestCommand, RepositoryStatusSnapshot, RepositoryTarget,
-    WorkspaceTabPreference,
+    BranchInfo, CommandPreflight, ExternalTerminalKind, ExternalToolKind, GitNestCommand,
+    RepositoryStatusSnapshot, RepositoryTarget, WarningSeverity, WorkspaceTabPreference,
 };
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
     Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    dialog::DialogFooter,
     notification::NotificationType,
     scroll::ScrollableElement as _,
+    tooltip::Tooltip,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-
-/// 1:1 还原 `content-chrome.css` `.toolbar-button` + `overlays.css` `@media (max-width: 1240px)`：
-/// 宽屏显示 `[14px 图标] [文本] [可选蓝色数字胶囊]` (`surface_2` + `border_soft`)；
-/// `<= 1240px` 窄屏自动隐藏文本并退化为透明底仅图标按钮（保留蓝色同步计数胶囊与 Tooltip）。
 #[allow(clippy::too_many_arguments)]
 fn header_action_btn(
     id: &'static str,
@@ -42,8 +50,11 @@ fn header_action_btn(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .test_support()
         .h(px(CONTROL_H_COMPACT))
-        .when(icon_only && count_badge.is_none(), |el| el.w(px(CONTROL_H_COMPACT)).px_0())
+        .when(icon_only && count_badge.is_none(), |el| {
+            el.w(px(CONTROL_H_COMPACT)).px_0()
+        })
         .when(icon_only && count_badge.is_some(), |el| el.px_1p5().gap_1())
         .when(!icon_only, |el| {
             el.px_3()
@@ -61,11 +72,15 @@ fn header_action_btn(
         .when(disabled, |el| el.opacity(0.48))
         .when(!disabled, |el| {
             el.cursor_pointer()
-                .hover(|s| s.bg(p.surface_hover).text_color(p.text).border_color(p.border))
+                .hover(|s| {
+                    s.bg(p.surface_hover)
+                        .text_color(p.text)
+                        .border_color(p.border)
+                })
                 .active(|s| s.bg(p.surface_3))
                 .on_click(on_click)
         })
-        .tooltip(move |win, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(win, cx))
+        .tooltip(move |win, cx| Tooltip::new(tooltip.clone()).build(win, cx))
         .child(icon)
         .when(!icon_only, |el| el.child(label))
         .when_some(count_badge, |el, cnt| {
@@ -87,7 +102,7 @@ fn header_action_btn(
 }
 
 impl GitNestApp {
-    /// 对齐原版 `RepositoryHeader.tsx` + `content-chrome.css`：统一 `58px` 顶部上下文头 (`surface`) + `38px` 二级 `context-tabs`
+    /// 对齐原版 `RepositoryHeader.tsx` + `content-chrome.css`：统一 `58px` 顶部上下文头 (`surface`) + `36px` 二级 `context-tabs`
     pub fn render_context_header_and_tabs(
         &self,
         window: &mut Window,
@@ -99,6 +114,7 @@ impl GitNestApp {
 
         div()
             .id("context-header-shell")
+            .test_support()
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -106,7 +122,8 @@ impl GitNestApp {
             .bg(p.surface)
             .child(self.render_context_header_bar(is_repo, vw, p, cx))
             .child(if is_repo {
-                self.render_repository_context_tabs(p, cx).into_any_element()
+                self.render_repository_context_tabs(p, cx)
+                    .into_any_element()
             } else {
                 self.render_workspace_context_tabs(p, cx).into_any_element()
             })
@@ -146,8 +163,12 @@ impl GitNestApp {
                 .path
                 .as_deref()
                 .map(win_display_path)
-                .or_else(|| ws.additional_roots.first().map(|r| win_display_path(&r.path)))
-                .unwrap_or_else(|| "尚未设置根目录".into());
+                .or_else(|| {
+                    ws.additional_roots
+                        .first()
+                        .map(|r| win_display_path(&r.path))
+                })
+                .unwrap_or_else(|| "Workspace 根目录不可用".into());
             (ws.name.clone(), path, icon_grid())
         };
 
@@ -226,7 +247,7 @@ impl GitNestApp {
             })
     }
 
-    /// 对齐原版 `OpenInControl.tsx` + `content-chrome.css`：左半键一键启动首选工具，右半键弹出 `Open in` 浮层菜单
+    /// 对齐原版 `OpenInControl.tsx`：左半键启动首选工具，右半键弹出 `Open in` 菜单并更新首选记忆
     fn render_open_in_split_control(
         &self,
         id_prefix: &'static str,
@@ -237,17 +258,22 @@ impl GitNestApp {
     ) -> impl IntoElement {
         let preferred = self.preferred_editor_kind();
         let available_tools = self.discovered_tools.clone();
-        let disabled = target_dir.is_none() || available_tools.is_empty();
+        let active_tool = self.active_external_tool;
+        let disabled = target_dir.is_none() || available_tools.is_empty() || active_tool.is_some();
         let dir_primary = target_dir.clone().unwrap_or_default();
         let dir_menu = target_dir.unwrap_or_default();
         let ent_open = cx.entity().clone();
-        let primary_tip = if disabled {
-            format!("当前暂无可用的{scope_label}目录")
+        let primary_tip = if available_tools.is_empty() {
+            "未检测到可用的本地应用".to_string()
+        } else if active_tool == Some(preferred) {
+            format!("正在使用 {} 打开{scope_label}", preferred.label())
         } else {
             format!("使用 {} 打开{scope_label}", preferred.label())
         };
 
         div()
+            .id(id_prefix)
+            .test_support()
             .flex()
             .items_center()
             .h(px(CONTROL_H_COMPACT))
@@ -292,7 +318,9 @@ impl GitNestApp {
                         let p = GitNestPalette::from_cx(cx);
                         let editors: Vec<_> = available_tools
                             .iter()
-                            .filter(|t| !t.kind.is_terminal() && t.kind != ExternalToolKind::Explorer)
+                            .filter(|t| {
+                                !t.kind.is_terminal() && t.kind != ExternalToolKind::Explorer
+                            })
                             .collect();
                         let terms: Vec<_> = available_tools
                             .iter()
@@ -303,9 +331,14 @@ impl GitNestApp {
                             .filter(|t| t.kind == ExternalToolKind::Explorer)
                             .collect();
 
-                        let mut box_el = div().flex().flex_col().gap_0p5().child(menu_heading("OPEN IN", p));
+                        let mut box_el = div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(menu_heading("Open in", p));
                         let mut row_ix = 0usize;
-                        for (g_idx, group) in [&editors, &terms, &explorers].into_iter().enumerate() {
+                        for (g_idx, group) in [&editors, &terms, &explorers].into_iter().enumerate()
+                        {
                             if group.is_empty() {
                                 continue;
                             }
@@ -316,31 +349,21 @@ impl GitNestApp {
                                 let kind = tool.kind;
                                 let e = ent_open.clone();
                                 let p_dir = dir_menu.clone();
-                                let is_pref = kind == preferred;
-                                let tr = is_pref.then(|| {
-                                    div()
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(999.))
-                                        .bg(p.accent_soft)
-                                        .text_xs()
-                                        .text_color(p.accent)
-                                        .child("默认")
-                                        .into_any_element()
-                                });
                                 box_el = box_el.child(menu_item(
                                     ("open-in-opt", row_ix),
                                     pop.clone(),
                                     Some(render_external_tool_badge(kind).into_any_element()),
                                     kind.label(),
-                                    tr,
+                                    None,
                                     false,
                                     false,
                                     false,
                                     p,
                                     move |window, cx| {
                                         e.update(cx, |app, cx| {
+                                            app.preferred_open_in_tool = Some(kind);
                                             app.launch_external_tool(kind, &p_dir, window, cx);
+                                            cx.notify();
                                         });
                                     },
                                 ));
@@ -365,6 +388,7 @@ impl GitNestApp {
             .or_else(|| ws.additional_roots.first().map(|r| r.path.clone()));
         let targets = ws.targets();
         let has_targets = !targets.is_empty();
+        let has_root = !ws.roots().is_empty();
         let repo_count = ws.repositories.len();
         let behind_repos = ws
             .repositories
@@ -382,6 +406,27 @@ impl GitNestApp {
             .count() as u32;
         let prune = self.runtime_snap.settings.git.prune_on_fetch;
         let icon_only = vw <= 1240.0;
+        let cmd_locked = self.command_active_kind.is_some();
+        let refresh_lbl = if self.header_refreshing {
+            "刷新中"
+        } else {
+            "刷新"
+        };
+        let pull_lbl = if self.command_active_kind == Some("pull") {
+            "预检中"
+        } else {
+            "Pull"
+        };
+        let push_lbl = if self.command_active_kind == Some("push") {
+            "预检中"
+        } else {
+            "Push"
+        };
+        let fetch_lbl = if self.command_active_kind == Some("fetch") {
+            "预检中"
+        } else {
+            "Fetch"
+        };
         let t_pull = targets.clone();
         let t_push = targets.clone();
         let t_fetch = targets;
@@ -407,10 +452,10 @@ impl GitNestApp {
                     .child(header_action_btn(
                         "ctx-ws-refresh",
                         icon_refresh().small(),
-                        "刷新",
+                        refresh_lbl,
                         None,
-                        false,
-                        "重扫 Workspace 并刷新仓库状态 (F5)".to_string(),
+                        self.header_refreshing || !has_root,
+                        "重扫 Workspace 并刷新仓库状态".to_string(),
                         icon_only,
                         p,
                         cx,
@@ -421,14 +466,10 @@ impl GitNestApp {
                     .child(header_action_btn(
                         "ctx-ws-pull",
                         Icon::new(IconName::ArrowDown).small(),
-                        "Pull",
+                        pull_lbl,
                         (behind_repos > 0).then_some(behind_repos),
-                        !has_targets,
-                        if has_targets {
-                            format!("批量 Pull Workspace 中的全部 {repo_count} 个仓库")
-                        } else {
-                            "当前 Workspace 暂无可用仓库".to_string()
-                        },
+                        !has_targets || cmd_locked,
+                        format!("批量 Pull Workspace 中的全部 {repo_count} 个仓库"),
                         icon_only,
                         p,
                         cx,
@@ -445,14 +486,10 @@ impl GitNestApp {
                     .child(header_action_btn(
                         "ctx-ws-push",
                         Icon::new(IconName::ArrowUp).small(),
-                        "Push",
+                        push_lbl,
                         None,
-                        !has_targets,
-                        if has_targets {
-                            format!("批量 Push Workspace 中的全部 {repo_count} 个仓库")
-                        } else {
-                            "当前 Workspace 暂无可用仓库".to_string()
-                        },
+                        !has_targets || cmd_locked,
+                        format!("批量 Push Workspace 中的全部 {repo_count} 个仓库"),
                         icon_only,
                         p,
                         cx,
@@ -471,14 +508,10 @@ impl GitNestApp {
                     .child(header_action_btn(
                         "ctx-ws-fetch",
                         icon_download().small(),
-                        "Fetch",
+                        fetch_lbl,
                         None,
-                        !has_targets,
-                        if has_targets {
-                            format!("Fetch Workspace 中的全部 {repo_count} 个仓库")
-                        } else {
-                            "当前 Workspace 暂无可用仓库".to_string()
-                        },
+                        !has_targets || cmd_locked,
+                        format!("Fetch Workspace 中的全部 {repo_count} 个仓库"),
                         icon_only,
                         p,
                         cx,
@@ -507,6 +540,7 @@ impl GitNestApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let ws = &self.runtime_snap.workspace;
+        let has_root = !ws.roots().is_empty();
         let current_wt = ws.find_worktree(&target.worktree_id);
         let wt_path = current_wt.map(|w| w.path.clone());
         let branch_label = snapshot
@@ -517,6 +551,27 @@ impl GitNestApp {
         let behind = snapshot.map_or(0, |s| s.behind);
         let prune = self.runtime_snap.settings.git.prune_on_fetch;
         let icon_only = vw <= 1240.0;
+        let cmd_locked = self.command_active_kind.is_some();
+        let refresh_lbl = if self.header_refreshing {
+            "刷新中"
+        } else {
+            "刷新"
+        };
+        let pull_lbl = if self.command_active_kind == Some("pull") {
+            "预检中"
+        } else {
+            "Pull"
+        };
+        let push_lbl = if self.command_active_kind == Some("push") {
+            "预检中"
+        } else {
+            "Push"
+        };
+        let fetch_lbl = if self.command_active_kind == Some("fetch") {
+            "预检中"
+        } else {
+            "Fetch"
+        };
         let branch_max_w = if vw <= 1140.0 {
             104.0
         } else if vw <= 1240.0 {
@@ -541,6 +596,7 @@ impl GitNestApp {
             .child(
                 div()
                     .id("ctx-branch-switcher")
+                    .test_support()
                     .h(px(CONTROL_H_COMPACT))
                     .min_w(px(90.))
                     .max_w(px(branch_max_w))
@@ -549,15 +605,19 @@ impl GitNestApp {
                     .bg(p.accent_soft)
                     .border_1()
                     .border_color(p.accent.opacity(0.24))
-                    .hover(|s| s.bg(p.surface_hover))
-                    .cursor_pointer()
+                    .when(cmd_locked, |el| el.opacity(0.48))
+                    .when(!cmd_locked, |el| {
+                        el.hover(|s| s.bg(p.surface_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_header_branch_switch_dialog(t_br.clone(), window, cx);
+                            }))
+                    })
+                    .tooltip(|win, cx| Tooltip::new("打开切换分支弹窗").build(win, cx))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_1()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_branch_switch_dialog(t_br.clone(), window, cx);
-                    }))
                     .child(
                         div()
                             .flex()
@@ -596,10 +656,10 @@ impl GitNestApp {
                     .child(header_action_btn(
                         "ctx-repo-refresh",
                         icon_refresh().small(),
-                        "刷新",
+                        refresh_lbl,
                         None,
-                        false,
-                        "重扫 Workspace 并刷新仓库状态 (F5)".to_string(),
+                        self.header_refreshing || !has_root,
+                        "重扫 Workspace 并刷新仓库状态".to_string(),
                         icon_only,
                         p,
                         cx,
@@ -610,9 +670,9 @@ impl GitNestApp {
                     .child(header_action_btn(
                         "ctx-repo-pull",
                         Icon::new(IconName::ArrowDown).small(),
-                        "Pull",
+                        pull_lbl,
                         (behind > 0).then_some(behind),
-                        false,
+                        cmd_locked,
                         "仅允许 fast-forward，不自动 Merge、Rebase 或 Stash".to_string(),
                         icon_only,
                         p,
@@ -630,9 +690,9 @@ impl GitNestApp {
                     .child(header_action_btn(
                         "ctx-repo-push",
                         Icon::new(IconName::ArrowUp).small(),
-                        "Push",
+                        push_lbl,
                         (ahead > 0).then_some(ahead),
-                        false,
+                        cmd_locked,
                         "远程有更新时会先按 Git 设置执行 Pull，再继续 Push".to_string(),
                         icon_only,
                         p,
@@ -652,9 +712,9 @@ impl GitNestApp {
                     .child(header_action_btn(
                         "ctx-repo-fetch",
                         icon_download().small(),
-                        "Fetch",
+                        fetch_lbl,
                         None,
-                        false,
+                        cmd_locked,
                         "获取远程引用；不会修改工作目录".to_string(),
                         icon_only,
                         p,
@@ -684,41 +744,51 @@ impl GitNestApp {
         flat_icon_button("ctx-toggle-inspector", CONTROL_H_COMPACT, open, cx)
             .icon(icon_panel_right())
             .tooltip(if open {
-                "收起右侧详情面板"
+                "折叠详情面板"
             } else {
-                "展开右侧详情面板"
+                "展开详情面板"
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_inspector_open(cx);
             }))
     }
+}
 
+impl GitNestApp {
     fn render_workspace_context_tabs(
         &self,
         p: GitNestPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.workspace_tab;
-        let repo_len = self.runtime_snap.workspace.repositories.len();
+        let targets = self.runtime_snap.workspace.targets();
+        let active_repo_len = {
+            let mut ids = std::collections::HashSet::new();
+            for t in &targets {
+                ids.insert(t.repository_id.as_str());
+            }
+            ids.len()
+        };
+        let active_wt_len = targets.len();
         let tabs = [
             (WorkspaceTabPreference::Overview, "概览", icon_grid(), None),
             (
                 WorkspaceTabPreference::Repositories,
                 "仓库",
                 icon_repository(),
-                Some(repo_len),
+                (active_repo_len > 0).then_some(active_repo_len),
             ),
             (
                 WorkspaceTabPreference::Activity,
                 "活动",
                 icon_history(),
-                Some(repo_len),
+                (active_repo_len > 0).then_some(active_repo_len),
             ),
             (
                 WorkspaceTabPreference::Worktrees,
                 "Worktrees",
                 icon_worktree(),
-                Some(self.runtime_snap.workspace.worktrees.len()),
+                (active_wt_len > 0).then_some(active_wt_len),
             ),
         ];
 
@@ -731,20 +801,24 @@ impl GitNestApp {
             .flex()
             .items_center()
             .gap_1()
-            .children(tabs.into_iter().enumerate().map(|(ix, (tab, label, icon, count))| {
-                let is_active = active == tab;
-                context_tab_item(
-                    ("ws-ctx-tab", ix),
-                    label,
-                    icon,
-                    count,
-                    is_active,
-                    p,
-                    cx.listener(move |this, _, _, cx| {
-                        this.set_workspace_tab(tab, cx);
+            .children(
+                tabs.into_iter()
+                    .enumerate()
+                    .map(|(ix, (tab, label, icon, count))| {
+                        let is_active = active == tab;
+                        context_tab_item(
+                            ("ws-ctx-tab", ix),
+                            label,
+                            icon,
+                            count,
+                            is_active,
+                            p,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_workspace_tab(tab, cx);
+                            }),
+                        )
                     }),
-                )
-            }))
+            )
     }
 
     fn render_repository_context_tabs(
@@ -754,24 +828,28 @@ impl GitNestApp {
     ) -> impl IntoElement {
         let active = self.repo_tab;
         let target_opt = self.current_target();
-        let changes_n = target_opt
+        let snap_opt = target_opt
             .as_ref()
-            .and_then(|t| self.runtime_snap.snapshots.get(&t.key()))
-            .map(|s| s.total_changes() as usize);
+            .and_then(|t| self.runtime_snap.snapshots.get(&t.key()));
+        let changes_n = snap_opt
+            .map(|s| s.total_changes() as usize)
+            .filter(|n| *n > 0);
+        let hist_n = snap_opt
+            .filter(|s| !s.head.is_empty() && s.head != "(unborn)")
+            .map(|_| 1usize);
         let wt_n = target_opt
             .as_ref()
-            .and_then(|t| self.runtime_snap.workspace.find_repository(&t.repository_id))
-            .map(|r| r.worktree_ids.len());
+            .and_then(|t| {
+                self.runtime_snap
+                    .workspace
+                    .find_repository(&t.repository_id)
+            })
+            .map(|r| r.worktree_ids.len())
+            .filter(|n| *n > 0);
         let local_br_n = {
             let n = self.branches.iter().filter(|b| !b.is_remote).count();
             (n > 0).then_some(n)
         };
-        let hist_n = (!self.history_rows.is_empty()).then_some(
-            self.history_rows
-                .iter()
-                .filter(|r| !r.commit.is_stash)
-                .count(),
-        );
 
         let tabs = [
             (RepoWorkbenchTab::Overview, "概览", icon_grid(), None),
@@ -779,11 +857,21 @@ impl GitNestApp {
                 RepoWorkbenchTab::Changes,
                 "变更",
                 icon_file_code(),
-                changes_n.filter(|n| *n > 0),
+                changes_n,
             ),
             (RepoWorkbenchTab::History, "历史", icon_history(), hist_n),
-            (RepoWorkbenchTab::BranchesAndStashes, "分支", icon_branch(), local_br_n),
-            (RepoWorkbenchTab::Worktrees, "Worktrees", icon_worktree(), wt_n),
+            (
+                RepoWorkbenchTab::BranchesAndStashes,
+                "分支",
+                icon_branch(),
+                local_br_n,
+            ),
+            (
+                RepoWorkbenchTab::Worktrees,
+                "Worktrees",
+                icon_worktree(),
+                wt_n,
+            ),
         ];
 
         div()
@@ -795,23 +883,27 @@ impl GitNestApp {
             .flex()
             .items_center()
             .gap_1()
-            .children(tabs.into_iter().enumerate().map(|(ix, (tab, label, icon, count))| {
-                let is_active = active == tab;
-                let t_click = target_opt.clone();
-                context_tab_item(
-                    ("repo-ctx-tab", ix),
-                    label,
-                    icon,
-                    count,
-                    is_active,
-                    p,
-                    cx.listener(move |this, _, window, cx| {
-                        if let Some(t) = &t_click {
-                            this.switch_repo_tab(tab, t.clone(), window, cx);
-                        }
+            .children(
+                tabs.into_iter()
+                    .enumerate()
+                    .map(|(ix, (tab, label, icon, count))| {
+                        let is_active = active == tab;
+                        let t_click = target_opt.clone();
+                        context_tab_item(
+                            ("repo-ctx-tab", ix),
+                            label,
+                            icon,
+                            count,
+                            is_active,
+                            p,
+                            cx.listener(move |this, _, window, cx| {
+                                if let Some(t) = &t_click {
+                                    this.switch_repo_tab(tab, t.clone(), window, cx);
+                                }
+                            }),
+                        )
                     }),
-                )
-            }))
+            )
     }
 
     pub fn render_repository_workbench(
@@ -819,15 +911,21 @@ impl GitNestApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let p = GitNestPalette::from_cx(cx);
         let Some(target) = self.current_target() else {
             return div()
-                .flex()
-                .items_center()
-                .justify_center()
+                .id("repository-empty-unselected")
+                .test_support()
                 .size_full()
-                .text_sm()
-                .text_color(GitNestPalette::from_cx(cx).muted)
-                .child("请从左侧或总览矩阵选择一个仓库 / Worktree")
+                .p_6()
+                .bg(p.canvas)
+                .child(empty_state_block(
+                    icon_repository(),
+                    "尚未选择仓库",
+                    "请从左侧 Workspace 树选择一个精确工作目录。",
+                    None,
+                    p,
+                ))
                 .into_any_element();
         };
 
@@ -881,43 +979,57 @@ impl GitNestApp {
         let (status_label, status_bg, status_fg): (String, Hsla, Hsla) = match snapshot {
             Some(s) if s.error.is_some() => ("读取失败".into(), p.red_soft, p.red),
             Some(s) if s.conflicted > 0 => (format!("{} 处冲突", s.conflicted), p.red_soft, p.red),
-            Some(s) if s.total_changes() > 0 => {
-                (format!("{} 项未提交变更", s.total_changes()), p.yellow_soft, p.yellow)
-            }
+            Some(s) if s.total_changes() > 0 => (
+                format!("{} 项未提交变更", s.total_changes()),
+                p.yellow_soft,
+                p.yellow,
+            ),
             Some(_) => ("工作区干净".into(), p.green_soft, p.green),
             None => ("等待状态刷新".into(), p.surface_2, p.muted),
         };
         let change_foot = match snapshot {
             None => "等待状态刷新".to_string(),
             Some(s) if changes > 0 => {
-                format!("{} 未跟踪 · {} 已暂存 · {} 未暂存", s.untracked, s.staged, s.unstaged)
+                let conflict_suffix = if s.conflicted > 0 {
+                    format!(" · {} 冲突", s.conflicted)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{} 未跟踪 · {} 已暂存 · {} 未暂存{conflict_suffix}",
+                    s.untracked, s.staged, s.unstaged
+                )
             }
             Some(_) => "工作区干净".to_string(),
         };
-        let ahead_foot = if ahead > 0 {
-            format!("{branch} · 准备 Push")
-        } else {
-            format!("当前分支：{branch}")
+        let ahead_foot = match snapshot {
+            None => "等待状态刷新".to_string(),
+            Some(_) if ahead > 0 => format!("{branch} · 准备 Push"),
+            Some(_) => format!("当前分支：{branch}"),
         };
-        let behind_foot = match snapshot.and_then(|s| s.upstream.as_deref()) {
-            Some(up) if behind > 0 => format!("上游：{up} · 可执行快进更新"),
-            Some(up) => format!("上游：{up} · 无需 Pull"),
-            None => "未配置上游".to_string(),
+        let behind_foot = match snapshot {
+            None => "等待状态刷新".to_string(),
+            Some(s) => match s.upstream.as_deref() {
+                Some(up) if behind > 0 => format!("上游：{up} · 可执行快进更新"),
+                Some(up) => format!("上游：{up} · 无需 Pull"),
+                None if behind > 0 => "可执行快进更新 · 未配置上游".to_string(),
+                None => "未配置上游".to_string(),
+            },
         };
 
-        // DESIGN.md 9.1：区块/页面级阻断错误直接以错误缺省状态替换失效指标与提交列表
         if let Some(err_msg) = snapshot.and_then(|s| s.error.as_deref()) {
-            let reason = err_msg.to_string();
+            let reason = format!("{err_msg}（已保留其他成功读取的数据，可使用“重新读取”重试。）");
             return div()
                 .id("repo-overview-scroll")
+                .test_support()
                 .flex()
                 .flex_col()
                 .size_full()
                 .p_6()
                 .gap_4()
                 .bg(p.canvas)
-                .child(error_state_block(
-                    IconName::TriangleAlert,
+                .child(empty_state_block(
+                    icon_warning(),
                     format!("无法读取仓库状态：{repo_name}"),
                     reason,
                     Some(
@@ -940,6 +1052,7 @@ impl GitNestApp {
 
         div()
             .id("repo-overview-scroll")
+            .test_support()
             .flex()
             .flex_col()
             .size_full()
@@ -988,7 +1101,7 @@ impl GitNestApp {
                         behind_foot,
                         p.blue,
                         p.blue_soft,
-                        icon_download(),
+                        Icon::new(IconName::ArrowDown),
                         p,
                     ))
                     .child(metric_card(
@@ -1004,6 +1117,7 @@ impl GitNestApp {
             .child(self.render_repo_overview_recent_commits(target, snapshot, p, cx))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_repo_overview_hero(
         &self,
         target: &RepositoryTarget,
@@ -1017,6 +1131,8 @@ impl GitNestApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let (status_label, status_bg, status_fg) = status;
+        let has_dir = wt_path_usable(&repo_path);
+        let dir_opening = self.overview_dir_opening;
         let path_open = repo_path.clone();
         let t_changes = target.clone();
         div()
@@ -1114,7 +1230,7 @@ impl GitNestApp {
                                                 .text_xs()
                                                 .font_medium()
                                                 .text_color(p.blue)
-                                                .child(icon_download().xsmall())
+                                                .child(Icon::new(IconName::ArrowDown).xsmall())
                                                 .child(format!("本地引用显示落后 {behind}")),
                                         )
                                     })
@@ -1144,19 +1260,27 @@ impl GitNestApp {
                     .min_w(px(116.))
                     .flex_shrink_0()
                     .child(
-                        flat_bordered_button("repo-ov-open-dir", CONTROL_H_COMPACT, true, 1200.0, cx)
-                            .w_full()
-                            .text_xs()
-                            .icon(Icon::new(IconName::FolderOpen))
-                            .label("打开目录")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.launch_external_tool(
-                                    ExternalToolKind::Explorer,
-                                    &path_open,
-                                    window,
-                                    cx,
-                                );
-                            })),
+                        flat_bordered_button(
+                            "repo-ov-open-dir",
+                            CONTROL_H_COMPACT,
+                            true,
+                            1200.0,
+                            cx,
+                        )
+                        .w_full()
+                        .text_xs()
+                        .disabled(!has_dir || dir_opening)
+                        .icon(Icon::new(IconName::FolderOpen))
+                        .label(if dir_opening {
+                            "打开中…"
+                        } else {
+                            "打开目录"
+                        })
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.open_overview_directory(&path_open, window, cx);
+                            },
+                        )),
                     )
                     .child(
                         style_rect_button(
@@ -1168,19 +1292,31 @@ impl GitNestApp {
                         .w_full()
                         .text_xs()
                         .icon(icon_file_code())
-                        .label(if changes > 0 { "查看变更" } else { "查看状态" })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.switch_repo_tab(
-                                RepoWorkbenchTab::Changes,
-                                t_changes.clone(),
-                                window,
-                                cx,
-                            );
-                        })),
+                        .label(if changes > 0 {
+                            "查看变更"
+                        } else {
+                            "查看状态"
+                        })
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.switch_repo_tab(
+                                    RepoWorkbenchTab::Changes,
+                                    t_changes.clone(),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
                     ),
             )
     }
+}
 
+fn wt_path_usable(display_path: &str) -> bool {
+    !display_path.is_empty() && display_path != "工作目录不可用"
+}
+
+impl GitNestApp {
     fn render_repo_overview_recent_commits(
         &self,
         target: &RepositoryTarget,
@@ -1199,24 +1335,35 @@ impl GitNestApp {
                     .filter(|r| !r.commit.is_stash)
                     .take(3)
                     .map(|r| {
+                        let ts = r
+                            .commit
+                            .committed_at
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&r.commit.authored_at);
                         (
                             r.commit.hash.clone(),
                             r.commit.short_hash.clone(),
                             r.commit.subject.clone(),
                             r.commit.refs.clone(),
                             r.commit.author_name.clone(),
-                            format_repo_datetime(&r.commit.authored_at),
+                            format_repo_datetime(ts),
                         )
                     })
                     .collect()
             } else if let Some(rc) = snapshot.and_then(|s| s.recent_commit.as_ref()) {
+                let ts = rc
+                    .committed_at
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&rc.authored_at);
                 vec![(
                     rc.hash.clone(),
                     rc.short_hash.clone(),
                     rc.subject.clone(),
                     rc.refs.clone(),
                     rc.author_name.clone(),
-                    format_repo_datetime(&rc.authored_at),
+                    format_repo_datetime(ts),
                 )]
             } else {
                 Vec::new()
@@ -1266,17 +1413,25 @@ impl GitNestApp {
                     )
                     .child(div().flex_1())
                     .child(
-                        flat_ghost_button("repo-ov-goto-history", CONTROL_H_COMPACT, true, 1200.0, cx)
-                            .text_xs()
-                            .label("打开历史视图")
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        flat_ghost_button(
+                            "repo-ov-goto-history",
+                            CONTROL_H_COMPACT,
+                            true,
+                            1200.0,
+                            cx,
+                        )
+                        .text_xs()
+                        .label("打开历史视图")
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 this.switch_repo_tab(
                                     RepoWorkbenchTab::History,
                                     t_history.clone(),
                                     window,
                                     cx,
                                 );
-                            })),
+                            },
+                        )),
                     ),
             )
             .child(if recent_commits.is_empty() {
@@ -1290,7 +1445,11 @@ impl GitNestApp {
                     .gap_2()
                     .text_xs()
                     .text_color(p.muted)
-                    .child(div().text_color(p.accent).child(icon_history().with_size(px(18.))))
+                    .child(
+                        div()
+                            .text_color(p.accent)
+                            .child(icon_history().with_size(px(18.))),
+                    )
                     .child("暂无提交历史")
                     .into_any_element()
             } else {
@@ -1299,11 +1458,495 @@ impl GitNestApp {
                     .flex()
                     .flex_col()
                     .children(recent_commits.into_iter().enumerate().map(|(ix, item)| {
-                        render_overview_commit_row(ix, target.clone(), &fallback_branch, item, p, cx)
+                        render_overview_commit_row(
+                            ix,
+                            target.clone(),
+                            &fallback_branch,
+                            item,
+                            p,
+                            cx,
+                        )
                     }))
                     .into_any_element()
             })
     }
+
+    /// 对齐原版 `BranchSwitchDialog.tsx`：本地分支切换弹窗（四态 + 占用/当前禁用 + 上下键/Home/End 键盘导航）
+    pub fn open_header_branch_switch_dialog(
+        &mut self,
+        target: RepositoryTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_branches_for_switcher_async(target.clone(), window, cx);
+        let app_ent = cx.entity().clone();
+        let list_focus = cx.focus_handle();
+        let kbd_ix = Rc::new(Cell::new(0usize));
+
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let p = GitNestPalette::from_cx(cx);
+            let app_ref = app_ent.read(cx);
+            let ws = &app_ref.runtime_snap.workspace;
+            let cur_wt_path = ws
+                .find_worktree(&target.worktree_id)
+                .map(|w| norm_path_key(&w.path));
+            let cur_branch = app_ref
+                .runtime_snap
+                .snapshots
+                .get(&target.key())
+                .and_then(|s| s.branch.clone())
+                .or_else(|| {
+                    ws.find_worktree(&target.worktree_id)
+                        .and_then(|w| w.branch.clone())
+                })
+                .unwrap_or_default();
+            let loading = app_ref.branches_loading;
+            let has_loaded = app_ref.branches_has_loaded || !app_ref.branches.is_empty();
+            let err_msg = app_ref.branches_error.clone();
+            let local_branches = sort_local_branches_for_switcher(&app_ref.branches, &cur_branch);
+
+            let selectable_names: Vec<String> = local_branches
+                .iter()
+                .filter(|b| {
+                    let is_cur = b.is_current || b.name == cur_branch;
+                    let occupied = is_branch_occupied_elsewhere(b, cur_wt_path.as_deref());
+                    !is_cur && !occupied
+                })
+                .map(|b| b.name.clone())
+                .collect();
+
+            let ent_retry = app_ent.clone();
+            let t_retry = target.clone();
+            let ent_kbd = app_ent.clone();
+            let t_kbd = target.clone();
+            let kbd_cell = Rc::clone(&kbd_ix);
+            let kbd_sel = selectable_names.clone();
+            let lf = list_focus.clone();
+
+            configure_container_dialog(dialog, 440.0)
+                .title("切换分支")
+                .centered()
+                .child(
+                    div()
+                        .id("branch-switch-dialog-body")
+                        .test_support()
+                        .track_focus(&lf)
+                        .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                            if kbd_sel.is_empty() {
+                                return;
+                            }
+                            let cur = kbd_cell.get().min(kbd_sel.len() - 1);
+                            match ev.keystroke.key.as_str() {
+                                "down" | "arrowdown" => {
+                                    kbd_cell.set((cur + 1).min(kbd_sel.len() - 1));
+                                }
+                                "up" | "arrowup" => {
+                                    kbd_cell.set(cur.saturating_sub(1));
+                                }
+                                "home" => kbd_cell.set(0),
+                                "end" => kbd_cell.set(kbd_sel.len() - 1),
+                                "enter" => {
+                                    let chosen = kbd_sel[cur].clone();
+                                    let t = t_kbd.clone();
+                                    window.close_dialog(cx);
+                                    ent_kbd.update(cx, |app, cx| {
+                                        app.request_command_with_preflight(
+                                            GitNestCommand::SwitchBranch {
+                                                target: t,
+                                                branch: chosen,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                                _ => {}
+                            }
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().font_semibold().text_color(p.text).child("本地分支"))
+                                .child(
+                                    div()
+                                        .text_color(p.muted)
+                                        .child(format!("{} 条", local_branches.len())),
+                                ),
+                        )
+                        .child(render_branch_switch_body(
+                            loading,
+                            has_loaded,
+                            err_msg,
+                            local_branches,
+                            &cur_branch,
+                            cur_wt_path.as_deref(),
+                            app_ent.clone(),
+                            ent_retry,
+                            target.clone(),
+                            t_retry,
+                            p,
+                            cx,
+                        )),
+                )
+                .footer(
+                    DialogFooter::new().child(
+                        flat_bordered_button(
+                            "branch-switch-cancel",
+                            CONTROL_H_REGULAR,
+                            true,
+                            1200.0,
+                            cx,
+                        )
+                        .label("取消")
+                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+                )
+        });
+    }
+
+    fn load_branches_for_switcher_async(
+        &mut self,
+        target: RepositoryTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.branches_loading = true;
+        self.branches_error = None;
+        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        let t_req = target.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    rt.block_on(async { rt.load_branches_and_stashes(&t_req).await })
+                })
+                .await;
+            let _ = this.update_in(cx, |app, _win, cx| {
+                if app.current_target().as_ref() != Some(&target) {
+                    return;
+                }
+                app.branches_loading = false;
+                app.branches_has_loaded = true;
+                match res {
+                    Ok((list, stashes)) => {
+                        app.branches = list;
+                        app.stashes = stashes;
+                        app.branches_error = None;
+                    }
+                    Err(e) => {
+                        app.branches_error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+pub fn sort_local_branches_for_switcher(
+    branches: &[BranchInfo],
+    current_branch: &str,
+) -> Vec<BranchInfo> {
+    let mut locals: Vec<BranchInfo> = branches.iter().filter(|b| !b.is_remote).cloned().collect();
+    locals.sort_by(|a, b| {
+        let a_cur = a.is_current || a.name == current_branch;
+        let b_cur = b.is_current || b.name == current_branch;
+        match (a_cur, b_cur) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a.name.cmp(&b.name),
+        }
+    });
+    locals
+}
+
+fn norm_path_key(raw: &str) -> String {
+    raw.replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn is_branch_occupied_elsewhere(branch: &BranchInfo, current_wt_norm: Option<&str>) -> bool {
+    branch
+        .checked_out_worktree_path
+        .as_deref()
+        .is_some_and(|bp| current_wt_norm.is_none_or(|cw| norm_path_key(bp) != cw))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_branch_switch_body(
+    loading: bool,
+    has_loaded: bool,
+    err_msg: Option<String>,
+    local_branches: Vec<BranchInfo>,
+    cur_branch: &str,
+    cur_wt_norm: Option<&str>,
+    app_ent: Entity<GitNestApp>,
+    ent_retry: Entity<GitNestApp>,
+    target: RepositoryTarget,
+    t_retry: RepositoryTarget,
+    p: GitNestPalette,
+    cx: &mut App,
+) -> AnyElement {
+    if loading && !has_loaded {
+        return div()
+            .id("branch-switch-skeleton")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children((0..4).map(|_| {
+                div()
+                    .h(px(44.))
+                    .rounded(px(8.))
+                    .bg(p.surface_2)
+                    .border_1()
+                    .border_color(p.border_soft)
+            }))
+            .into_any_element();
+    }
+
+    if let Some(ref err) = err_msg
+        && local_branches.is_empty()
+    {
+        return div()
+            .id("branch-switch-error-empty")
+            .test_support()
+            .py_6()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .text_color(p.red)
+            .child(icon_warning().small())
+            .child(err.clone())
+            .child(
+                flat_bordered_button(
+                    "branch-switch-empty-retry",
+                    CONTROL_H_COMPACT,
+                    true,
+                    1200.0,
+                    cx,
+                )
+                .label("重试")
+                .on_click(move |_, window, cx| {
+                    let t = t_retry.clone();
+                    ent_retry.update(cx, |app, cx| {
+                        app.load_branches_for_switcher_async(t, window, cx);
+                    });
+                }),
+            )
+            .into_any_element();
+    }
+
+    if local_branches.is_empty() {
+        return div()
+            .id("branch-switch-empty")
+            .test_support()
+            .py_6()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .text_color(p.muted)
+            .child(icon_branch().small())
+            .child("暂无可切换的本地分支。")
+            .into_any_element();
+    }
+
+    let cur_br_owned = cur_branch.to_string();
+    let cur_wt_owned = cur_wt_norm.map(str::to_string);
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .when_some(err_msg, |el, err| {
+            let er = ent_retry.clone();
+            let tr = t_retry.clone();
+            el.child(
+                div()
+                    .id("branch-switch-refresh-error")
+                    .test_support()
+                    .p_2()
+                    .rounded(px(7.))
+                    .bg(p.red_soft)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_color(p.red)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(icon_warning().xsmall())
+                            .child(div().truncate().child(err)),
+                    )
+                    .child(
+                        flat_bordered_button(
+                            "branch-switch-inline-retry",
+                            CONTROL_H_COMPACT,
+                            true,
+                            1200.0,
+                            cx,
+                        )
+                        .label("重试")
+                        .on_click(move |_, window, cx| {
+                            let t = tr.clone();
+                            er.update(cx, |app, cx| {
+                                app.load_branches_for_switcher_async(t, window, cx);
+                            });
+                        }),
+                    ),
+            )
+        })
+        .child(
+            div()
+                .id("branch-switch-list")
+                .test_support()
+                .max_h(px(320.))
+                .overflow_y_scrollbar()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(local_branches.into_iter().map(move |b| {
+                    let is_cur = b.is_current || b.name == cur_br_owned;
+                    let occupied = is_branch_occupied_elsewhere(&b, cur_wt_owned.as_deref());
+                    let disabled = is_cur || occupied;
+                    let tip = if occupied {
+                        "该分支已被其他 Worktree 检出"
+                    } else if is_cur {
+                        "当前分支"
+                    } else {
+                        "切换前会执行安全预检"
+                    };
+                    let status_text = if is_cur {
+                        "当前"
+                    } else if occupied {
+                        "被占用"
+                    } else {
+                        "切换"
+                    };
+                    let upstream_sub = b
+                        .upstream
+                        .as_ref()
+                        .map(|u| format!("跟踪 {u}"))
+                        .unwrap_or_else(|| "未配置上游".to_string());
+                    let bname = b.name.clone();
+                    let bname_click = b.name.clone();
+                    let ent_sel = app_ent.clone();
+                    let t_sel = target.clone();
+
+                    div()
+                        .id(SharedString::from(format!("branch-switch-opt-{bname}")))
+                        .test_support()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(if is_cur { p.accent_soft } else { p.surface_2 })
+                        .border_1()
+                        .border_color(if is_cur {
+                            p.accent.opacity(0.32)
+                        } else {
+                            p.border_soft
+                        })
+                        .when(disabled, |el| el.opacity(if is_cur { 0.88 } else { 0.56 }))
+                        .when(!disabled, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(p.surface_hover).border_color(p.border))
+                                .on_click(move |_, window, cx| {
+                                    let t = t_sel.clone();
+                                    let br = bname_click.clone();
+                                    window.close_dialog(cx);
+                                    ent_sel.update(cx, |app, cx| {
+                                        app.request_command_with_preflight(
+                                            GitNestCommand::SwitchBranch {
+                                                target: t,
+                                                branch: br,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                })
+                        })
+                        .tooltip(move |win, cx| Tooltip::new(tip).build(win, cx))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_color(if is_cur { p.accent } else { p.muted })
+                                        .child(if is_cur {
+                                            icon_check().small()
+                                        } else {
+                                            icon_branch().small()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .font_semibold()
+                                                .truncate()
+                                                .text_color(p.text)
+                                                .child(bname),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_color(p.muted)
+                                                .child(upstream_sub),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(999.))
+                                .bg(if occupied {
+                                    p.yellow_soft
+                                } else if is_cur {
+                                    p.accent_soft
+                                } else {
+                                    p.surface_3
+                                })
+                                .text_color(if occupied {
+                                    p.yellow
+                                } else if is_cur {
+                                    p.accent
+                                } else {
+                                    p.text_soft
+                                })
+                                .font_medium()
+                                .child(status_text),
+                        )
+                })),
+        )
+        .into_any_element()
 }
 
 fn context_tab_item(
@@ -1317,6 +1960,7 @@ fn context_tab_item(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .test_support()
         .relative()
         .h_full()
         .px_3()
@@ -1330,7 +1974,11 @@ fn context_tab_item(
         .text_color(if active { p.text } else { p.muted })
         .hover(|s| s.text_color(p.text))
         .on_click(on_click)
-        .child(div().text_color(if active { p.accent } else { p.muted }).child(icon))
+        .child(
+            div()
+                .text_color(if active { p.accent } else { p.muted })
+                .child(icon),
+        )
         .child(label)
         .when_some(count, |el, n| {
             el.child(
@@ -1371,7 +2019,7 @@ fn render_overview_commit_row(
     p: GitNestPalette,
     cx: &mut Context<GitNestApp>,
 ) -> impl IntoElement + use<> {
-    let (hash, short_h, subj, refs, author, authored_at) = item;
+    let (hash, short_h, subj, refs, author, committed_at) = item;
     let hash_sel = hash.clone();
     let display_refs = if refs.is_empty() {
         vec![fallback_branch.to_string()]
@@ -1380,6 +2028,7 @@ fn render_overview_commit_row(
     };
     div()
         .id(("repo-ov-commit-row", ix))
+        .test_support()
         .min_h(px(64.))
         .pl_1()
         .pr_3()
@@ -1390,8 +2039,10 @@ fn render_overview_commit_row(
         .items_center()
         .gap_2()
         .on_click(cx.listener(move |this, _, window, cx| {
+            this.history_detail_open = false;
+            this.inspector_open = false;
+            this.load_history_commit_internal(t_row.clone(), hash_sel.clone(), false, window, cx);
             this.switch_repo_tab(RepoWorkbenchTab::History, t_row.clone(), window, cx);
-            this.select_history_commit(t_row.clone(), hash_sel.clone(), window, cx);
         }))
         .child(
             div()
@@ -1438,33 +2089,28 @@ fn render_overview_commit_row(
                         .text_color(p.text_soft)
                         .child(subj),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1p5()
-                        .children(display_refs.into_iter().take(4).map(|rf| {
-                            let (r_bg, r_fg) = if rf.starts_with("origin") {
-                                (p.blue_soft, p.blue)
-                            } else {
-                                (p.accent_soft, p.accent)
-                            };
-                            div()
-                                .h(px(22.))
-                                .px_2()
-                                .rounded(px(999.))
-                                .bg(r_bg)
-                                .border_1()
-                                .border_color(r_fg.opacity(0.20))
-                                .flex()
-                                .items_center()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(r_fg)
-                                .child(rf)
-                        })),
-                ),
+                .child(div().flex().flex_wrap().items_center().gap_1p5().children(
+                    display_refs.into_iter().take(4).map(|rf| {
+                        let (r_bg, r_fg) = if rf.starts_with("origin") {
+                            (p.blue_soft, p.blue)
+                        } else {
+                            (p.accent_soft, p.accent)
+                        };
+                        div()
+                            .h(px(22.))
+                            .px_2()
+                            .rounded(px(999.))
+                            .bg(r_bg)
+                            .border_1()
+                            .border_color(r_fg.opacity(0.20))
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(r_fg)
+                            .child(rf)
+                    }),
+                )),
         )
         .child(
             div()
@@ -1473,7 +2119,7 @@ fn render_overview_commit_row(
                 .text_xs()
                 .truncate()
                 .text_color(p.muted)
-                .child(authored_at),
+                .child(committed_at),
         )
         .child(
             div()
@@ -1487,6 +2133,7 @@ fn render_overview_commit_row(
         .child(
             div()
                 .id(("repo-ov-copy-sha", ix))
+                .test_support()
                 .w(px(76.))
                 .flex_shrink_0()
                 .font_family("Cascadia Code")
@@ -1496,9 +2143,12 @@ fn render_overview_commit_row(
                 .on_click(cx.listener(move |_, _, window, cx| {
                     cx.stop_propagation();
                     cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()));
-                    window.push_notification(
-                        (NotificationType::Success, "已复制 Commit ID"),
+                    push_app_toast(
+                        window,
                         cx,
+                        "Commit ID 已复制",
+                        hash.clone(),
+                        AppToastTone::Success,
                     );
                 }))
                 .child(short_h),
@@ -1526,4 +2176,655 @@ fn format_repo_datetime(raw: &str) -> String {
         return format!("{} {}", trimmed[..10].replace('-', "/"), &trimmed[11..16]);
     }
     trimmed.to_string()
+}
+
+pub fn repository_command_dialog_meta(cmd: &GitNestCommand) -> (String, String, &'static str) {
+    match cmd {
+        GitNestCommand::BatchFetch { .. } => ("Fetch".into(), "获取远程更新".into(), "fetch"),
+        GitNestCommand::BatchPullFfOnly { .. } => ("Pull".into(), "拉取并更新分支".into(), "pull"),
+        GitNestCommand::BatchPush { .. } => ("Push".into(), "推送提交".into(), "push"),
+        GitNestCommand::SwitchBranch { branch, .. } => {
+            ("切换分支".into(), format!("切换到 {branch}"), "command")
+        }
+        GitNestCommand::CreateBranch { checkout, .. } => (
+            "创建分支".into(),
+            if *checkout {
+                "创建并切换分支".into()
+            } else {
+                "创建分支".into()
+            },
+            "command",
+        ),
+        GitNestCommand::RenameBranch { .. } => {
+            ("重命名分支".into(), "重命名分支".into(), "command")
+        }
+        GitNestCommand::DeleteBranch { .. } => {
+            ("删除分支".into(), "删除本地分支".into(), "command")
+        }
+        other => {
+            let lbl = other.kind_label().to_string();
+            (lbl.clone(), lbl, "command")
+        }
+    }
+}
+
+impl GitNestApp {
+    pub fn trigger_manual_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.header_refreshing {
+            return;
+        }
+        self.header_refreshing = true;
+        cx.notify();
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_spawn(async move {
+                rt.block_on(async {
+                    let _ = rt.rescan_current_workspace().await;
+                    let _ = rt.refresh_all_targets(false).await;
+                })
+            })
+            .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.header_refreshing = false;
+                app.sync_from_runtime(cx);
+                if let Some(t) = app.current_target() {
+                    app.load_branches_and_stashes_async(t.clone(), window, cx);
+                    if matches!(
+                        app.repo_tab,
+                        RepoWorkbenchTab::Overview | RepoWorkbenchTab::History
+                    ) {
+                        app.reload_commit_history(t, window, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_inspector_open(&mut self, cx: &mut Context<Self>) {
+        self.inspector_open = !self.inspector_open;
+        self.commit_drawer_file = None;
+        if !self.inspector_open {
+            self.history_detail_open = false;
+        }
+        cx.notify();
+    }
+
+    pub fn sync_inspector_ws_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.last_synced_ws_id != self.runtime_snap.workspace.id {
+            self.last_synced_ws_id = self.runtime_snap.workspace.id.clone();
+        }
+        let ws_name = self.runtime_snap.workspace.name.clone();
+        self.inspector_ws_name_input
+            .update(cx, |s, cx| s.set_value(ws_name, window, cx));
+    }
+
+    pub fn save_inspector_workspace_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let new_name = self
+            .inspector_ws_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if new_name.is_empty() || new_name == self.runtime_snap.workspace.name {
+            return;
+        }
+        let ws_id = self.runtime_snap.workspace.id.clone();
+        match self.runtime.rename_workspace(&ws_id, &new_name) {
+            Ok(()) => {
+                self.sync_from_runtime(cx);
+                self.sync_inspector_ws_name(window, cx);
+                window.push_notification((NotificationType::Success, "已更新 Workspace 名称"), cx);
+            }
+            Err(err) => {
+                window.push_notification((NotificationType::Error, err.to_string()), cx);
+            }
+        }
+    }
+
+    pub fn request_command_with_preflight(
+        &mut self,
+        command: GitNestCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.command_active_kind.is_some() {
+            return;
+        }
+        let (_, _, active_tag) = repository_command_dialog_meta(&command);
+        self.command_active_kind = Some(active_tag);
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn_in(window, async move |this, cx| {
+            let pf = cx
+                .background_spawn(async move {
+                    rt.block_on(async { rt.preflight_command_live(command).await })
+                })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.command_active_kind = None;
+                app.sync_from_runtime(cx);
+                if !pf.confirmation_required && pf.blocked_reason.is_none() {
+                    app.execute_preflight_token(pf.preflight_id, window, cx);
+                } else {
+                    app.open_preflight_confirmation_dialog(pf, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 1:1 对齐旧版 `RepositoryCommandDialog.tsx`：目标、影响范围、提示与风险、固定检查说明、忙碌锁定关闭
+    pub(crate) fn open_preflight_confirmation_dialog(
+        &mut self,
+        pf: CommandPreflight,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entity = cx.entity().clone();
+        let (title, action_label, active_tag) = repository_command_dialog_meta(&pf.command);
+        let dangerous = pf.command.is_destructive()
+            || pf
+                .warnings
+                .iter()
+                .any(|w| w.severity == WarningSeverity::Danger);
+        let busy_flag = Rc::new(Cell::new(false));
+        let ws_paths: Vec<(String, String)> = self
+            .runtime_snap
+            .workspace
+            .worktrees
+            .iter()
+            .map(|w| (w.name.clone(), win_display_path(&w.path)))
+            .collect();
+
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let p = GitNestPalette::from_cx(cx);
+            let ent_exec = entity.clone();
+            let pf_id = pf.preflight_id.clone();
+            let blocked = pf.blocked_reason.is_some();
+            let busy = busy_flag.get();
+            let busy_set = Rc::clone(&busy_flag);
+            let btn_lbl = if busy {
+                "正在执行…".to_string()
+            } else {
+                action_label.clone()
+            };
+
+            let confirm_btn = if dangerous {
+                style_rect_button(
+                    Button::new("pf-confirm-btn").custom(danger_strong_button_variant(cx)),
+                    CONTROL_H_REGULAR,
+                    true,
+                    1200.0,
+                )
+            } else {
+                style_rect_button(
+                    Button::new("pf-confirm-btn").custom(primary_button_variant(cx)),
+                    CONTROL_H_REGULAR,
+                    true,
+                    1200.0,
+                )
+            }
+            .disabled(blocked || busy)
+            .label(btn_lbl)
+            .on_click(move |_, window, cx| {
+                if busy_set.get() {
+                    return;
+                }
+                busy_set.set(true);
+                let id = pf_id.clone();
+                ent_exec.update(cx, |app, cx| {
+                    app.command_active_kind = Some(active_tag);
+                    app.execute_preflight_token_closing_dialog(id, window, cx);
+                });
+            });
+
+            configure_busy_dialog(dialog, 520.0, busy)
+                .title(title.clone())
+                .centered()
+                .child(
+                    div()
+                        .id("command-preflight-dialog-body")
+                        .test_support()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .text_xs()
+                        .child(
+                            div()
+                                .p_2p5()
+                                .rounded(px(8.))
+                                .bg(p.surface_2)
+                                .border_1()
+                                .border_color(p.border_soft)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_color(p.muted).child("目标"))
+                                .child(
+                                    div()
+                                        .font_semibold()
+                                        .text_color(p.text)
+                                        .child(pf.target_summary.clone()),
+                                ),
+                        )
+                        .when_some(pf.blocked_reason.clone(), |el, reason| {
+                            el.child(
+                                div()
+                                    .p_2p5()
+                                    .rounded(px(7.))
+                                    .bg(p.red_soft)
+                                    .text_color(p.red)
+                                    .child(reason),
+                            )
+                        })
+                        .child(render_preflight_impacts_section(&pf, &ws_paths, p))
+                        .when(!pf.warnings.is_empty(), |el| {
+                            el.child(render_preflight_warnings_section(&pf, p))
+                        })
+                        .child(
+                            div()
+                                .p_2p5()
+                                .rounded(px(7.))
+                                .bg(p.surface_2)
+                                .border_1()
+                                .border_color(p.border_soft)
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_color(p.text_soft)
+                                .child(div().text_color(p.accent).child(icon_activity().xsmall()))
+                                .child(
+                                    "执行前会检查仓库状态；如有变化，将停止操作并提示重新确认。",
+                                ),
+                        ),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            flat_bordered_button(
+                                "pf-cancel-btn",
+                                CONTROL_H_REGULAR,
+                                true,
+                                1200.0,
+                                cx,
+                            )
+                            .disabled(busy)
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(confirm_btn),
+                )
+        });
+    }
+
+    fn execute_preflight_token_closing_dialog(
+        &mut self,
+        preflight_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    rt.block_on(async { rt.execute_preflighted(&preflight_id).await })
+                })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.command_active_kind = None;
+                window.close_dialog(cx);
+                app.finish_command_ui_refresh(res, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn execute_preflight_token(
+        &mut self,
+        preflight_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    rt.block_on(async { rt.execute_preflighted(&preflight_id).await })
+                })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.command_active_kind = None;
+                app.finish_command_ui_refresh(res, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_command_ui_refresh(
+        &mut self,
+        res: gitnest_core::Result<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_from_runtime(cx);
+        if let Some(t) = self.current_target() {
+            self.load_branches_and_stashes_async(t.clone(), window, cx);
+            if matches!(
+                self.repo_tab,
+                RepoWorkbenchTab::Overview | RepoWorkbenchTab::History
+            ) {
+                self.reload_commit_history(t, window, cx);
+            }
+        }
+        match res {
+            Ok(msg) => push_app_toast(window, cx, "仓库命令已完成", msg, AppToastTone::Success),
+            Err(err) => push_app_toast(
+                window,
+                cx,
+                "仓库命令未完成",
+                err.to_string(),
+                AppToastTone::Error,
+            ),
+        }
+    }
+
+    pub fn preferred_editor_kind(&self) -> ExternalToolKind {
+        if let Some(saved) = self.preferred_open_in_tool
+            && self.discovered_tools.iter().any(|t| t.kind == saved)
+        {
+            return saved;
+        }
+        self.discovered_tools
+            .iter()
+            .find(|t| t.kind.is_editor())
+            .or_else(|| self.discovered_tools.first())
+            .map(|t| t.kind)
+            .unwrap_or(ExternalToolKind::Explorer)
+    }
+
+    pub fn launch_external_tool(
+        &mut self,
+        kind: ExternalToolKind,
+        worktree_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_external_tool.is_some() {
+            return;
+        }
+        self.active_external_tool = Some(kind);
+        cx.notify();
+        let path_owned = worktree_path.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    ExternalToolLauncher::open_directory(kind, Path::new(&path_owned))
+                })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.active_external_tool = None;
+                if let Err(err) = res {
+                    push_app_toast(
+                        window,
+                        cx,
+                        "无法打开本地应用",
+                        err.to_string(),
+                        AppToastTone::Error,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_overview_directory(
+        &mut self,
+        worktree_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overview_dir_opening || !wt_path_usable(worktree_path) {
+            return;
+        }
+        self.overview_dir_opening = true;
+        cx.notify();
+        let path_owned = worktree_path.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    ExternalToolLauncher::open_directory(
+                        ExternalToolKind::Explorer,
+                        Path::new(&path_owned),
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                app.overview_dir_opening = false;
+                if let Err(err) = res {
+                    push_app_toast(
+                        window,
+                        cx,
+                        "目录未打开",
+                        err.to_string(),
+                        AppToastTone::Error,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn launch_preferred_terminal(
+        &self,
+        worktree_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut candidates = Vec::new();
+        if let Some(pref) = self.runtime_snap.settings.general.default_terminal_kind {
+            let mapped = match pref {
+                ExternalTerminalKind::WindowsTerminal => ExternalToolKind::WindowsTerminal,
+                ExternalTerminalKind::PowerShell => ExternalToolKind::PowerShell,
+                ExternalTerminalKind::Cmd => ExternalToolKind::Cmd,
+                ExternalTerminalKind::GitBash => ExternalToolKind::GitBash,
+            };
+            candidates.push(mapped);
+        }
+        for c in [
+            ExternalToolKind::WindowsTerminal,
+            ExternalToolKind::PowerShell7,
+            ExternalToolKind::PowerShell,
+            ExternalToolKind::GitBash,
+            ExternalToolKind::Cmd,
+        ] {
+            if !candidates.contains(&c) {
+                candidates.push(c);
+            }
+        }
+
+        if let Some(target) = self.current_target() {
+            for kind in candidates {
+                match ExternalToolLauncher::open_terminal_for_worktree(
+                    kind,
+                    &self.runtime_snap.workspace,
+                    &target,
+                ) {
+                    Ok(msg) => {
+                        push_app_toast(window, cx, "外部终端已打开", msg, AppToastTone::Success);
+                        return;
+                    }
+                    Err(gitnest_core::GitNestError::Workspace(msg))
+                        if !msg.contains("未在本机检测到") =>
+                    {
+                        push_app_toast(window, cx, "外部终端未打开", msg, AppToastTone::Error);
+                        return;
+                    }
+                    Err(gitnest_core::GitNestError::Io(msg)) => {
+                        push_app_toast(window, cx, "外部终端未打开", msg, AppToastTone::Error);
+                        return;
+                    }
+                    Err(_) => continue,
+                }
+            }
+        } else {
+            let dir = Path::new(worktree_path);
+            for kind in candidates {
+                if ExternalToolLauncher::open_directory(kind, dir).is_ok() {
+                    push_app_toast(
+                        window,
+                        cx,
+                        "外部终端已打开",
+                        format!("{} 已在当前目录打开。", kind.label()),
+                        AppToastTone::Success,
+                    );
+                    return;
+                }
+            }
+        }
+        push_app_toast(
+            window,
+            cx,
+            "外部终端未打开",
+            "未检测到可用的本地终端配置。",
+            AppToastTone::Error,
+        );
+    }
+}
+
+fn render_preflight_impacts_section(
+    pf: &CommandPreflight,
+    ws_paths: &[(String, String)],
+    p: GitNestPalette,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(div().font_semibold().text_color(p.text).child("影响范围"))
+        .child(
+            div()
+                .id("pf-impacts-scroll")
+                .max_h(px(180.))
+                .overflow_y_scrollbar()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .children(pf.impacts.iter().take(25).map(|imp| {
+                    let matched_path = ws_paths
+                        .iter()
+                        .find(|(name, _)| imp.target_label.contains(name.as_str()))
+                        .map(|(_, path)| path.clone());
+                    div()
+                        .p_2p5()
+                        .rounded(px(8.))
+                        .bg(p.surface_2)
+                        .border_1()
+                        .border_color(p.border_soft)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_semibold()
+                                        .text_color(p.text)
+                                        .child(imp.summary.clone()),
+                                )
+                                .child(div().text_color(p.muted).child(imp.target_label.clone())),
+                        )
+                        .when_some(matched_path, |el, path| {
+                            el.child(
+                                div()
+                                    .font_family("Cascadia Code")
+                                    .truncate()
+                                    .text_color(p.muted)
+                                    .child(path),
+                            )
+                        })
+                        .child(div().text_color(p.text_soft).child(imp.detail.clone()))
+                })),
+        )
+}
+
+fn render_preflight_warnings_section(pf: &CommandPreflight, p: GitNestPalette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(div().font_semibold().text_color(p.text).child("提示与风险"))
+        .children(pf.warnings.iter().map(|w| {
+            let (bg, fg, icon) = match w.severity {
+                WarningSeverity::Danger => (p.red_soft, p.red, icon_warning().xsmall()),
+                WarningSeverity::Warning => (p.yellow_soft, p.yellow, icon_warning().xsmall()),
+                WarningSeverity::Info => (p.blue_soft, p.blue, icon_activity().xsmall()),
+            };
+            div()
+                .p_2p5()
+                .rounded(px(7.))
+                .bg(bg)
+                .flex()
+                .items_start()
+                .gap_2()
+                .text_color(fg)
+                .child(div().pt_0p5().child(icon))
+                .child(div().flex_1().child(w.message.clone()))
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{repository_command_dialog_meta, sort_local_branches_for_switcher};
+    use gitnest_core::{BranchInfo, GitNestCommand, RepositoryTarget};
+
+    #[test]
+    fn sorts_current_branch_first_and_maps_legacy_command_dialog_labels() {
+        let branches = vec![
+            BranchInfo {
+                name: "zeta".into(),
+                head_hash: "1".into(),
+                ..BranchInfo::default()
+            },
+            BranchInfo {
+                name: "main".into(),
+                is_current: true,
+                is_merged: true,
+                upstream: Some("origin/main".into()),
+                head_hash: "2".into(),
+                ..BranchInfo::default()
+            },
+            BranchInfo {
+                name: "alpha".into(),
+                head_hash: "3".into(),
+                ..BranchInfo::default()
+            },
+        ];
+        let sorted = sort_local_branches_for_switcher(&branches, "main");
+        let names: Vec<&str> = sorted.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, vec!["main", "alpha", "zeta"]);
+
+        let (title, action, tag) =
+            repository_command_dialog_meta(&GitNestCommand::BatchPullFfOnly {
+                targets: vec![RepositoryTarget::new("r1", "w1")],
+            });
+        assert_eq!(title, "Pull");
+        assert_eq!(action, "拉取并更新分支");
+        assert_eq!(tag, "pull");
+
+        let (sw_title, sw_action, _) =
+            repository_command_dialog_meta(&GitNestCommand::SwitchBranch {
+                target: RepositoryTarget::new("r1", "w1"),
+                branch: "feature/ui-polish".into(),
+            });
+        assert_eq!(sw_title, "切换分支");
+        assert_eq!(sw_action, "切换到 feature/ui-polish");
+    }
 }

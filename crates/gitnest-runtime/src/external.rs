@@ -33,18 +33,15 @@ impl ExternalToolLauncher {
         candidates
             .into_iter()
             .filter_map(|kind| {
-                resolve_tool_executable(kind).map(|executable| DiscoveredExternalTool {
-                    kind,
-                    executable,
-                })
+                resolve_tool_executable(kind)
+                    .map(|executable| DiscoveredExternalTool { kind, executable })
             })
             .collect()
     }
 
     pub fn open_directory(kind: ExternalToolKind, worktree_dir: &Path) -> Result<()> {
-        let exe = resolve_tool_executable(kind).ok_or_else(|| {
-            GitNestError::Workspace(format!("未在本机检测到 {}", kind.label()))
-        })?;
+        let exe = resolve_tool_executable(kind)
+            .ok_or_else(|| GitNestError::Workspace(format!("未在本机检测到 {}", kind.label())))?;
 
         let mut cmd = Command::new(&exe);
         cmd.current_dir(worktree_dir)
@@ -84,9 +81,8 @@ impl ExternalToolLauncher {
     }
 
     pub fn open_file(kind: ExternalToolKind, file_path: &Path) -> Result<()> {
-        let exe = resolve_tool_executable(kind).ok_or_else(|| {
-            GitNestError::Workspace(format!("未在本机检测到 {}", kind.label()))
-        })?;
+        let exe = resolve_tool_executable(kind)
+            .ok_or_else(|| GitNestError::Workspace(format!("未在本机检测到 {}", kind.label())))?;
         let mut cmd = Command::new(&exe);
         cmd.arg(file_path)
             .stdin(Stdio::null())
@@ -117,7 +113,9 @@ impl ExternalToolLauncher {
     pub fn open_url(url: &str) -> Result<()> {
         let trimmed = url.trim();
         if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
-            return Err(GitNestError::Workspace(format!("拒绝打开非 HTTP(S) 链接: {trimmed}")));
+            return Err(GitNestError::Workspace(format!(
+                "拒绝打开非 HTTP(S) 链接: {trimmed}"
+            )));
         }
         #[cfg(windows)]
         {
@@ -155,22 +153,30 @@ fn resolve_tool_executable(kind: ExternalToolKind) -> Option<PathBuf> {
     let (candidates, path_names): (Vec<Option<PathBuf>>, &[&str]) = match kind {
         ExternalToolKind::VsCode => (
             vec![
-                local.as_ref().map(|p| p.join(r"Programs\Microsoft VS Code\Code.exe")),
+                local
+                    .as_ref()
+                    .map(|p| p.join(r"Programs\Microsoft VS Code\Code.exe")),
                 prog.as_ref().map(|p| p.join(r"Microsoft VS Code\Code.exe")),
-                prog_x86.as_ref().map(|p| p.join(r"Microsoft VS Code\Code.exe")),
+                prog_x86
+                    .as_ref()
+                    .map(|p| p.join(r"Microsoft VS Code\Code.exe")),
             ],
             &["Code.exe", "code.cmd"],
         ),
         ExternalToolKind::Cursor => (
             vec![
-                local.as_ref().map(|p| p.join(r"Programs\cursor\Cursor.exe")),
+                local
+                    .as_ref()
+                    .map(|p| p.join(r"Programs\cursor\Cursor.exe")),
                 prog.as_ref().map(|p| p.join(r"Cursor\Cursor.exe")),
             ],
             &["Cursor.exe", "cursor.cmd"],
         ),
         ExternalToolKind::Windsurf => (
             vec![
-                local.as_ref().map(|p| p.join(r"Programs\Windsurf\Windsurf.exe")),
+                local
+                    .as_ref()
+                    .map(|p| p.join(r"Programs\Windsurf\Windsurf.exe")),
                 prog.as_ref().map(|p| p.join(r"Windsurf\Windsurf.exe")),
             ],
             &["Windsurf.exe", "windsurf.cmd"],
@@ -191,28 +197,49 @@ fn resolve_tool_executable(kind: ExternalToolKind) -> Option<PathBuf> {
         ),
         ExternalToolKind::VisualStudio => (
             vec![
-                prog.as_ref().map(|p| p.join(r"Microsoft Visual Studio\2022\Enterprise\Common7\IDE\devenv.exe")),
-                prog.as_ref().map(|p| p.join(r"Microsoft Visual Studio\2022\Professional\Common7\IDE\devenv.exe")),
-                prog.as_ref().map(|p| p.join(r"Microsoft Visual Studio\2022\Community\Common7\IDE\devenv.exe")),
+                prog.as_ref().map(|p| {
+                    p.join(r"Microsoft Visual Studio\2022\Enterprise\Common7\IDE\devenv.exe")
+                }),
+                prog.as_ref().map(|p| {
+                    p.join(r"Microsoft Visual Studio\2022\Professional\Common7\IDE\devenv.exe")
+                }),
+                prog.as_ref().map(|p| {
+                    p.join(r"Microsoft Visual Studio\2022\Community\Common7\IDE\devenv.exe")
+                }),
             ],
             &["devenv.exe"],
         ),
         ExternalToolKind::RustRover => (
             vec![
-                local.as_ref().map(|p| p.join(r"Programs\RustRover\bin\rustrover64.exe")),
-                prog.as_ref().map(|p| p.join(r"JetBrains\RustRover\bin\rustrover64.exe")),
+                local
+                    .as_ref()
+                    .map(|p| p.join(r"Programs\RustRover\bin\rustrover64.exe")),
+                prog.as_ref()
+                    .map(|p| p.join(r"JetBrains\RustRover\bin\rustrover64.exe")),
             ],
-            &["rustrover64.exe", "idea64.exe", "webstorm64.exe", "goland64.exe", "pycharm64.exe"],
+            &[
+                "rustrover64.exe",
+                "idea64.exe",
+                "webstorm64.exe",
+                "goland64.exe",
+                "pycharm64.exe",
+            ],
         ),
         ExternalToolKind::NotepadPlusPlus => (
             vec![
                 prog.as_ref().map(|p| p.join(r"Notepad++\notepad++.exe")),
-                prog_x86.as_ref().map(|p| p.join(r"Notepad++\notepad++.exe")),
+                prog_x86
+                    .as_ref()
+                    .map(|p| p.join(r"Notepad++\notepad++.exe")),
             ],
             &["notepad++.exe"],
         ),
         ExternalToolKind::WindowsTerminal => (
-            vec![local.as_ref().map(|p| p.join(r"Microsoft\WindowsApps\wt.exe"))],
+            vec![
+                local
+                    .as_ref()
+                    .map(|p| p.join(r"Microsoft\WindowsApps\wt.exe")),
+            ],
             &["wt.exe"],
         ),
         ExternalToolKind::PowerShell7 => (
@@ -220,13 +247,12 @@ fn resolve_tool_executable(kind: ExternalToolKind) -> Option<PathBuf> {
             &["pwsh.exe"],
         ),
         ExternalToolKind::PowerShell => (
-            vec![Some(sys_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))],
+            vec![Some(
+                sys_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+            )],
             &["powershell.exe"],
         ),
-        ExternalToolKind::Cmd => (
-            vec![Some(sys_root.join(r"System32\cmd.exe"))],
-            &["cmd.exe"],
-        ),
+        ExternalToolKind::Cmd => (vec![Some(sys_root.join(r"System32\cmd.exe"))], &["cmd.exe"]),
         ExternalToolKind::GitBash => (
             vec![
                 prog.as_ref().map(|p| p.join(r"Git\git-bash.exe")),
@@ -235,7 +261,9 @@ fn resolve_tool_executable(kind: ExternalToolKind) -> Option<PathBuf> {
             ],
             &["git-bash.exe"],
         ),
-        ExternalToolKind::Explorer => (vec![Some(sys_root.join("explorer.exe"))], &["explorer.exe"]),
+        ExternalToolKind::Explorer => {
+            (vec![Some(sys_root.join("explorer.exe"))], &["explorer.exe"])
+        }
     };
 
     if let Some(found) = candidates.into_iter().flatten().find(|p| p.is_file()) {
@@ -312,13 +340,19 @@ impl AiCommitService {
         diff_patch: &str,
     ) -> Result<String> {
         if !config.enabled {
-            return Err(GitNestError::Workspace("AI 提交说明功能未在设置中启用".into()));
+            return Err(GitNestError::Workspace(
+                "AI 提交说明功能未在设置中启用".into(),
+            ));
         }
         if api_key.trim().is_empty() {
-            return Err(GitNestError::Workspace("尚未配置 AI API Key（存储在系统 DPAPI 凭据库）".into()));
+            return Err(GitNestError::Workspace(
+                "尚未配置 AI API Key（存储在系统 DPAPI 凭据库）".into(),
+            ));
         }
         if diff_patch.trim().is_empty() {
-            return Err(GitNestError::Workspace("当前没有可用于生成提交说明的代码差异".into()));
+            return Err(GitNestError::Workspace(
+                "当前没有可用于生成提交说明的代码差异".into(),
+            ));
         }
 
         let truncated: String = diff_patch.chars().take(18_000).collect();
@@ -360,7 +394,14 @@ impl AiCommitService {
             .choices
             .into_iter()
             .next()
-            .map(|c| c.message.content.trim().trim_matches('`').trim().to_string())
+            .map(|c| {
+                c.message
+                    .content
+                    .trim()
+                    .trim_matches('`')
+                    .trim()
+                    .to_string()
+            })
             .filter(|s| !s.is_empty())
             .ok_or_else(|| GitNestError::Io("AI 服务返回内容为空".into()))?;
         Ok(draft)
@@ -372,7 +413,9 @@ impl AiCommitService {
         api_key: &str,
     ) -> Result<String> {
         if config.api_url.trim().is_empty() || config.model.trim().is_empty() {
-            return Err(GitNestError::Workspace("请先填写 API 地址与模型名称".into()));
+            return Err(GitNestError::Workspace(
+                "请先填写 API 地址与模型名称".into(),
+            ));
         }
         if api_key.trim().is_empty() {
             return Err(GitNestError::Workspace("请先填写或保存 AI API Key".into()));
@@ -398,6 +441,163 @@ impl AiCommitService {
             let text = resp.text().await.unwrap_or_default();
             return Err(GitNestError::Io(format!("AI 服务返回 {status}: {text}")));
         }
-        Ok(format!("连接成功（模型 {}，HTTP {}）", config.model.trim(), status.as_u16()))
+        Ok(format!(
+            "连接成功（模型 {}，HTTP {}）",
+            config.model.trim(),
+            status.as_u16()
+        ))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GitEnvironmentDetails {
+    pub executable_path: String,
+    pub lfs_display: String,
+    pub credential_helpers_count: usize,
+    pub ssh_display: String,
+}
+
+impl Default for GitEnvironmentDetails {
+    fn default() -> Self {
+        Self {
+            executable_path: "git.exe".into(),
+            lfs_display: "未安装".into(),
+            credential_helpers_count: 0,
+            ssh_display: "ssh".into(),
+        }
+    }
+}
+
+impl ExternalToolLauncher {
+    /// 探测本机 Git 可执行文件路径、Git LFS、凭据助手数量与 SSH 配置（供右侧 `DetailInspector` 展示）
+    pub fn probe_git_environment_details() -> GitEnvironmentDetails {
+        let executable_path = find_executable_in_path(&["git.exe"])
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "git.exe".into());
+
+        #[cfg(windows)]
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let run_git = |args: &[&str]| -> Option<String> {
+            let mut cmd = Command::new(&executable_path);
+            cmd.args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let out = cmd.output().ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+
+        let lfs_display = run_git(&["lfs", "version"])
+            .and_then(|v| v.split_whitespace().next().map(str::to_string))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "未安装".into());
+
+        let credential_helpers_count = run_git(&["config", "--get-all", "credential.helper"])
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0);
+
+        let home_ssh_cfg = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(|h| PathBuf::from(h).join(".ssh").join("config").is_file())
+            .unwrap_or(false);
+        let ssh_display = if home_ssh_cfg {
+            "检测到 config".into()
+        } else {
+            run_git(&["config", "--get", "core.sshCommand"])
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "ssh".into())
+        };
+
+        GitEnvironmentDetails {
+            executable_path,
+            lfs_display,
+            credential_helpers_count,
+            ssh_display,
+        }
+    }
+
+    /// 校验目标为已登记非裸 Worktree 后启动指定终端（对齐 `M3-11` `system:open-external-terminal`）
+    pub fn open_terminal_for_worktree(
+        kind: ExternalToolKind,
+        workspace: &gitnest_core::Workspace,
+        target: &gitnest_core::RepositoryTarget,
+    ) -> Result<String> {
+        if !kind.is_terminal() {
+            return Err(GitNestError::Workspace(format!(
+                "{} 不是有效的外部终端类型",
+                kind.label()
+            )));
+        }
+        let wt = workspace
+            .find_worktree(&target.worktree_id)
+            .filter(|w| w.repository_id == target.repository_id)
+            .ok_or_else(|| {
+                GitNestError::Workspace("目标 Worktree 未在当前 Workspace 中登记。".into())
+            })?;
+        if wt.is_bare {
+            return Err(GitNestError::Workspace(
+                "裸仓库（bare Worktree）不支持打开工作目录终端。".into(),
+            ));
+        }
+        let dir = Path::new(&wt.path);
+        if !dir.is_dir() {
+            return Err(GitNestError::Io(format!(
+                "Worktree 目录不存在或无访问权限：{}",
+                wt.path
+            )));
+        }
+        Self::open_directory(kind, dir)?;
+        Ok(format!("{} 已在当前 Worktree 打开。", kind.label()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ExternalToolLauncher;
+    use gitnest_core::{ExternalToolKind, RepositoryTarget, Workspace, WorkspaceWorktree};
+
+    #[test]
+    fn rejects_unregistered_or_bare_worktree_before_spawning_terminal() {
+        let mut ws = Workspace::empty("ws_1", "WS");
+        ws.worktrees.push(WorkspaceWorktree {
+            id: "wt_bare".into(),
+            repository_id: "repo_1".into(),
+            name: "bare".into(),
+            path: "E:/nonexistent_bare".into(),
+            canonical_path: "e:/nonexistent_bare".into(),
+            git_dir: None,
+            head: "abc".into(),
+            branch: None,
+            is_primary: true,
+            is_bare: true,
+            is_detached: true,
+            is_locked: false,
+            lock_reason: None,
+            is_prunable: false,
+            prune_reason: None,
+        });
+        let err_unreg = ExternalToolLauncher::open_terminal_for_worktree(
+            ExternalToolKind::PowerShell,
+            &ws,
+            &RepositoryTarget::new("repo_1", "wt_missing"),
+        )
+        .unwrap_err();
+        assert!(err_unreg.to_string().contains("未在当前 Workspace 中登记"));
+
+        let err_bare = ExternalToolLauncher::open_terminal_for_worktree(
+            ExternalToolKind::PowerShell,
+            &ws,
+            &RepositoryTarget::new("repo_1", "wt_bare"),
+        )
+        .unwrap_err();
+        assert!(err_bare.to_string().contains("裸仓库"));
     }
 }

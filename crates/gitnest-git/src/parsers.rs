@@ -44,8 +44,18 @@ pub fn detect_workflow_progress(git_dir: &Path) -> WorkflowProgress {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     };
+    let first_line = |rel: &str| -> Option<String> {
+        read_trimmed(rel).and_then(|s| {
+            s.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(ToString::to_string)
+        })
+    };
 
     if git_dir.join("rebase-merge").is_dir() {
+        let cur_hash = read_trimmed("rebase-merge/stopped-sha")
+            .or_else(|| read_trimmed("rebase-merge/orig-head"));
         return WorkflowProgress {
             kind: WorkflowKind::RebaseInteractive,
             current_step: read_trimmed("rebase-merge/msgnum").and_then(|v| v.parse().ok()),
@@ -53,10 +63,15 @@ pub fn detect_workflow_progress(git_dir: &Path) -> WorkflowProgress {
             head_name: read_trimmed("rebase-merge/head-name")
                 .map(|r| r.strip_prefix("refs/heads/").unwrap_or(&r).to_string()),
             onto_commit: read_trimmed("rebase-merge/onto"),
+            current_commit_hash: cur_hash,
+            current_commit_subject: first_line("rebase-merge/message"),
+            can_keep_empty: true,
+            ..Default::default()
         };
     }
     if git_dir.join("rebase-apply").is_dir() {
-        let kind = if git_dir.join("rebase-apply/applying").exists() {
+        let is_am = git_dir.join("rebase-apply/applying").exists();
+        let kind = if is_am {
             WorkflowKind::Am
         } else {
             WorkflowKind::RebaseApply
@@ -68,26 +83,47 @@ pub fn detect_workflow_progress(git_dir: &Path) -> WorkflowProgress {
             head_name: read_trimmed("rebase-apply/head-name")
                 .map(|r| r.strip_prefix("refs/heads/").unwrap_or(&r).to_string()),
             onto_commit: read_trimmed("rebase-apply/onto"),
+            current_commit_hash: read_trimmed("rebase-apply/original-commit"),
+            current_commit_subject: first_line("rebase-apply/msg-clean")
+                .or_else(|| first_line("rebase-apply/msg")),
+            can_keep_empty: false,
+            continue_blocked_reason: is_am
+                .then(|| "检测到 git am 补丁应用进行中，请在终端中继续或中止操作。".to_string()),
+            ..Default::default()
         };
     }
     if let Some(merge_head) = read_trimmed("MERGE_HEAD") {
+        let head_hash = merge_head
+            .lines()
+            .next()
+            .map(str::trim)
+            .map(ToString::to_string);
         return WorkflowProgress {
             kind: WorkflowKind::Merge,
-            onto_commit: Some(merge_head),
+            onto_commit: head_hash.clone(),
+            current_commit_hash: head_hash,
+            current_commit_subject: first_line("MERGE_MSG"),
+            no_commit_replay: git_dir.join("SQUASH_MSG").exists(),
             ..Default::default()
         };
     }
     if let Some(cp_head) = read_trimmed("CHERRY_PICK_HEAD") {
         return WorkflowProgress {
             kind: WorkflowKind::CherryPick,
-            onto_commit: Some(cp_head),
+            onto_commit: Some(cp_head.clone()),
+            current_commit_hash: Some(cp_head),
+            current_commit_subject: first_line("MERGE_MSG"),
+            can_keep_empty: true,
             ..Default::default()
         };
     }
     if let Some(rev_head) = read_trimmed("REVERT_HEAD") {
         return WorkflowProgress {
             kind: WorkflowKind::Revert,
-            onto_commit: Some(rev_head),
+            onto_commit: Some(rev_head.clone()),
+            current_commit_hash: Some(rev_head),
+            current_commit_subject: first_line("MERGE_MSG"),
+            can_keep_empty: true,
             ..Default::default()
         };
     }
@@ -245,6 +281,20 @@ pub fn parse_status_porcelain_v2_z(
         }
     }
 
+    let mut workflow = workflow;
+    if matches!(
+        workflow.kind,
+        WorkflowKind::RebaseInteractive
+            | WorkflowKind::RebaseApply
+            | WorkflowKind::CherryPick
+            | WorkflowKind::Revert
+    ) && staged == 0
+        && unstaged == 0
+        && conflicted == 0
+    {
+        workflow.is_empty_replay = true;
+    }
+
     RepositoryStatusSnapshot {
         repository_id: repository_id.to_string(),
         worktree_id: worktree_id.to_string(),
@@ -347,17 +397,28 @@ pub fn parse_commit_log_z(bytes: &[u8]) -> Vec<CommitSummary> {
             continue;
         }
         let text = String::from_utf8_lossy(raw);
-        let mut fields = text.split('\x1f');
-        let Some(hash) = fields.next().map(str::trim).filter(|s| !s.is_empty()) else {
+        let parts: Vec<&str> = text.split('\x1f').collect();
+        let Some(hash) = parts.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let short_hash = fields.next().unwrap_or("").trim().to_string();
-        let parents_raw = fields.next().unwrap_or("").trim();
-        let author_name = fields.next().unwrap_or("").trim().to_string();
-        let author_email = fields.next().unwrap_or("").trim().to_string();
-        let authored_at = fields.next().unwrap_or("").trim().to_string();
-        let refs_raw = fields.next().unwrap_or("").trim();
-        let subject = fields.next().unwrap_or("").trim().to_string();
+        let short_hash = parts.get(1).copied().unwrap_or("").trim().to_string();
+        let parents_raw = parts.get(2).copied().unwrap_or("").trim();
+        let author_name = parts.get(3).copied().unwrap_or("").trim().to_string();
+        let author_email = parts.get(4).copied().unwrap_or("").trim().to_string();
+        let authored_at = parts.get(5).copied().unwrap_or("").trim().to_string();
+        let (committed_at, refs_raw, subject) = if parts.len() >= 9 {
+            (
+                Some(parts[6].trim().to_string()).filter(|s| !s.is_empty()),
+                parts[7].trim(),
+                parts[8..].join("\x1f").trim().to_string(),
+            )
+        } else {
+            (
+                None,
+                parts.get(6).copied().unwrap_or("").trim(),
+                parts.get(7).copied().unwrap_or("").trim().to_string(),
+            )
+        };
 
         let parent_hashes: Vec<String> = parents_raw
             .split_whitespace()
@@ -370,7 +431,19 @@ pub fn parse_commit_log_z(bytes: &[u8]) -> Vec<CommitSummary> {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .collect();
-        let is_stash = refs.iter().any(|r| r.contains("refs/stash") || r == "stash");
+        let stash_ref = refs.iter().find_map(|r| {
+            if r == "refs/stash" || r == "stash" {
+                Some("stash@{0}".to_string())
+            } else if r.starts_with("stash@{") {
+                Some(r.clone())
+            } else {
+                None
+            }
+        });
+        let is_stash = stash_ref.is_some()
+            || refs
+                .iter()
+                .any(|r| r.contains("refs/stash") || r == "stash");
 
         out.push(CommitSummary {
             hash: hash.to_string(),
@@ -383,9 +456,11 @@ pub fn parse_commit_log_z(bytes: &[u8]) -> Vec<CommitSummary> {
             author_name,
             author_email,
             authored_at,
+            committed_at,
             parent_hashes,
             refs,
             is_stash,
+            stash_ref,
         });
     }
     out
@@ -427,11 +502,13 @@ pub fn parse_for_each_ref_branches(
             ahead,
             behind,
             subject: subject.to_string(),
+            full_name: (!full_ref.is_empty()).then(|| full_ref.to_string()),
             checked_out_worktree_path: if !is_remote {
                 worktree_branches.get(short_name).cloned()
             } else {
                 None
             },
+            ..Default::default()
         });
     }
     branches
@@ -472,6 +549,7 @@ pub fn parse_stash_list_z(bytes: &[u8]) -> Vec<StashEntry> {
             hash,
             subject,
             authored_at,
+            ..Default::default()
         });
     }
     out
@@ -554,7 +632,9 @@ pub fn parse_commit_detail(meta_bytes: &[u8], numstat_bytes: &[u8]) -> Option<Co
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .collect(),
+            committed_at: Some(committed_at.clone()),
             is_stash: false,
+            ..Default::default()
         },
         committer_name,
         committer_email,
@@ -631,7 +711,10 @@ mod tests {
         assert!(!entries[0].is_detached);
         assert!(entries[1].is_detached);
         assert!(entries[1].is_locked);
-        assert_eq!(entries[1].lock_reason.as_deref(), Some("review in progress"));
+        assert_eq!(
+            entries[1].lock_reason.as_deref(),
+            Some("review in progress")
+        );
         assert!(entries[2].is_prunable);
         assert!(entries[2].prune_reason.is_some());
     }
@@ -650,8 +733,11 @@ mod tests {
         .expect("write .git file");
         std::fs::write(git_dir.join("rebase-merge/msgnum"), "2\n").expect("msgnum");
         std::fs::write(git_dir.join("rebase-merge/end"), "5\n").expect("end");
-        std::fs::write(git_dir.join("rebase-merge/head-name"), "refs/heads/feat/x\n")
-            .expect("head-name");
+        std::fs::write(
+            git_dir.join("rebase-merge/head-name"),
+            "refs/heads/feat/x\n",
+        )
+        .expect("head-name");
 
         let resolved = resolve_git_dir(&wt_dir).expect("resolve linked gitdir");
         assert_eq!(resolved, git_dir);
@@ -685,7 +771,8 @@ pub fn parse_diff_numstat_z(
             continue;
         }
         let mut parts = entry.splitn(3, '\t');
-        let (Some(a_raw), Some(d_raw), Some(p_raw)) = (parts.next(), parts.next(), parts.next()) else {
+        let (Some(a_raw), Some(d_raw), Some(p_raw)) = (parts.next(), parts.next(), parts.next())
+        else {
             i += 1;
             continue;
         };

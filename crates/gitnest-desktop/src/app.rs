@@ -1,35 +1,40 @@
+use crate::about_dialog::{UpdateManifest, build_initial_update_state};
+use crate::branches_view::BranchesUiState;
 use crate::debug_bridge::DebugBridgeHandle;
-use crate::global_search::{GlobalSearchPanel, build_global_search_items};
-use crate::theme::{apply_app_theme_with_colors, toggle_polarity};
-use crate::ui_primitives::{
-    CONTROL_H_REGULAR, configure_container_dialog, configure_info_dialog, flat_bordered_button,
-    style_rect_button,
+use crate::global_search::{GLOBAL_SEARCH_PLACEHOLDER, GlobalSearchUiState};
+use crate::operations_view::OperationsUiState;
+use crate::settings_view::SettingsUiState;
+use crate::sidebar::SidebarUiState;
+use crate::theme::{
+    GitNestPalette, apply_app_theme_with_colors, is_light_color_hex, resolve_effective_is_light,
 };
+use crate::ui_primitives::render_page_loading_skeleton;
+use crate::workspace_view::WorkspaceViewUiState;
+use crate::worktrees_view::WorktreeUiState;
+use crate::{SystemShellBridge, SystemShellEvent};
 use gitnest_core::{
-    BranchInfo, CommandPreflight, CommitDetail, CommitGraphRow, DiffDisplayPreference,
-    DiffFileView, ExternalTerminalKind, ExternalToolKind, GitNestCommand, LastContentView,
-    RepositoryFileBrowsingPreference, RepositoryTabPreference, RepositoryTarget,
-    StagingSection, StashAction, StashEntry, ThemePolarity, WarningSeverity,
-    WindowBounds as PersistedWindowBounds, WindowState, WorkspaceFacetFilter,
-    WorkspaceTabPreference, apply_tapd_keyword_to_commit_message,
+    AppCloseBehavior, AppSettings, ApplicationUpdateState, BranchInfo, CommitDetail,
+    CommitFileStat, CommitGraphRow, DiffDisplayPreference, DiffMediaPreview, ExternalTerminalKind,
+    ExternalToolKind, LastContentView, RepositoryTabPreference, RepositoryTarget, StagingSection,
+    StashEntry, ThemePolarity, WindowBounds as PersistedWindowBounds, WindowState,
+    WorkspaceFacetFilter, WorkspaceTabPreference,
 };
-use gitnest_runtime::{DiscoveredExternalTool, ExternalToolLauncher, RuntimeSnapshot, WorkspaceRuntime};
+use gitnest_runtime::{
+    DiscoveredExternalTool, ExternalToolLauncher, GitEnvironmentDetails, RuntimeSnapshot,
+    WorkspaceRuntime,
+};
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    WindowExt as _,
-    button::{Button, ButtonVariant, ButtonVariants as _},
-    dialog::{DialogEntrance, DialogFooter},
-    diff::{DiffEvent, DiffFile, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState},
-    input::{Input, InputEvent, InputState, TextareaState},
-    notification::NotificationType,
-    scroll::ScrollableElement as _,
-    tag::Tag,
+    ActiveTheme as _, WindowExt as _,
+    diff::{DiffEvent, DiffFile, DiffMode, DiffSide, DiffState},
+    input::{InputEvent, InputState, TextareaState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub const APP_UI_VERSION: &str = "0.0.3";
 
 #[derive(Debug, Clone, Default)]
 pub struct CommitDraftState {
@@ -106,6 +111,59 @@ impl RepoWorkbenchTab {
     }
 }
 
+/// 1:1 对应旧版 `navigation.ts::repositoryTabForTargetSwitch`
+pub fn repository_tab_for_target_switch(current: Option<RepoWorkbenchTab>) -> RepoWorkbenchTab {
+    current.unwrap_or(RepoWorkbenchTab::Overview)
+}
+
+/// 1:1 对应旧版 `navigation.ts::shouldOpenGlobalSearch`
+pub fn should_open_global_search(
+    key: &str,
+    ctrl_or_meta: bool,
+    alt_key: bool,
+    modal_open: bool,
+    default_prevented: bool,
+    is_composing: bool,
+) -> bool {
+    !modal_open
+        && !default_prevented
+        && !is_composing
+        && !alt_key
+        && ctrl_or_meta
+        && key.eq_ignore_ascii_case("k")
+}
+
+/// 1:1 对应旧版 `settingsRuntime.ts::resolveStartupNavigation`
+pub fn resolve_startup_navigation(
+    settings: &AppSettings,
+    has_selected_target: bool,
+) -> (ActiveMainSurface, WorkspaceTabPreference, RepoWorkbenchTab) {
+    if !settings.general.restore_last_view {
+        return (
+            ActiveMainSurface::WorkspaceMatrix,
+            WorkspaceTabPreference::Overview,
+            RepoWorkbenchTab::Overview,
+        );
+    }
+    let repo_tab = RepoWorkbenchTab::from_preference(settings.navigation.repository_tab);
+    if settings.navigation.last_content_view == LastContentView::Repository && !has_selected_target
+    {
+        return (
+            ActiveMainSurface::WorkspaceMatrix,
+            WorkspaceTabPreference::Overview,
+            repo_tab,
+        );
+    }
+    let surface = if settings.navigation.last_content_view == LastContentView::Repository
+        && has_selected_target
+    {
+        ActiveMainSurface::RepositoryWorkbench
+    } else {
+        ActiveMainSurface::WorkspaceMatrix
+    };
+    (surface, settings.navigation.workspace_tab, repo_tab)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectedChangeEntry {
     pub path: String,
@@ -113,8 +171,26 @@ pub struct SelectedChangeEntry {
 }
 
 pub struct GitNestApp {
+    pub root_focus: FocusHandle,
+    pub main_window_handle: AnyWindowHandle,
     pub runtime: Arc<WorkspaceRuntime>,
     pub runtime_snap: RuntimeSnapshot,
+    pub runtime_ready: bool,
+    pub workspace_restored: bool,
+    pub workspace_busy_op: Option<&'static str>,
+    pub header_refreshing: bool,
+    pub command_active_kind: Option<&'static str>,
+    pub preferred_open_in_tool: Option<ExternalToolKind>,
+    pub active_external_tool: Option<ExternalToolKind>,
+    pub overview_dir_opening: bool,
+    pub inspector_commit_notice: Option<(String, String)>,
+    pub git_env_details: GitEnvironmentDetails,
+    pub branches_loading: bool,
+    pub branches_has_loaded: bool,
+    pub branches_error: Option<String>,
+    pub global_search_open: bool,
+    pub terminal_detecting: bool,
+    pub terminal_launching: bool,
     pub surface: ActiveMainSurface,
     pub workspace_tab: WorkspaceTabPreference,
     pub repo_tab: RepoWorkbenchTab,
@@ -126,7 +202,13 @@ pub struct GitNestApp {
     pub inspector_commit_view: CommitInspectorView,
     pub facet_filter: WorkspaceFacetFilter,
     pub matrix_selected_keys: HashSet<String>,
-    pub worktree_selected_ids: HashSet<String>,
+    pub wt_ui: WorktreeUiState,
+    pub br_ui: BranchesUiState,
+    pub sb_ui: SidebarUiState,
+    pub ws_ui: WorkspaceViewUiState,
+    pub settings_ui: SettingsUiState,
+    pub ops_ui: OperationsUiState,
+    pub gs_ui: GlobalSearchUiState,
     pub tree_collapsed_dirs: HashSet<String>,
     pub last_synced_ws_id: String,
     pub discovered_tools: Vec<DiscoveredExternalTool>,
@@ -145,6 +227,12 @@ pub struct GitNestApp {
     pub ai_generating: bool,
 
     pub selected_change: Option<SelectedChangeEntry>,
+    pub selected_media_preview: Option<DiffMediaPreview>,
+    pub diff_loading: bool,
+    pub diff_change_removed: bool,
+    pub diff_load_error: Option<String>,
+    pub diff_path_copied: bool,
+    pub diff_search_queries: HashMap<String, String>,
     pub diff_state: Entity<DiffState>,
     pub standalone_diff_state: Entity<DiffState>,
     pub last_diff_patch: Option<(bool, String, String)>,
@@ -156,25 +244,43 @@ pub struct GitNestApp {
 
     pub history_all_branches: bool,
     pub history_ref_filter: Option<String>,
+    pub history_selected_refs: Vec<String>,
+    pub history_ref_picker_open: bool,
+    pub history_ref_remote_tab: bool,
+    pub history_show_merged_remote: bool,
+    pub history_ref_search_input: Entity<InputState>,
     pub history_limit: usize,
     pub history_has_more: bool,
     pub history_detail_open: bool,
     pub history_filter_open: bool,
     pub history_keyword_input: Entity<InputState>,
     pub history_author_input: Entity<InputState>,
+    pub history_since_input: Entity<InputState>,
+    pub history_until_input: Entity<InputState>,
     pub history_path_input: Entity<InputState>,
     pub history_loading: bool,
+    pub history_loading_more: bool,
+    pub history_loaded_targets: HashSet<String>,
+    pub history_error: Option<String>,
+    pub history_load_more_error: Option<String>,
+    pub history_scroll_handle: UniformListScrollHandle,
     pub history_rows: Vec<CommitGraphRow>,
     pub selected_commit_hash: Option<String>,
     pub selected_commit_detail: Option<CommitDetail>,
     pub history_diff_state: Entity<DiffState>,
     pub commit_drawer_file: Option<(String, String)>,
     pub commit_drawer_last_patch: Option<(String, String)>,
+    pub commit_drawer_loading: bool,
+    pub commit_drawer_error: Option<String>,
+    pub commit_drawer_media: Option<DiffMediaPreview>,
+    pub commit_drawer_wrap: bool,
     pub commit_drawer_diff_state: Entity<DiffState>,
 
     pub branches: Vec<BranchInfo>,
     pub stashes: Vec<StashEntry>,
     pub selected_stash_ref: Option<String>,
+    pub stash_files: Vec<CommitFileStat>,
+    pub stash_file_filter_input: Entity<InputState>,
     pub stash_diff_state: Entity<DiffState>,
 
     pub settings_ai_url_input: Entity<InputState>,
@@ -192,15 +298,24 @@ pub struct GitNestApp {
     pub dialog_secondary_input: Entity<InputState>,
     pub quick_jump_input: Entity<InputState>,
 
+    pub update_state: ApplicationUpdateState,
+    pub latest_update_manifest: Option<UpdateManifest>,
+    pub standalone_diff_windows: HashMap<String, AnyWindowHandle>,
+    pub pending_standalone_diff_keys: HashSet<String>,
+    pub hidden_to_tray: bool,
+    pub quitting: bool,
+    pub system_shell: Option<Arc<SystemShellBridge>>,
+
     pub debug_bridge: Option<Arc<DebugBridgeHandle>>,
+    pub(crate) _shell_task: Option<Task<()>>,
     pub(crate) _debug_task: Option<Task<()>>,
-    _watcher_task: Option<Task<()>>,
-    _active_query_task: Option<Task<()>>,
-    _history_query_task: Option<Task<()>>,
-    _commit_detail_task: Option<Task<()>>,
+    pub(crate) _watcher_task: Option<Task<()>>,
+    pub(crate) _active_query_task: Option<Task<()>>,
+    pub(crate) _history_query_task: Option<Task<()>>,
+    pub(crate) _commit_detail_task: Option<Task<()>>,
     pub _commit_drawer_task: Option<Task<()>>,
-    _stash_diff_task: Option<Task<()>>,
-    _subs: Vec<Subscription>,
+    pub(crate) _stash_diff_task: Option<Task<()>>,
+    pub(crate) _subs: Vec<Subscription>,
 }
 
 impl GitNestApp {
@@ -209,6 +324,8 @@ impl GitNestApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let root_focus = cx.focus_handle();
+        let main_window_handle = window.window_handle();
         let runtime_snap = runtime.snapshot();
         apply_app_theme_with_colors(
             runtime_snap.settings.appearance.theme,
@@ -226,7 +343,7 @@ impl GitNestApp {
         let initial_ctx = Some(runtime_snap.settings.diff.context_lines);
 
         let sidebar_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("筛选仓库..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("筛选仓库…"));
         let inspector_ws_name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Workspace 显示名称")
@@ -236,186 +353,114 @@ impl GitNestApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("筛选文件或 Diff…"));
         let changes_diff_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("在当前 Diff 中搜索"));
-        let settings_ui_color_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("跟随当前主题 (#2ec4b6)")
-                .default_value(runtime_snap.settings.appearance.ui_color.clone().unwrap_or_default())
-        });
-        let settings_bg_color_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("跟随当前主题 (#111924)")
-                .default_value(
-                    runtime_snap
-                        .settings
-                        .appearance
-                        .background_color
-                        .clone()
-                        .unwrap_or_default(),
-                )
-        });
+        let (settings_ui_color_input, settings_bg_color_input) =
+            Self::build_color_inputs(&runtime_snap, window, cx);
         let commit_subject_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入提交信息"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入提交信息…"));
         let commit_body_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(3)
-                .placeholder("补充详细变更说明（可选）")
+                .placeholder("输入提交信息…")
         });
-
+        let stash_file_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("筛选文件"));
+        let history_ref_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索本地或远程分支"));
         let history_keyword_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索提交说明、作者或邮箱"));
         let history_author_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("作者姓名/邮箱"));
+        let history_since_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("起始日期 YYYY-MM-DD"));
+        let history_until_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("截止日期 YYYY-MM-DD"));
         let history_path_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("限定文件路径"));
 
-        let ai_cfg = &runtime_snap.settings.ai;
-        let existing_key = runtime
-            .storage()
-            .read_ai_api_key(&runtime_snap.settings)
-            .unwrap_or_default();
-        let settings_ai_url_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("https://api.example.com/v1")
-                .default_value(ai_cfg.api_url.clone())
-        });
-        let settings_ai_model_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("gpt-4.1-mini")
-                .default_value(ai_cfg.model.clone())
-        });
-        let settings_ai_key_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder(if ai_cfg.api_key_credential_ref.is_some() {
-                    "已保存"
-                } else {
-                    "输入 API Key"
-                })
-                .default_value(existing_key)
-        });
-        let settings_ai_prompt_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .rows(4)
-                .placeholder("系统提示词")
-        });
-        settings_ai_prompt_input.update(cx, |s, cx| {
-            s.set_value(ai_cfg.prompt.clone(), window, cx);
-        });
+        let (
+            settings_ai_url_input,
+            settings_ai_model_input,
+            settings_ai_key_input,
+            settings_ai_prompt_input,
+        ) = Self::build_ai_inputs(&runtime, &runtime_snap, window, cx);
 
         let dialog_primary_input = cx.new(|cx| InputState::new(window, cx));
         let dialog_secondary_input = cx.new(|cx| InputState::new(window, cx));
         let quick_jump_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入仓库名、分支或路径过滤..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder(GLOBAL_SEARCH_PLACEHOLDER));
 
-        // 对齐 repositoryDiffWorkspaceConfiguration：嵌入式变更与历史抽屉固定默认单栏 Unified (3 行上下文)，
-        // 独立 Diff 查看器 (standaloneDiffWorkspaceConfiguration) 跟随 settings.diff.layout 支持并排/统一双模式。
-        let diff_state = cx.new(|cx| {
-            DiffState::new(Vec::<DiffFile>::new(), cx)
-                .with_mode(DiffMode::Unified)
-                .with_context_lines(initial_ctx)
-        });
-        let standalone_diff_state = cx.new(|cx| {
-            DiffState::new(Vec::<DiffFile>::new(), cx)
-                .with_mode(initial_diff_mode)
-                .with_context_lines(initial_ctx)
-        });
-        let history_diff_state = cx.new(|cx| {
-            DiffState::new(Vec::<DiffFile>::new(), cx)
-                .with_mode(DiffMode::Unified)
-                .with_context_lines(Some(3))
-        });
-        let commit_drawer_diff_state = cx.new(|cx| {
-            DiffState::new(Vec::<DiffFile>::new(), cx)
-                .with_mode(DiffMode::Unified)
-                .with_context_lines(initial_ctx)
-        });
-        let stash_diff_state =
-            cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx).with_mode(DiffMode::Unified));
+        let (
+            diff_state,
+            standalone_diff_state,
+            history_diff_state,
+            commit_drawer_diff_state,
+            stash_diff_state,
+        ) = Self::build_diff_states(initial_diff_mode, initial_ctx, cx);
 
-        let mut subs = Vec::new();
-        subs.push(cx.observe_window_bounds(window, |this, window, _cx| {
-            let wb = window.window_bounds();
-            let (bounds, maximized) = match wb {
-                WindowBounds::Windowed(b) => (b, false),
-                WindowBounds::Maximized(b) => (b, true),
-                WindowBounds::Fullscreen(b) => (b, true),
-            };
-            let w = f32::from(bounds.size.width).round().max(0.0) as u32;
-            let h = f32::from(bounds.size.height).round().max(0.0) as u32;
-            let x = f32::from(bounds.origin.x).round() as i32;
-            let y = f32::from(bounds.origin.y).round() as i32;
-            if w >= 400 && h >= 300 {
-                let state = WindowState {
-                    schema_version: gitnest_core::WINDOW_STATE_SCHEMA_VERSION,
-                    bounds: PersistedWindowBounds {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                    },
-                    maximized,
-                    updated_at: chrono::Utc::now().to_rfc3339(),
-                };
-                let _ = this.runtime.storage().save_window_state(&state);
-            }
-        }));
-        subs.push(cx.subscribe_in(&changes_file_filter_input, window, |this, _, ev: &InputEvent, win, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.refresh_changed_diff_content_matches(win, cx);
-            }
-            cx.notify();
-        }));
-        subs.push(cx.subscribe(&changes_diff_filter_input, |this, _, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.recompute_diff_search_hits(cx);
-            }
-            cx.notify();
-        }));
-        subs.push(cx.subscribe(&sidebar_search_input, |_, _, _: &InputEvent, cx| {
-            cx.notify();
-        }));
-        subs.push(cx.subscribe(&inspector_ws_name_input, |_, _, _: &InputEvent, cx| {
-            cx.notify();
-        }));
-        subs.push(cx.subscribe(&commit_subject_input, |_, _, _: &InputEvent, cx| {
-            cx.notify();
-        }));
-        subs.push(cx.subscribe(&settings_ai_key_input, |this, _, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.settings_ai_key_dirty = true;
-                cx.notify();
-            }
-        }));
-        subs.push(cx.subscribe(&diff_state, |_, _, ev: &DiffEvent, cx| {
-            if matches!(ev, DiffEvent::ConflictResolved(_, _)) {
-                cx.notify();
-            }
-        }));
+        let mut subs = Self::build_initial_subscriptions(
+            window,
+            cx,
+            main_window_handle,
+            &changes_file_filter_input,
+            &changes_diff_filter_input,
+            &sidebar_search_input,
+            &inspector_ws_name_input,
+            &commit_subject_input,
+            &commit_body_input,
+            &stash_file_filter_input,
+            &settings_ai_key_input,
+            &diff_state,
+        );
+        let (wt_ui, wt_subs) = WorktreeUiState::new(window, cx);
+        subs.extend(wt_subs);
+        let (br_ui, br_subs) = BranchesUiState::new(window, cx);
+        subs.extend(br_subs);
+        let sb_ui = SidebarUiState::new(&runtime_snap.workspace.id);
+        let (ws_ui, ws_subs) = WorkspaceViewUiState::new(window, cx);
+        subs.extend(ws_subs);
+        let (settings_ui, settings_subs) = SettingsUiState::new(
+            &runtime,
+            &runtime_snap,
+            &settings_ai_url_input,
+            &settings_ai_model_input,
+            &settings_ai_key_input,
+            &settings_ai_prompt_input,
+            window,
+            cx,
+        );
+        subs.extend(settings_subs);
+        let (gs_ui, gs_subs) = GlobalSearchUiState::new(&quick_jump_input, window, cx);
+        subs.extend(gs_subs);
 
         let sidebar_collapsed = runtime_snap.settings.appearance.sidebar_collapsed;
-        let restore = runtime_snap.settings.general.restore_last_view;
-        let initial_ws_tab = if restore {
-            runtime_snap.settings.navigation.workspace_tab
-        } else {
-            WorkspaceTabPreference::Overview
-        };
-        let initial_tab = if restore {
-            RepoWorkbenchTab::from_preference(runtime_snap.settings.navigation.repository_tab)
-        } else {
-            RepoWorkbenchTab::Overview
-        };
-        let initial_surface = if restore
-            && runtime_snap.settings.navigation.last_content_view == LastContentView::Repository
-            && runtime_snap.workspace.default_target().is_some()
-        {
-            ActiveMainSurface::RepositoryWorkbench
-        } else {
-            ActiveMainSurface::WorkspaceMatrix
-        };
+        let has_selected_target = runtime_snap.workspace.default_target().is_some();
+        let (initial_surface, initial_ws_tab, initial_tab) =
+            resolve_startup_navigation(&runtime_snap.settings, has_selected_target);
+        let needs_initial_scan = !runtime_snap.workspace.roots().is_empty()
+            && runtime_snap.workspace.worktrees.is_empty();
         let last_synced_ws_id = runtime_snap.workspace.id.clone();
+        let update_state =
+            build_initial_update_state(APP_UI_VERSION, &runtime.storage().registry().update_state);
+        runtime.set_auto_fetch_foreground(true);
+
         let mut app = Self {
+            root_focus: root_focus.clone(),
+            main_window_handle,
             runtime,
             runtime_snap,
+            runtime_ready: true,
+            workspace_restored: !needs_initial_scan,
+            workspace_busy_op: needs_initial_scan.then_some("scanning"),
+            header_refreshing: false,
+            command_active_kind: None,
+            preferred_open_in_tool: None,
+            active_external_tool: None,
+            overview_dir_opening: false,
+            inspector_commit_notice: None,
+            git_env_details: GitEnvironmentDetails::default(),
+            global_search_open: false,
+            terminal_detecting: false,
+            terminal_launching: false,
             surface: initial_surface,
             workspace_tab: initial_ws_tab,
             repo_tab: initial_tab,
@@ -427,7 +472,13 @@ impl GitNestApp {
             inspector_commit_view: CommitInspectorView::Details,
             facet_filter: WorkspaceFacetFilter::All,
             matrix_selected_keys: HashSet::new(),
-            worktree_selected_ids: HashSet::new(),
+            wt_ui,
+            br_ui,
+            sb_ui,
+            ws_ui,
+            settings_ui,
+            ops_ui: OperationsUiState::new(),
+            gs_ui,
             tree_collapsed_dirs: HashSet::new(),
             last_synced_ws_id,
             discovered_tools,
@@ -444,6 +495,12 @@ impl GitNestApp {
             commit_busy: false,
             ai_generating: false,
             selected_change: None,
+            selected_media_preview: None,
+            diff_loading: false,
+            diff_change_removed: false,
+            diff_load_error: None,
+            diff_path_copied: false,
+            diff_search_queries: HashMap::new(),
             diff_state,
             standalone_diff_state,
             last_diff_patch: None,
@@ -452,26 +509,47 @@ impl GitNestApp {
             diff_search_active_ix: 0,
             diff_collapsed_sections: HashSet::new(),
             file_content_matches: HashMap::new(),
-            history_all_branches: true,
+            history_all_branches: false,
             history_ref_filter: None,
-            history_limit: 200,
+            history_selected_refs: Vec::new(),
+            history_ref_picker_open: false,
+            history_ref_remote_tab: false,
+            history_show_merged_remote: false,
+            history_ref_search_input,
+            history_limit: 300,
             history_has_more: false,
             history_detail_open: false,
             history_filter_open: false,
             history_keyword_input,
             history_author_input,
+            history_since_input,
+            history_until_input,
             history_path_input,
             history_loading: false,
+            history_loading_more: false,
+            history_loaded_targets: HashSet::new(),
+            history_error: None,
+            history_load_more_error: None,
+            history_scroll_handle: UniformListScrollHandle::new(),
             history_rows: Vec::new(),
             selected_commit_hash: None,
             selected_commit_detail: None,
             history_diff_state,
             commit_drawer_file: None,
             commit_drawer_last_patch: None,
+            commit_drawer_loading: false,
+            commit_drawer_error: None,
+            commit_drawer_media: None,
+            commit_drawer_wrap: false,
             commit_drawer_diff_state,
             branches: Vec::new(),
+            branches_loading: false,
+            branches_has_loaded: false,
+            branches_error: None,
             stashes: Vec::new(),
             selected_stash_ref: None,
+            stash_files: Vec::new(),
+            stash_file_filter_input,
             stash_diff_state,
             settings_ai_url_input,
             settings_ai_model_input,
@@ -486,7 +564,15 @@ impl GitNestApp {
             dialog_primary_input,
             dialog_secondary_input,
             quick_jump_input,
+            update_state,
+            latest_update_manifest: None,
+            standalone_diff_windows: HashMap::new(),
+            pending_standalone_diff_keys: HashSet::new(),
+            hidden_to_tray: false,
+            quitting: false,
+            system_shell: None,
             debug_bridge: None,
+            _shell_task: None,
             _debug_task: None,
             _watcher_task: None,
             _active_query_task: None,
@@ -497,9 +583,515 @@ impl GitNestApp {
             _subs: subs,
         };
 
+        Self::register_main_window_close_hook(window, cx);
+        window.focus(&root_focus, cx);
         app.start_runtime_subscription(window, cx);
         app.trigger_initial_scan_and_refresh(window, cx);
+        app.maybe_trigger_startup_update_check(window, cx);
         app
+    }
+
+    fn register_main_window_close_hook(window: &mut Window, cx: &mut Context<Self>) {
+        let ent_close = cx.entity().clone();
+        window.on_window_should_close(cx, move |win, cx| {
+            let mut allow_close = true;
+            let _ = ent_close.update(cx, |this, cx| {
+                this.persist_current_window_bounds(win);
+                if !this.quitting
+                    && this.system_shell.is_some()
+                    && this.runtime_snap.settings.general.close_behavior == AppCloseBehavior::Tray
+                {
+                    this.hide_main_window_to_tray(win, cx);
+                    allow_close = false;
+                } else {
+                    this.quitting = true;
+                    this.close_all_standalone_diff_windows(cx);
+                    if let Some(shell) = &this.system_shell {
+                        shell.shutdown();
+                    }
+                    allow_close = true;
+                }
+            });
+            allow_close
+        });
+    }
+
+    fn build_ai_inputs(
+        runtime: &WorkspaceRuntime,
+        runtime_snap: &RuntimeSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        Entity<InputState>,
+        Entity<InputState>,
+        Entity<InputState>,
+        Entity<TextareaState>,
+    ) {
+        let _ = runtime;
+        let ai_cfg = &runtime_snap.settings.ai;
+        let url_ph = ["https", "://", "api", ".", "example", ".", "com", "/v1"].concat();
+        let url_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(url_ph)
+                .default_value(ai_cfg.api_url.clone())
+        });
+        let model_in = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("gpt-4.1-mini")
+                .default_value(ai_cfg.model.clone())
+        });
+        let key_in = cx.new(|cx| {
+            InputState::new(window, cx).masked(true).placeholder(
+                if ai_cfg.api_key_credential_ref.is_some() {
+                    "已保存"
+                } else {
+                    "输入 API Key"
+                },
+            )
+        });
+        let prompt_in = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(7)
+                .placeholder("告诉 AI 如何根据变更生成提交信息。")
+        });
+        prompt_in.update(cx, |s, cx| {
+            s.set_value(ai_cfg.prompt.clone(), window, cx);
+        });
+        (url_in, model_in, key_in, prompt_in)
+    }
+
+    fn build_color_inputs(
+        runtime_snap: &RuntimeSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<InputState>, Entity<InputState>) {
+        let ui = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("跟随当前主题 (#2ec4b6)")
+                .default_value(
+                    runtime_snap
+                        .settings
+                        .appearance
+                        .ui_color
+                        .clone()
+                        .unwrap_or_default(),
+                )
+        });
+        let bg = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("跟随当前主题 (#111924)")
+                .default_value(
+                    runtime_snap
+                        .settings
+                        .appearance
+                        .background_color
+                        .clone()
+                        .unwrap_or_default(),
+                )
+        });
+        (ui, bg)
+    }
+
+    fn build_diff_states(
+        initial_diff_mode: DiffMode,
+        initial_ctx: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> (
+        Entity<DiffState>,
+        Entity<DiffState>,
+        Entity<DiffState>,
+        Entity<DiffState>,
+        Entity<DiffState>,
+    ) {
+        let d1 = cx.new(|cx| {
+            DiffState::new(Vec::<DiffFile>::new(), cx)
+                .with_mode(DiffMode::Unified)
+                .with_context_lines(initial_ctx)
+        });
+        let d2 = cx.new(|cx| {
+            DiffState::new(Vec::<DiffFile>::new(), cx)
+                .with_mode(initial_diff_mode)
+                .with_context_lines(initial_ctx)
+        });
+        let d3 = cx.new(|cx| {
+            DiffState::new(Vec::<DiffFile>::new(), cx)
+                .with_mode(DiffMode::Unified)
+                .with_context_lines(Some(3))
+        });
+        let d4 = cx.new(|cx| {
+            DiffState::new(Vec::<DiffFile>::new(), cx)
+                .with_mode(DiffMode::Unified)
+                .with_context_lines(initial_ctx)
+        });
+        let d5 =
+            cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx).with_mode(DiffMode::Unified));
+        (d1, d2, d3, d4, d5)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_initial_subscriptions(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        main_window_handle: AnyWindowHandle,
+        changes_file_filter_input: &Entity<InputState>,
+        changes_diff_filter_input: &Entity<InputState>,
+        sidebar_search_input: &Entity<InputState>,
+        inspector_ws_name_input: &Entity<InputState>,
+        commit_subject_input: &Entity<InputState>,
+        commit_body_input: &Entity<TextareaState>,
+        stash_file_filter_input: &Entity<InputState>,
+        settings_ai_key_input: &Entity<InputState>,
+        diff_state: &Entity<DiffState>,
+    ) -> Vec<Subscription> {
+        let diff_input_for_keys = changes_diff_filter_input.clone();
+        let mut subs = Vec::new();
+        subs.push(cx.on_focus_lost(window, |this, window, cx| {
+            if !window.has_active_dialog(cx) && !window.has_active_sheet(cx) {
+                if this.global_search_open {
+                    this.quick_jump_input
+                        .update(cx, |s, cx| s.focus(window, cx));
+                } else {
+                    window.focus(&this.root_focus, cx);
+                }
+            }
+        }));
+        subs.push(cx.observe_keystrokes(move |this, ev, window, cx| {
+            if window.window_handle() != main_window_handle {
+                return;
+            }
+            let native_modal = window.has_active_dialog(cx) || window.has_active_sheet(cx);
+            let modal_open = native_modal || this.global_search_open;
+            let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
+            let alt = ev.keystroke.modifiers.alt;
+            let shift = ev.keystroke.modifiers.shift;
+            let key = ev.keystroke.key.as_str();
+            if should_open_global_search(key, ctrl, alt, modal_open, false, false) {
+                this.open_global_search(window, cx);
+                return;
+            }
+            if this.global_search_open && !native_modal {
+                if key.eq_ignore_ascii_case("escape") {
+                    this.close_global_search(window, cx);
+                } else if key.eq_ignore_ascii_case("down") || key.eq_ignore_ascii_case("arrowdown")
+                {
+                    this.step_global_search_selection(1, window, cx);
+                } else if key.eq_ignore_ascii_case("up") || key.eq_ignore_ascii_case("arrowup") {
+                    this.step_global_search_selection(-1, window, cx);
+                }
+                return;
+            }
+            if modal_open {
+                return;
+            }
+            if ctrl
+                && !alt
+                && key.eq_ignore_ascii_case("f")
+                && this.surface == ActiveMainSurface::RepositoryWorkbench
+                && matches!(
+                    this.repo_tab,
+                    RepoWorkbenchTab::Changes | RepoWorkbenchTab::History
+                )
+            {
+                this.open_diff_search(window, cx);
+            } else if key.eq_ignore_ascii_case("f3") && this.diff_search_open {
+                this.move_diff_search_hit(if shift { -1 } else { 1 }, cx);
+            } else if key.eq_ignore_ascii_case("enter")
+                && this.diff_search_open
+                && diff_input_for_keys
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            {
+                this.move_diff_search_hit(if shift { -1 } else { 1 }, cx);
+            } else if key.eq_ignore_ascii_case("escape")
+                && (this.diff_search_open
+                    || this.history_ref_picker_open
+                    || this.history_filter_open
+                    || this.wt_ui.repo_filter_open
+                    || this.wt_ui.ws_filter_open
+                    || this.ws_ui.activity_filter_open
+                    || this.br_ui.renaming_branch.is_some()
+                    || !window.has_focused_input(cx))
+            {
+                this.handle_non_modal_escape(window, cx);
+            }
+        }));
+        subs.push(cx.observe_window_bounds(window, |this, window, _cx| {
+            this.persist_current_window_bounds(window);
+        }));
+        subs.push(cx.observe_window_activation(window, |this, window, _cx| {
+            let force_fg = std::env::var("GITNEST_FORCE_AUTO_FETCH_FOREGROUND")
+                .ok()
+                .is_some_and(|v| v.trim() == "1");
+            let fg = !this.hidden_to_tray && (window.is_window_active() || force_fg);
+            this.runtime.set_auto_fetch_foreground(fg);
+        }));
+        subs.push(cx.subscribe_in(
+            changes_file_filter_input,
+            window,
+            |this, _, ev: &InputEvent, win, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.refresh_changed_diff_content_matches(win, cx);
+                }
+                cx.notify();
+            },
+        ));
+        subs.push(
+            cx.subscribe(changes_diff_filter_input, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.recompute_diff_search_hits(cx);
+                }
+                cx.notify();
+            }),
+        );
+        subs.push(
+            cx.subscribe(sidebar_search_input, |_, _, _: &InputEvent, cx| {
+                cx.notify();
+            }),
+        );
+        subs.push(
+            cx.subscribe(inspector_ws_name_input, |_, _, _: &InputEvent, cx| {
+                cx.notify();
+            }),
+        );
+        subs.push(
+            cx.subscribe(commit_subject_input, |_, _, _: &InputEvent, cx| {
+                cx.notify();
+            }),
+        );
+        subs.push(cx.observe(commit_body_input, |this, _, cx| {
+            this.save_current_commit_draft(cx);
+            cx.notify();
+        }));
+        subs.push(
+            cx.subscribe(stash_file_filter_input, |_, _, _: &InputEvent, cx| {
+                cx.notify();
+            }),
+        );
+        let _ = settings_ai_key_input;
+        subs.push(cx.subscribe(diff_state, |_, _, ev: &DiffEvent, cx| {
+            if matches!(ev, DiffEvent::ConflictResolved(_, _)) {
+                cx.notify();
+            }
+        }));
+        subs
+    }
+
+    fn handle_non_modal_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.handle_branches_escape(window, cx) {
+            return;
+        }
+        if self.handle_worktree_escape(window, cx) {
+            return;
+        }
+        if self.handle_workspace_view_escape(window, cx) {
+            return;
+        }
+        if self.diff_search_open {
+            self.close_diff_search(window, cx);
+        } else if self.surface == ActiveMainSurface::RepositoryWorkbench
+            && self.repo_tab == RepoWorkbenchTab::History
+        {
+            if self.history_ref_picker_open {
+                self.history_ref_picker_open = false;
+                window.focus(&self.root_focus, cx);
+                cx.notify();
+            } else if self.history_filter_open {
+                self.history_filter_open = false;
+                window.focus(&self.root_focus, cx);
+                cx.notify();
+            } else if self.commit_drawer_file.is_some() {
+                self.commit_drawer_file = None;
+                cx.notify();
+            } else if self.history_detail_open && self.inspector_open {
+                self.history_detail_open = false;
+                self.inspector_open = false;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn app_version(&self) -> &'static str {
+        APP_UI_VERSION
+    }
+
+    pub fn persist_current_window_bounds(&self, window: &Window) {
+        let wb = window.window_bounds();
+        let (bounds, maximized) = match wb {
+            WindowBounds::Windowed(b) => (b, false),
+            WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
+        };
+        let w = f32::from(bounds.size.width).round().max(0.0) as u32;
+        let h = f32::from(bounds.size.height).round().max(0.0) as u32;
+        let x = f32::from(bounds.origin.x).round() as i32;
+        let y = f32::from(bounds.origin.y).round() as i32;
+        if w >= 400 && h >= 300 {
+            let state = WindowState {
+                schema_version: gitnest_core::WINDOW_STATE_SCHEMA_VERSION,
+                bounds: PersistedWindowBounds {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                },
+                maximized,
+                updated_at: chrono::Utc::now().to_rfc3339(),
+            };
+            let _ = self.runtime.storage().save_window_state(&state);
+        }
+    }
+
+    pub fn attach_system_shell_bridge(
+        &mut self,
+        bridge: Arc<SystemShellBridge>,
+        shell_rx: Option<tokio::sync::mpsc::UnboundedReceiver<SystemShellEvent>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.system_shell = Some(bridge);
+        let Some(mut rx) = shell_rx else {
+            return;
+        };
+        let rt = Arc::clone(&self.runtime);
+        self._shell_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let next = cx
+                    .background_spawn({
+                        let rt_wait = Arc::clone(&rt);
+                        async move {
+                            let ev = rt_wait.block_on(async { rx.recv().await });
+                            (ev, rx)
+                        }
+                    })
+                    .await;
+                rx = next.1;
+                let Some(ev) = next.0 else {
+                    break;
+                };
+                let res = this.update_in(cx, |app, win, cx| match ev {
+                    SystemShellEvent::RestoreAndFocusMainWindow => {
+                        app.restore_main_window_from_tray(win, cx);
+                    }
+                    SystemShellEvent::ForceQuitFromTray => {
+                        app.persist_current_window_bounds(win);
+                        app.request_force_quit(cx);
+                    }
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub fn hide_main_window_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hidden_to_tray = true;
+        self.runtime.set_auto_fetch_foreground(false);
+        if let Some(shell) = &self.system_shell {
+            shell.hide_main_window();
+        }
+        self.refresh_debug_snapshot(window, cx);
+        cx.notify();
+    }
+
+    pub fn restore_main_window_from_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hidden_to_tray = false;
+        if let Some(shell) = &self.system_shell {
+            shell.restore_and_focus_main_window();
+        }
+        window.activate_window();
+        self.runtime.set_auto_fetch_foreground(true);
+        self.refresh_debug_snapshot(window, cx);
+        cx.notify();
+    }
+
+    pub fn close_all_standalone_diff_windows(&mut self, cx: &mut App) {
+        let handles: Vec<AnyWindowHandle> = self
+            .standalone_diff_windows
+            .drain()
+            .map(|(_, h)| h)
+            .collect();
+        self.pending_standalone_diff_keys.clear();
+        for h in handles {
+            let _ = h.update(cx, |_, win, _| win.remove_window());
+        }
+    }
+
+    pub fn request_close_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.persist_current_window_bounds(window);
+        if !self.quitting
+            && self.system_shell.is_some()
+            && self.runtime_snap.settings.general.close_behavior == AppCloseBehavior::Tray
+        {
+            self.hide_main_window_to_tray(window, cx);
+        } else {
+            self.request_force_quit(cx);
+        }
+    }
+
+    pub fn request_force_quit(&mut self, cx: &mut Context<Self>) {
+        self.quitting = true;
+        self.runtime.set_auto_fetch_foreground(false);
+        self.close_all_standalone_diff_windows(cx);
+        if let Some(shell) = &self.system_shell {
+            shell.shutdown();
+        }
+        cx.quit();
+    }
+
+    pub fn open_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_quick_jump_dialog(window, cx);
+    }
+
+    pub fn open_version_dialog_from_titlebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.global_search_open {
+            self.close_global_search(window, cx);
+        }
+        self.open_version_about_dialog(window, cx);
+        cx.notify();
+    }
+
+    /// 1:1 对应旧版 `settingsRuntime.ts::resolveDefaultTerminalProfile`
+    pub fn resolve_default_terminal(&self) -> Option<ExternalToolKind> {
+        let terminals: Vec<ExternalToolKind> = self
+            .discovered_tools
+            .iter()
+            .map(|t| t.kind)
+            .filter(|k| k.is_terminal())
+            .collect();
+        if terminals.is_empty() {
+            return None;
+        }
+        if let Some(pref) = self.runtime_snap.settings.general.default_terminal_kind {
+            let matched = match pref {
+                ExternalTerminalKind::WindowsTerminal => terminals
+                    .iter()
+                    .copied()
+                    .find(|k| *k == ExternalToolKind::WindowsTerminal),
+                ExternalTerminalKind::PowerShell => terminals.iter().copied().find(|k| {
+                    matches!(
+                        k,
+                        ExternalToolKind::PowerShell7 | ExternalToolKind::PowerShell
+                    )
+                }),
+                ExternalTerminalKind::Cmd => terminals
+                    .iter()
+                    .copied()
+                    .find(|k| *k == ExternalToolKind::Cmd),
+                ExternalTerminalKind::GitBash => terminals
+                    .iter()
+                    .copied()
+                    .find(|k| *k == ExternalToolKind::GitBash),
+            };
+            if matched.is_some() {
+                return matched;
+            }
+        }
+        terminals.first().copied()
     }
 
     pub fn current_target(&self) -> Option<RepositoryTarget> {
@@ -507,26 +1099,82 @@ impl GitNestApp {
     }
 
     pub fn sync_from_runtime(&mut self, cx: &mut Context<Self>) {
-        self.runtime_snap = self.runtime.snapshot();
+        let next_snap = self.runtime.snapshot();
+        let ws_switched = next_snap.workspace.id != self.last_synced_ws_id;
+        self.runtime_snap = next_snap;
+        if ws_switched {
+            self.last_synced_ws_id = self.runtime_snap.workspace.id.clone();
+            self.selected_commit_hash = None;
+            self.selected_commit_detail = None;
+            self.commit_drawer_file = None;
+            self.history_detail_open = false;
+            self.inspector_open = false;
+            self.global_search_open = false;
+            let ws_id = self.last_synced_ws_id.clone();
+            self.gs_ui.reset_for_workspace(&ws_id);
+        }
+        if self.surface == ActiveMainSurface::RepositoryWorkbench && self.current_target().is_none()
+        {
+            self.surface = ActiveMainSurface::WorkspaceMatrix;
+        }
+        self.sync_operations_timer(cx);
         cx.notify();
     }
 
     fn start_runtime_subscription(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let mut rx = self.runtime.subscribe_changes();
-        let rt = Arc::clone(&self.runtime);
-        self._watcher_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let changed = cx
-                    .background_spawn({
-                        let mut rx_bg = rx.clone();
-                        let rt_bg = Arc::clone(&rt);
-                        async move { rt_bg.block_on(async move { rx_bg.changed().await.is_ok() }) }
-                    })
-                    .await;
-                if !changed {
-                    break;
+        struct WatchSlot {
+            dirty: bool,
+            closed: bool,
+            waker: Option<std::task::Waker>,
+        }
+        struct DropClose(Arc<std::sync::Mutex<WatchSlot>>);
+        impl Drop for DropClose {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.0.lock() {
+                    g.closed = true;
+                    g.waker = None;
                 }
-                let _ = *rx.borrow_and_update();
+            }
+        }
+
+        let slot = Arc::new(std::sync::Mutex::new(WatchSlot {
+            dirty: false,
+            closed: false,
+            waker: None,
+        }));
+        let slot_tx = Arc::clone(&slot);
+        self.runtime.spawn_change_listener(move || {
+            let Ok(mut g) = slot_tx.lock() else {
+                return false;
+            };
+            if g.closed {
+                return false;
+            }
+            g.dirty = true;
+            if let Some(w) = g.waker.take() {
+                w.wake();
+            }
+            true
+        });
+
+        self._watcher_task = Some(cx.spawn(async move |this, cx| {
+            let _guard = DropClose(Arc::clone(&slot));
+            loop {
+                std::future::poll_fn(|task_cx| {
+                    let Ok(mut g) = slot.lock() else {
+                        return std::task::Poll::Ready(false);
+                    };
+                    if g.closed {
+                        return std::task::Poll::Ready(false);
+                    }
+                    if g.dirty {
+                        g.dirty = false;
+                        return std::task::Poll::Ready(true);
+                    }
+                    g.waker = Some(task_cx.waker().clone());
+                    std::task::Poll::Pending
+                })
+                .await;
                 if this
                     .update(cx, |app, cx| {
                         app.sync_from_runtime(cx);
@@ -542,17 +1190,23 @@ impl GitNestApp {
     fn trigger_initial_scan_and_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rt = Arc::clone(&self.runtime);
         cx.spawn_in(window, async move |this, cx| {
-            cx.background_spawn(async move {
-                rt.block_on(async {
-                    let snap = rt.snapshot();
-                    if !snap.workspace.roots().is_empty() && snap.workspace.worktrees.is_empty() {
-                        let _ = rt.rescan_current_workspace().await;
-                    }
-                    let _ = rt.refresh_all_targets(true).await;
-                });
-            })
-            .await;
+            let env_details = cx
+                .background_spawn(async move {
+                    rt.block_on(async {
+                        let snap = rt.snapshot();
+                        if !snap.workspace.roots().is_empty() && snap.workspace.worktrees.is_empty()
+                        {
+                            let _ = rt.rescan_current_workspace().await;
+                        }
+                        let _ = rt.refresh_all_targets(true).await;
+                    });
+                    ExternalToolLauncher::probe_git_environment_details()
+                })
+                .await;
             let _ = this.update_in(cx, |app, window, cx| {
+                app.git_env_details = env_details;
+                app.workspace_restored = true;
+                app.workspace_busy_op = None;
                 app.sync_from_runtime(cx);
                 app.sync_inspector_ws_name(window, cx);
                 if app.surface == ActiveMainSurface::RepositoryWorkbench
@@ -576,68 +1230,30 @@ impl GitNestApp {
         .detach();
     }
 
-    pub fn trigger_manual_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_spawn(async move {
-                rt.block_on(async {
-                    let _ = rt.refresh_all_targets(false).await;
-                })
-            })
-            .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.sync_from_runtime(cx);
-                window.push_notification((NotificationType::Success, "已刷新全部仓库最新快照"), cx);
-            });
-        })
-        .detach();
-    }
-
+    /// 1:1 对应旧版 `App.tsx:301-317`：
+    /// 按 `effectiveTheme` 翻转主题极性；保留自定义 `ui_color`，仅在自定义 `background_color` 极性与目标主题冲突时清除它
     pub fn toggle_theme_polarity(&mut self, cx: &mut Context<Self>) {
         let mut next = self.runtime_snap.settings.clone();
-        next.appearance.theme = toggle_polarity(next.appearance.theme);
-        next.appearance.ui_color = None;
-        next.appearance.background_color = None;
-        apply_app_theme_with_colors(
+        let currently_light = resolve_effective_is_light(
             next.appearance.theme,
-            &next.appearance.theme_preset,
-            None,
-            None,
-            cx,
+            next.appearance.background_color.as_deref(),
         );
-        let _ = self.runtime.update_settings(next, None);
-        self.sync_from_runtime(cx);
-    }
-
-    pub fn apply_theme_preset(
-        &mut self,
-        mode: ThemePolarity,
-        name: &str,
-        accent_hex: &str,
-        bg_hex: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut next = self.runtime_snap.settings.clone();
-        next.appearance.theme = mode;
-        next.appearance.theme_preset = name.to_string();
-        next.appearance.ui_color = Some(accent_hex.to_string());
-        next.appearance.background_color = Some(bg_hex.to_string());
-        self.settings_ui_color_input
-            .update(cx, |s, cx| s.set_value(accent_hex, window, cx));
-        self.settings_bg_color_input
-            .update(cx, |s, cx| s.set_value(bg_hex, window, cx));
-        apply_app_theme_with_colors(mode, name, Some(accent_hex), Some(bg_hex), cx);
-        let _ = self.runtime.update_settings(next, None);
-        self.sync_from_runtime(cx);
-    }
-
-    pub fn apply_custom_theme_colors(&mut self, cx: &mut Context<Self>) {
-        let ui_val = self.settings_ui_color_input.read(cx).value().trim().to_string();
-        let bg_val = self.settings_bg_color_input.read(cx).value().trim().to_string();
-        let mut next = self.runtime_snap.settings.clone();
-        next.appearance.ui_color = (!ui_val.is_empty()).then_some(ui_val);
-        next.appearance.background_color = (!bg_val.is_empty()).then_some(bg_val);
+        let next_polarity = if currently_light {
+            ThemePolarity::Dark
+        } else {
+            ThemePolarity::Light
+        };
+        let next_is_light = next_polarity == ThemePolarity::Light;
+        let clear_conflicting_bg = next
+            .appearance
+            .background_color
+            .as_deref()
+            .and_then(is_light_color_hex)
+            .is_some_and(|bg_light| bg_light != next_is_light);
+        next.appearance.theme = next_polarity;
+        if clear_conflicting_bg {
+            next.appearance.background_color = None;
+        }
         apply_app_theme_with_colors(
             next.appearance.theme,
             &next.appearance.theme_preset,
@@ -649,339 +1265,11 @@ impl GitNestApp {
         self.sync_from_runtime(cx);
     }
 
-    pub fn reset_custom_theme_colors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut next = self.runtime_snap.settings.clone();
-        next.appearance.ui_color = None;
-        next.appearance.background_color = None;
-        self.settings_ui_color_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.settings_bg_color_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        apply_app_theme_with_colors(next.appearance.theme, &next.appearance.theme_preset, None, None, cx);
-        let _ = self.runtime.update_settings(next, None);
-        self.sync_from_runtime(cx);
-    }
-
-    pub fn toggle_ai_key_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_ai_key_visible = !self.settings_ai_key_visible;
-        let visible = self.settings_ai_key_visible;
-        self.settings_ai_key_input
-            .update(cx, |s, cx| s.set_masked(!visible, window, cx));
-        cx.notify();
-    }
-
-    pub fn test_ai_connection_async(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = self.settings_ai_url_input.read(cx).value().to_string();
-        let model = self.settings_ai_model_input.read(cx).value().to_string();
-        let key_override = self
-            .settings_ai_key_dirty
-            .then(|| self.settings_ai_key_input.read(cx).value().to_string());
-        self.ai_test_busy = true;
-        self.ai_test_result = None;
-        cx.notify();
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_spawn(async move {
-                    rt.block_on(async {
-                        rt.test_ai_connection(&url, &model, key_override.as_deref())
-                            .await
-                    })
-                })
-                .await;
-            let _ = this.update_in(cx, |app, _w, cx| {
-                app.ai_test_busy = false;
-                app.ai_test_result = Some(match res {
-                    Ok(msg) => (true, msg),
-                    Err(e) => (false, e.to_string()),
-                });
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn move_group_order(&mut self, group_id: String, delta: isize, cx: &mut Context<Self>) {
-        let _ = self.runtime.move_group(&group_id, delta);
-        self.sync_from_runtime(cx);
-    }
-
-    pub fn toggle_repo_file_view(&mut self, repo_id: &str, cx: &mut Context<Self>) {
-        let mut next = self.runtime_snap.settings.clone();
-        let cur = next
-            .repository_file_browsing
-            .get(repo_id)
-            .map(|p| p.file_view)
-            .unwrap_or(next.diff.file_view);
-        let new_view = if cur == DiffFileView::List {
-            DiffFileView::Tree
-        } else {
-            DiffFileView::List
-        };
-        next.diff.file_view = new_view;
-        let entry = next
-            .repository_file_browsing
-            .entry(repo_id.to_string())
-            .or_insert_with(|| RepositoryFileBrowsingPreference {
-                file_view: new_view,
-                tree_directories_collapsed: next.diff.tree_directories_collapsed,
-            });
-        entry.file_view = new_view;
-        let _ = self.runtime.update_settings(next, None);
-        self.sync_from_runtime(cx);
-    }
-
-    pub fn set_repo_tree_collapsed(
-        &mut self,
-        repo_id: &str,
-        collapsed: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.tree_collapsed_dirs.clear();
-        let mut next = self.runtime_snap.settings.clone();
-        next.diff.tree_directories_collapsed = collapsed;
-        let entry = next
-            .repository_file_browsing
-            .entry(repo_id.to_string())
-            .or_insert_with(|| RepositoryFileBrowsingPreference {
-                file_view: next.diff.file_view,
-                tree_directories_collapsed: collapsed,
-            });
-        entry.tree_directories_collapsed = collapsed;
-        let _ = self.runtime.update_settings(next, None);
-        self.sync_from_runtime(cx);
-    }
-
-    pub fn adjust_commit_panel_height(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let mut next = self.runtime_snap.settings.clone();
-        next.diff.commit_panel_height = (next.diff.commit_panel_height as i32 + delta)
-            .clamp(180, 420) as u32;
-        let _ = self.runtime.update_settings(next, None);
-        self.sync_from_runtime(cx);
-    }
-
-    pub fn stage_directory_files(
-        &mut self,
-        target: RepositoryTarget,
-        paths: Vec<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_spawn(async move { rt.block_on(async { rt.stage_files(&target, &paths).await }) })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.sync_from_runtime(cx);
-                if let Err(e) = res {
-                    window.push_notification((NotificationType::Error, e.to_string()), cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn unstage_directory_files(
-        &mut self,
-        target: RepositoryTarget,
-        paths: Vec<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_spawn(async move { rt.block_on(async { rt.unstage_files(&target, &paths).await }) })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.sync_from_runtime(cx);
-                if let Err(e) = res {
-                    window.push_notification((NotificationType::Error, e.to_string()), cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn save_current_commit_draft(&mut self, cx: &App) {
-        let Some(key) = self.active_draft_key.clone() else {
-            return;
-        };
-        self.commit_drafts.insert(
-            key,
-            CommitDraftState {
-                subject: self.commit_subject_input.read(cx).value().to_string(),
-                body: self.commit_body_input.read(cx).value().to_string(),
-                push_after_commit: self.push_after_commit,
-            },
-        );
-    }
-
-    fn restore_commit_draft_for(
-        &mut self,
-        target: &RepositoryTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let key = format!("{}:{}:{}", self.runtime_snap.workspace.id, target.repository_id, target.worktree_id);
-        let draft = self.commit_drafts.get(&key).cloned().unwrap_or_default();
-        self.active_draft_key = Some(key);
-        self.commit_subject_input
-            .update(cx, |s, cx| s.set_value(draft.subject, window, cx));
-        self.commit_body_input
-            .update(cx, |s, cx| s.set_value(draft.body, window, cx));
-        self.push_after_commit = draft.push_after_commit;
-    }
-
-    pub fn open_commit_in_remote_browser(
-        &mut self,
-        target: RepositoryTarget,
-        commit_hash: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |_this, cx| {
-            let res = cx
-                .background_spawn(async move {
-                    rt.block_on(async { rt.resolve_origin_commit_url(&target, &commit_hash).await })
-                })
-                .await;
-            let _ = _this.update_in(cx, |_app, window, cx| match res {
-                Ok(Some(url)) => {
-                    if let Err(e) = ExternalToolLauncher::open_url(&url) {
-                        window.push_notification((NotificationType::Error, e.to_string()), cx);
-                    }
-                }
-                Ok(None) => window.push_notification(
-                    (NotificationType::Warning, "未能解析当前仓库 origin 远程提交地址"),
-                    cx,
-                ),
-                Err(e) => window.push_notification((NotificationType::Error, e.to_string()), cx),
-            });
-        })
-        .detach();
-    }
-
-    pub fn open_rename_branch_dialog(
-        &mut self,
-        target: RepositoryTarget,
-        old_name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(old_name.clone()));
-        let ent = cx.entity().clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let inp = input.clone();
-            let e = ent.clone();
-            let t = target.clone();
-            let old = old_name.clone();
-            configure_container_dialog(dialog, 420.0)
-                .title(format!("重命名分支: {old_name}"))
-                .centered()
-                .child(Input::new(&inp).h(px(CONTROL_H_REGULAR)))
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            flat_bordered_button(
-                                "br-ren-cancel",
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                                cx,
-                            )
-                            .label("取消")
-                            .on_click(|_, w, cx| w.close_dialog(cx)),
-                        )
-                        .child(
-                            style_rect_button(
-                                Button::new("br-ren-ok").primary(),
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                            )
-                            .label("重命名")
-                            .on_click(move |_, w, cx| {
-                            let new_name = inp.read(cx).value().trim().to_string();
-                            if new_name.is_empty() || new_name == old {
-                                return;
-                            }
-                            w.close_dialog(cx);
-                            e.update(cx, |app, cx| {
-                                app.request_command_with_preflight(
-                                    GitNestCommand::RenameBranch {
-                                        target: t.clone(),
-                                        old_name: old.clone(),
-                                        new_name,
-                                    },
-                                    w,
-                                    cx,
-                                );
-                            });
-                        })),
-                )
-        });
-    }
-
-    pub fn open_set_upstream_dialog(
-        &mut self,
-        target: RepositoryTarget,
-        branch: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let default_up = format!("origin/{branch}");
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(default_up));
-        let ent = cx.entity().clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let inp = input.clone();
-            let e = ent.clone();
-            let t = target.clone();
-            let br = branch.clone();
-            configure_container_dialog(dialog, 420.0)
-                .title(format!("设置 {branch} 上游跟踪分支"))
-                .centered()
-                .child(Input::new(&inp).h(px(CONTROL_H_REGULAR)))
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            flat_bordered_button("up-cancel", CONTROL_H_REGULAR, false, 1200.0, cx)
-                                .label("取消")
-                                .on_click(|_, w, cx| w.close_dialog(cx)),
-                        )
-                        .child(
-                            style_rect_button(
-                                Button::new("up-ok").primary(),
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                            )
-                            .label("保存")
-                            .on_click(move |_, w, cx| {
-                            let upstream = inp.read(cx).value().trim().to_string();
-                            if upstream.is_empty() {
-                                return;
-                            }
-                            w.close_dialog(cx);
-                            e.update(cx, |app, cx| {
-                                app.request_command_with_preflight(
-                                    GitNestCommand::SetBranchUpstream {
-                                        target: t.clone(),
-                                        branch: br.clone(),
-                                        upstream,
-                                    },
-                                    w,
-                                    cx,
-                                );
-                            });
-                        })),
-                )
-        });
-    }
-
     pub fn toggle_sidebar_collapsed(&mut self, cx: &mut Context<Self>) {
+        if self.surface.is_full_page() {
+            return;
+        }
+        self.capture_sidebar_scroll_before_hide();
         self.sidebar_collapsed = !self.sidebar_collapsed;
         let mut next = self.runtime_snap.settings.clone();
         next.appearance.sidebar_collapsed = self.sidebar_collapsed;
@@ -989,33 +1277,14 @@ impl GitNestApp {
         self.sync_from_runtime(cx);
     }
 
-    pub fn toggle_diff_soft_wrap(&mut self, cx: &mut Context<Self>) {
-        let mut next = self.runtime_snap.settings.clone();
-        next.diff.wrap = !next.diff.wrap;
-        let _ = self.runtime.update_settings(next, None);
-        self.sync_from_runtime(cx);
-    }
-
-    pub fn set_diff_layout_preference(
-        &mut self,
-        layout: DiffDisplayPreference,
-        cx: &mut Context<Self>,
-    ) {
-        let mut next = self.runtime_snap.settings.clone();
-        next.diff.layout = layout;
-        let mode = match layout {
-            DiffDisplayPreference::Unified => DiffMode::Unified,
-            DiffDisplayPreference::Split => DiffMode::Split,
-        };
-        self.standalone_diff_state
-            .update(cx, |d, cx| d.set_mode(mode, cx));
-        let _ = self.runtime.update_settings(next, None);
-        self.sync_from_runtime(cx);
-    }
-
     pub fn set_main_surface(&mut self, surface: ActiveMainSurface, cx: &mut Context<Self>) {
         self.surface = surface;
+        if surface == ActiveMainSurface::WorkspaceMatrix {
+            self.workspace_tab = WorkspaceTabPreference::Overview;
+        }
         if surface != ActiveMainSurface::RepositoryWorkbench {
+            self.selected_commit_hash = None;
+            self.selected_commit_detail = None;
             self.commit_drawer_file = None;
             self.history_detail_open = false;
             self.diff_search_open = false;
@@ -1023,246 +1292,42 @@ impl GitNestApp {
         if surface.is_full_page() {
             self.inspector_open = false;
         }
-        let view_pref = match surface {
-            ActiveMainSurface::WorkspaceMatrix => Some(LastContentView::Workspace),
-            ActiveMainSurface::RepositoryWorkbench => Some(LastContentView::Repository),
-            ActiveMainSurface::Operations | ActiveMainSurface::Settings => None,
-        };
-        if let Some(pref) = view_pref
-            && self.runtime_snap.settings.navigation.last_content_view != pref
-        {
-            let mut next = self.runtime_snap.settings.clone();
-            next.navigation.last_content_view = pref;
-            let _ = self.runtime.update_settings(next, None);
-            self.runtime_snap = self.runtime.snapshot();
+        match surface {
+            ActiveMainSurface::WorkspaceMatrix => {
+                let mut next = self.runtime_snap.settings.clone();
+                next.navigation.last_content_view = LastContentView::Workspace;
+                next.navigation.workspace_tab = WorkspaceTabPreference::Overview;
+                let _ = self.runtime.update_settings(next, None);
+                self.runtime_snap = self.runtime.snapshot();
+            }
+            ActiveMainSurface::RepositoryWorkbench => {
+                if self.runtime_snap.settings.navigation.last_content_view
+                    != LastContentView::Repository
+                {
+                    let mut next = self.runtime_snap.settings.clone();
+                    next.navigation.last_content_view = LastContentView::Repository;
+                    let _ = self.runtime.update_settings(next, None);
+                    self.runtime_snap = self.runtime.snapshot();
+                }
+            }
+            ActiveMainSurface::Operations | ActiveMainSurface::Settings => {}
         }
         cx.notify();
     }
 
-    pub fn set_workspace_tab(
-        &mut self,
-        tab: WorkspaceTabPreference,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_workspace_tab(&mut self, tab: WorkspaceTabPreference, cx: &mut Context<Self>) {
         self.workspace_tab = tab;
-        if self.runtime_snap.settings.navigation.workspace_tab != tab {
+        self.surface = ActiveMainSurface::WorkspaceMatrix;
+        if self.runtime_snap.settings.navigation.workspace_tab != tab
+            || self.runtime_snap.settings.navigation.last_content_view != LastContentView::Workspace
+        {
             let mut next = self.runtime_snap.settings.clone();
+            next.navigation.last_content_view = LastContentView::Workspace;
             next.navigation.workspace_tab = tab;
             let _ = self.runtime.update_settings(next, None);
             self.runtime_snap = self.runtime.snapshot();
         }
         cx.notify();
-    }
-
-    pub fn toggle_inspector_open(&mut self, cx: &mut Context<Self>) {
-        self.inspector_open = !self.inspector_open;
-        self.commit_drawer_file = None;
-        if !self.inspector_open {
-            self.history_detail_open = false;
-        }
-        cx.notify();
-    }
-
-    pub fn navigate_to_settings_section(
-        &mut self,
-        section: SettingsSection,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings_section = section;
-        self.surface = ActiveMainSurface::Settings;
-        cx.notify();
-    }
-
-    pub fn toggle_group_collapsed(
-        &mut self,
-        group_id: String,
-        collapsed: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let _ = self.runtime.set_group_collapsed(&group_id, collapsed);
-        self.sync_from_runtime(cx);
-    }
-
-    pub fn toggle_all_groups_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
-        let _ = self.runtime.set_all_groups_collapsed(collapsed);
-        self.sync_from_runtime(cx);
-    }
-
-    pub fn open_rename_group_dialog(
-        &mut self,
-        group_id: String,
-        current_name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.dialog_primary_input
-            .update(cx, |s, cx| s.set_value(current_name, window, cx));
-        let input = self.dialog_primary_input.clone();
-        let entity = cx.entity().clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let inp = input.clone();
-            let ent = entity.clone();
-            let gid = group_id.clone();
-            configure_container_dialog(dialog, 400.0)
-                .title("重命名分组")
-                .centered()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .text_xs()
-                        .child("输入新的分组名称：")
-                        .child(Input::new(&inp).h(px(CONTROL_H_REGULAR))),
-                )
-                .footer(
-                    DialogFooter::new()
-                        .child(
-                            flat_bordered_button(
-                                "grp-ren-cancel",
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                                cx,
-                            )
-                            .label("取消")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            style_rect_button(
-                                Button::new("grp-ren-ok").primary(),
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                            )
-                            .label("保存")
-                            .on_click(
-                            move |_, window, cx| {
-                                let name = inp.read(cx).value().trim().to_string();
-                                if name.is_empty() {
-                                    return;
-                                }
-                                window.close_dialog(cx);
-                                ent.update(cx, |app, cx| {
-                                    match app.runtime.rename_group(&gid, &name) {
-                                        Ok(()) => {
-                                            app.sync_from_runtime(cx);
-                                            window.push_notification(
-                                                (NotificationType::Success, "已重命名分组"),
-                                                cx,
-                                            );
-                                        }
-                                        Err(e) => {
-                                            window.push_notification(
-                                                (NotificationType::Error, e.to_string()),
-                                                cx,
-                                            );
-                                        }
-                                    }
-                                });
-                            },
-                        )),
-                )
-        });
-    }
-
-    pub fn sync_inspector_ws_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.last_synced_ws_id != self.runtime_snap.workspace.id {
-            self.last_synced_ws_id = self.runtime_snap.workspace.id.clone();
-        }
-        let ws_name = self.runtime_snap.workspace.name.clone();
-        self.inspector_ws_name_input
-            .update(cx, |s, cx| s.set_value(ws_name, window, cx));
-    }
-
-    pub fn save_inspector_workspace_name(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let new_name = self.inspector_ws_name_input.read(cx).value().trim().to_string();
-        if new_name.is_empty() || new_name == self.runtime_snap.workspace.name {
-            return;
-        }
-        let ws_id = self.runtime_snap.workspace.id.clone();
-        match self.runtime.rename_workspace(&ws_id, &new_name) {
-            Ok(()) => {
-                self.sync_from_runtime(cx);
-                self.sync_inspector_ws_name(window, cx);
-                window.push_notification((NotificationType::Success, "已更新 Workspace 名称"), cx);
-            }
-            Err(err) => {
-                window.push_notification((NotificationType::Error, err.to_string()), cx);
-            }
-        }
-    }
-
-    pub fn save_settings_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut next = self.runtime_snap.settings.clone();
-        next.ai.api_url = self.settings_ai_url_input.read(cx).value().to_string();
-        next.ai.model = self.settings_ai_model_input.read(cx).value().to_string();
-        next.ai.prompt = self.settings_ai_prompt_input.read(cx).value().to_string();
-        let api_key_override = self
-            .settings_ai_key_dirty
-            .then(|| self.settings_ai_key_input.read(cx).value().to_string());
-
-        match self
-            .runtime
-            .update_settings(next, api_key_override.as_deref())
-        {
-            Ok(()) => {
-                self.settings_ai_key_dirty = false;
-                self.sync_from_runtime(cx);
-                window.push_notification(
-                    (NotificationType::Success, "设置与 DPAPI 凭据已安全保存"),
-                    cx,
-                );
-            }
-            Err(err) => {
-                window.push_notification((NotificationType::Error, err.to_string()), cx);
-            }
-        }
-    }
-
-    pub fn confirm_clear_ai_api_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let entity = cx.entity().clone();
-        window.open_alert_dialog(cx, move |alert, _, cx| {
-            let ent = entity.clone();
-            let danger_color = cx.theme().danger;
-            alert
-                .icon(Icon::new(IconName::TriangleAlert).text_color(danger_color))
-                .title("清除 AI API Key")
-                .description("确定要清除已保存的 AI API Key 及其本地 DPAPI 密文吗？此操作无法撤销。")
-                .entrance(DialogEntrance::FadeSlide)
-                .confirm()
-                .ok_text("确认清除")
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text("取消")
-                .on_ok(move |_, window, cx| {
-                    ent.update(cx, |app, cx| {
-                        let next = app.runtime_snap.settings.clone();
-                        match app.runtime.update_settings(next, Some("")) {
-                            Ok(()) => {
-                                app.settings_ai_key_dirty = false;
-                                app.settings_ai_key_input
-                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                app.sync_from_runtime(cx);
-                                window.push_notification(
-                                    (NotificationType::Success, "已清除 AI API Key"),
-                                    cx,
-                                );
-                            }
-                            Err(e) => {
-                                window.push_notification(
-                                    (NotificationType::Error, e.to_string()),
-                                    cx,
-                                );
-                            }
-                        }
-                    });
-                    true
-                })
-        });
     }
 
     pub fn activate_repository_target(
@@ -1274,20 +1339,25 @@ impl GitNestApp {
         self.save_current_commit_draft(cx);
         self.commit_drawer_file = None;
         self.history_detail_open = false;
+        self.history_ref_picker_open = false;
+        self.history_filter_open = false;
         self.diff_search_open = false;
         self.file_content_matches.clear();
         self.changes_stash_mode = false;
-        self.history_limit = 200;
+        self.history_limit = 300;
+        self.history_all_branches = false;
         self.history_ref_filter = None;
+        self.history_selected_refs.clear();
+        self.history_error = None;
+        self.history_load_more_error = None;
         let _ = self.runtime.select_target(target.clone());
+        self.repo_tab = repository_tab_for_target_switch(Some(self.repo_tab));
         self.surface = ActiveMainSurface::RepositoryWorkbench;
         self.selected_change = None;
-        if self.runtime_snap.settings.navigation.last_content_view != LastContentView::Repository {
-            let mut next = self.runtime_snap.settings.clone();
-            next.navigation.last_content_view = LastContentView::Repository;
-            next.navigation.repository_tab = self.repo_tab.to_preference();
-            let _ = self.runtime.update_settings(next, None);
-        }
+        let mut next = self.runtime_snap.settings.clone();
+        next.navigation.last_content_view = LastContentView::Repository;
+        next.navigation.repository_tab = self.repo_tab.to_preference();
+        let _ = self.runtime.update_settings(next, None);
         self.sync_from_runtime(cx);
         self.restore_commit_draft_for(&target, window, cx);
 
@@ -1320,8 +1390,12 @@ impl GitNestApp {
         }
         self.repo_tab = tab;
         let pref = tab.to_preference();
-        if self.runtime_snap.settings.navigation.repository_tab != pref {
+        if self.runtime_snap.settings.navigation.repository_tab != pref
+            || self.runtime_snap.settings.navigation.last_content_view
+                != LastContentView::Repository
+        {
             let mut next = self.runtime_snap.settings.clone();
+            next.navigation.last_content_view = LastContentView::Repository;
             next.navigation.repository_tab = pref;
             let _ = self.runtime.update_settings(next, None);
             self.runtime_snap = self.runtime.snapshot();
@@ -1339,2032 +1413,52 @@ impl GitNestApp {
         }
     }
 
-    fn auto_select_first_change(
-        &mut self,
-        target: &RepositoryTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let snap_changes = self
-            .runtime_snap
-            .snapshots
-            .get(&target.key())
-            .map(|s| s.changes.clone())
-            .unwrap_or_default();
-
-        // 若当前已选中项仍存在于最新变更列表，则保留用户当前查看焦点
-        let preserved = self.selected_change.as_ref().and_then(|cur| {
-            snap_changes
-                .iter()
-                .find(|c| c.path == cur.path && change_entry_section(c) == cur.section)
-                .map(|_| cur.clone())
-        });
-
-        let next_entry = preserved.or_else(|| {
-            snap_changes.first().map(|c| SelectedChangeEntry {
-                path: c.path.clone(),
-                section: change_entry_section(c),
-            })
-        });
-
-        if let Some(entry) = next_entry {
-            self.select_change_file(target.clone(), entry, window, cx);
-        } else {
-            self.selected_change = None;
-            self.diff_state
-                .update(cx, |d, cx| d.set_files(Vec::<DiffFile>::new(), cx));
-            cx.notify();
-        }
-    }
-
-    pub fn confirm_discard_directory_files(
-        &mut self,
-        target: RepositoryTarget,
-        paths: Vec<String>,
-        is_untracked: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let count = paths.len();
-        let entity = cx.entity().clone();
-        let desc = format!(
-            "确定要永久丢弃该目录下 {count} 个文件的{}吗？此操作无法撤销。",
-            if is_untracked { "未跟踪新文件" } else { "未暂存修改" }
-        );
-        window.open_alert_dialog(cx, move |alert, _, cx| {
-            let ent = entity.clone();
-            let t = target.clone();
-            let p_list = paths.clone();
-            let danger_color = cx.theme().danger;
-            alert
-                .icon(Icon::new(IconName::TriangleAlert).text_color(danger_color))
-                .title("丢弃整个目录变更")
-                .description(desc.clone())
-                .entrance(DialogEntrance::FadeSlide)
-                .confirm()
-                .ok_text("确认丢弃")
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text("取消")
-                .on_ok(move |_, window, cx| {
-                    ent.update(cx, |app, cx| {
-                        let rt = Arc::clone(&app.runtime);
-                        let (tracked, untracked) = if is_untracked {
-                            (Vec::new(), p_list.clone())
-                        } else {
-                            (p_list.clone(), Vec::new())
-                        };
-                        let t_run = t.clone();
-                        cx.spawn_in(window, async move |this, cx| {
-                            let res = cx
-                                .background_spawn(async move {
-                                    rt.block_on(async {
-                                        rt.discard_files(&t_run, &tracked, &untracked).await
-                                    })
-                                })
-                                .await;
-                            let _ = this.update_in(cx, |app, window, cx| {
-                                app.sync_from_runtime(cx);
-                                if let Err(e) = res {
-                                    window.push_notification(
-                                        (NotificationType::Error, e.to_string()),
-                                        cx,
-                                    );
-                                } else {
-                                    window.push_notification(
-                                        (NotificationType::Success, format!("已丢弃 {count} 个文件变更")),
-                                        cx,
-                                    );
-                                }
-                            });
-                        })
-                        .detach();
-                    });
-                    true
-                })
-        });
-    }
-
-    pub fn open_diff_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let can_search = (self.repo_tab == RepoWorkbenchTab::Changes
-            && !self.changes_stash_mode
-            && self.last_diff_patch.as_ref().is_some_and(|(is_c, _, p)| !*is_c && !p.is_empty()))
-            || (self.repo_tab == RepoWorkbenchTab::History
-                && self.commit_drawer_file.is_some()
-                && self.commit_drawer_last_patch.as_ref().is_some_and(|(_, p)| !p.is_empty()));
-        if !can_search {
-            return;
-        }
-        self.diff_search_open = true;
-        self.changes_diff_filter_input
-            .update(cx, |s, cx| s.focus(window, cx));
-        self.recompute_diff_search_hits(cx);
-        cx.notify();
-    }
-
-    pub fn close_diff_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.diff_search_open = false;
-        self.diff_search_hits.clear();
-        self.diff_search_active_ix = 0;
-        self.changes_diff_filter_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.diff_state
-            .update(cx, |d, cx| d.set_selected_lines(None, cx));
-        self.standalone_diff_state
-            .update(cx, |d, cx| d.set_selected_lines(None, cx));
-        self.commit_drawer_diff_state
-            .update(cx, |d, cx| d.set_selected_lines(None, cx));
-        cx.notify();
-    }
-
-    pub fn move_diff_search_hit(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let total = self.diff_search_hits.len();
-        if total == 0 {
-            return;
-        }
-        let next = (self.diff_search_active_ix as isize + delta).rem_euclid(total as isize) as usize;
-        self.diff_search_active_ix = next;
-        self.reveal_active_diff_search_hit(cx);
-        cx.notify();
-    }
-
-    fn reveal_active_diff_search_hit(&mut self, cx: &mut Context<Self>) {
-        let Some((path, side, line)) = self
-            .diff_search_hits
-            .get(self.diff_search_active_ix)
-            .cloned()
-        else {
-            self.diff_state
-                .update(cx, |d, cx| d.set_selected_lines(None, cx));
-            self.standalone_diff_state
-                .update(cx, |d, cx| d.set_selected_lines(None, cx));
-            self.commit_drawer_diff_state
-                .update(cx, |d, cx| d.set_selected_lines(None, cx));
-            return;
-        };
-        let pos = DiffLinePosition::new(path.clone(), side, line as usize);
-        let range = DiffLineRange::new(path, side, line as usize, line as usize);
-        if self.repo_tab == RepoWorkbenchTab::History && self.commit_drawer_file.is_some() {
-            self.commit_drawer_diff_state.update(cx, |d, cx| {
-                d.scroll_to_line(pos, cx);
-                d.set_selected_lines(Some(range), cx);
-            });
-        } else {
-            self.diff_state.update(cx, |d, cx| {
-                d.scroll_to_line(pos.clone(), cx);
-                d.set_selected_lines(Some(range.clone()), cx);
-            });
-            self.standalone_diff_state.update(cx, |d, cx| {
-                d.scroll_to_line(pos, cx);
-                d.set_selected_lines(Some(range), cx);
-            });
-        }
-    }
-
-    pub(crate) fn recompute_diff_search_hits(&mut self, cx: &mut Context<Self>) {
-        if self.repo_tab == RepoWorkbenchTab::History && self.commit_drawer_file.is_some() {
-            let kw = self
-                .changes_diff_filter_input
-                .read(cx)
-                .value()
-                .trim()
-                .to_lowercase();
-            self.diff_search_hits = if kw.is_empty() {
-                Vec::new()
-            } else if let Some((path, patch)) = &self.commit_drawer_last_patch {
-                collect_patch_search_hits(path, patch, &kw)
-            } else {
-                Vec::new()
-            };
-            self.diff_search_active_ix = 0;
-            self.reveal_active_diff_search_hit(cx);
-            return;
-        }
-
-        let Some((is_conflict, path, payload)) = self.last_diff_patch.clone() else {
-            return;
-        };
-        if is_conflict {
-            let parsed = DiffFile::parse_conflicts(path.clone(), &payload)
-                .map(|f| vec![f])
-                .unwrap_or_default();
-            let parsed_sa = DiffFile::parse_conflicts(path, &payload)
-                .map(|f| vec![f])
-                .unwrap_or_default();
-            self.diff_state.update(cx, |d, cx| d.set_files(parsed, cx));
-            self.standalone_diff_state
-                .update(cx, |d, cx| d.set_files(parsed_sa, cx));
-            self.diff_search_hits.clear();
-            self.diff_search_active_ix = 0;
-            return;
-        }
-        // 永不破坏/过滤原始 Diff Hunks，完整载入后基于行号跳转高亮匹配项
-        let parsed = DiffFile::parse(&payload).unwrap_or_default();
-        let parsed_sa = DiffFile::parse(&payload).unwrap_or_default();
-        self.diff_state.update(cx, |d, cx| d.set_files(parsed, cx));
-        self.standalone_diff_state
-            .update(cx, |d, cx| d.set_files(parsed_sa, cx));
-
-        let kw = self
-            .changes_diff_filter_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
-        self.diff_search_hits = if kw.is_empty() {
-            Vec::new()
-        } else {
-            collect_patch_search_hits(&path, &payload, &kw)
-        };
-        self.diff_search_active_ix = 0;
-        self.reveal_active_diff_search_hit(cx);
-    }
-
-    fn refresh_changed_diff_content_matches(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let q = self
-            .changes_file_filter_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if q.chars().count() < 2 {
-            self.file_content_matches.clear();
-            return;
-        }
-        let Some(target) = self.current_target() else {
-            return;
-        };
-        let changes = self
-            .runtime_snap
-            .snapshots
-            .get(&target.key())
-            .map(|s| s.changes.clone())
-            .unwrap_or_default();
-        if changes.is_empty() {
-            return;
-        }
-        let q_lower = q.to_lowercase();
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let matched = cx
-                .background_spawn(async move {
-                    rt.block_on(async {
-                        let mut out = HashMap::new();
-                        for c in changes.into_iter().take(120) {
-                            let sec = change_entry_section(&c);
-                            if sec == StagingSection::Conflicted {
-                                continue;
-                            }
-                            if let Ok(patch) = rt
-                                .load_diff_patch(
-                                    &target,
-                                    Some(&c.path),
-                                    sec == StagingSection::Staged,
-                                    sec == StagingSection::Untracked,
-                                    3,
-                                )
-                                .await
-                            {
-                                for line in patch.lines() {
-                                    if (line.starts_with('+') || line.starts_with('-') || line.starts_with(' '))
-                                        && !line.starts_with("+++")
-                                        && !line.starts_with("---")
-                                        && line[1..].to_lowercase().contains(&q_lower)
-                                    {
-                                        let key = format!("{:?}:{}", sec, c.path);
-                                        out.insert(key, line[1..].trim().chars().take(72).collect());
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        out
-                    })
-                })
-                .await;
-            let _ = this.update_in(cx, |app, _w, cx| {
-                let cur_q = app.changes_file_filter_input.read(cx).value().trim().to_string();
-                if cur_q == q {
-                    app.file_content_matches = matched;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn select_change_file(
-        &mut self,
-        target: RepositoryTarget,
-        entry: SelectedChangeEntry,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_change_file_with_search(target, entry, None, window, cx);
-    }
-
-    pub fn select_change_file_with_search(
-        &mut self,
-        target: RepositoryTarget,
-        entry: SelectedChangeEntry,
-        content_query: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.changes_stash_mode = false;
-        self.selected_change = Some(entry.clone());
-        if let Some(q) = content_query.filter(|s| !s.trim().is_empty()) {
-            self.diff_search_open = true;
-            self.changes_diff_filter_input
-                .update(cx, |s, cx| s.set_value(q, window, cx));
-        } else {
-            self.diff_search_open = false;
-            self.diff_search_hits.clear();
-            self.diff_search_active_ix = 0;
-            self.changes_diff_filter_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-        }
-        cx.notify();
-
-        let rt = Arc::clone(&self.runtime);
-        let ctx_lines = self.runtime_snap.settings.diff.context_lines;
-        self._active_query_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let files_res = cx
-                .background_spawn(async move {
-                    rt.block_on(async {
-                        if entry.section == StagingSection::Conflicted {
-                            let raw = rt.load_conflict_source(&target, &entry.path).await?;
-                            Ok::<_, gitnest_core::GitNestError>((true, entry.path, raw))
-                        } else {
-                            let patch = rt
-                                .load_diff_patch(
-                                    &target,
-                                    Some(&entry.path),
-                                    entry.section == StagingSection::Staged,
-                                    entry.section == StagingSection::Untracked,
-                                    ctx_lines,
-                                )
-                                .await?;
-                            Ok((false, entry.path, patch))
-                        }
-                    })
-                })
-                .await;
-
-            let _ = this.update_in(cx, |app, _win, cx| {
-                if let Ok((is_conflict, path, payload)) = files_res {
-                    app.last_diff_patch = Some((is_conflict, path, payload));
-                    app.recompute_diff_search_hits(cx);
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    pub fn save_resolved_conflict(
-        &mut self,
-        target: RepositoryTarget,
-        relative_path: String,
-        resolved_content: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_spawn({
-                    let t = target.clone();
-                    let p = relative_path.clone();
-                    async move {
-                        rt.block_on(async { rt.resolve_conflict_file(&t, &p, &resolved_content).await })
-                    }
-                })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.sync_from_runtime(cx);
-                match res {
-                    Ok(()) => {
-                        app.auto_select_first_change(&target, window, cx);
-                        window.push_notification(
-                            (
-                                NotificationType::Success,
-                                format!("已保存并标记冲突解决: {relative_path}"),
-                            ),
-                            cx,
-                        );
-                    }
-                    Err(e) => {
-                        window.push_notification((NotificationType::Error, e.to_string()), cx);
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn stage_single_file(
-        &mut self,
-        target: RepositoryTarget,
-        path: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let _ = cx
-                .background_spawn({
-                    let t = target.clone();
-                    async move { rt.block_on(async { rt.stage_files(&t, &[path]).await }) }
-                })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.sync_from_runtime(cx);
-                app.auto_select_first_change(&target, window, cx);
-            });
-        })
-        .detach();
-    }
-
-    pub fn unstage_single_file(
-        &mut self,
-        target: RepositoryTarget,
-        path: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let _ = cx
-                .background_spawn({
-                    let t = target.clone();
-                    async move { rt.block_on(async { rt.unstage_files(&t, &[path]).await }) }
-                })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.sync_from_runtime(cx);
-                app.auto_select_first_change(&target, window, cx);
-            });
-        })
-        .detach();
-    }
-
-    pub fn stage_all_changes(
-        &mut self,
-        target: RepositoryTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let _ = cx
-                .background_spawn({
-                    let t = target.clone();
-                    async move { rt.block_on(async { rt.stage_all(&t).await }) }
-                })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.sync_from_runtime(cx);
-                app.auto_select_first_change(&target, window, cx);
-            });
-        })
-        .detach();
-    }
-
-    pub fn unstage_all_changes(
-        &mut self,
-        target: RepositoryTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let _ = cx
-                .background_spawn({
-                    let t = target.clone();
-                    async move { rt.block_on(async { rt.unstage_all(&t).await }) }
-                })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.sync_from_runtime(cx);
-                app.auto_select_first_change(&target, window, cx);
-            });
-        })
-        .detach();
-    }
-
-    pub fn confirm_discard_single_file(
-        &mut self,
-        target: RepositoryTarget,
-        path: String,
-        is_untracked: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let entity = cx.entity().clone();
-        let desc = format!("确定要永久丢弃文件 `{path}` 的本地修改吗？此操作无法撤销。");
-        window.open_alert_dialog(cx, move |alert, _, cx| {
-            let ent = entity.clone();
-            let t = target.clone();
-            let p = path.clone();
-            let danger_color = cx.theme().danger;
-            alert
-                .icon(Icon::new(IconName::TriangleAlert).text_color(danger_color))
-                .title("丢弃文件修改")
-                .description(desc.clone())
-                .entrance(DialogEntrance::FadeSlide)
-                .confirm()
-                .ok_text("确认丢弃")
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text("取消")
-                .on_ok(move |_, window, cx| {
-                    ent.update(cx, |app, cx| {
-                        let rt = Arc::clone(&app.runtime);
-                        let t_run = t.clone();
-                        let p_run = p.clone();
-                        cx.spawn_in(window, async move |this, cx| {
-                            let res = cx
-                                .background_spawn(async move {
-                                    rt.block_on(async {
-                                        if is_untracked {
-                                            rt.discard_files(&t_run, &[], &[p_run]).await
-                                        } else {
-                                            rt.discard_files(&t_run, &[p_run], &[]).await
-                                        }
-                                    })
-                                })
-                                .await;
-                            let _ = this.update_in(cx, |app, window, cx| {
-                                app.sync_from_runtime(cx);
-                                if let Err(e) = res {
-                                    window.push_notification(
-                                        (NotificationType::Error, e.to_string()),
-                                        cx,
-                                    );
-                                }
-                            });
-                        })
-                        .detach();
-                    });
-                    true
-                })
-        });
-    }
-
-    pub fn composed_commit_message(&self, cx: &App) -> String {
-        let subj = self.commit_subject_input.read(cx).value().trim().to_string();
-        let body = self.commit_body_input.read(cx).value().trim().to_string();
-        let raw = if body.is_empty() {
-            subj
-        } else {
-            format!("{subj}\n\n{body}")
-        };
-        let kw = self
-            .runtime_snap
-            .settings
-            .tapd_keyword_for_workspace(&self.runtime_snap.workspace.id);
-        apply_tapd_keyword_to_commit_message(&raw, &kw)
-    }
-
-    pub fn submit_commit(
-        &mut self,
-        target: RepositoryTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let subj = self.commit_subject_input.read(cx).value().trim().to_string();
-        if subj.is_empty() {
-            return;
-        }
-        let body_raw = self.commit_body_input.read(cx).value().trim().to_string();
-        let kw = self
-            .runtime_snap
-            .settings
-            .tapd_keyword_for_workspace(&self.runtime_snap.workspace.id);
-        let full_msg = apply_tapd_keyword_to_commit_message(
-            &if body_raw.is_empty() {
-                subj.clone()
-            } else {
-                format!("{subj}\n\n{body_raw}")
-            },
-            &kw,
-        );
-        let mut msg_lines = full_msg.lines();
-        let final_subj = msg_lines.next().unwrap_or(&subj).to_string();
-        let body = msg_lines.collect::<Vec<_>>().join("\n").trim().to_string();
-        let push_after = self.push_after_commit;
-        self.commit_busy = true;
-        cx.notify();
-
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_spawn({
-                    let t = target.clone();
-                    async move {
-                        rt.block_on(async {
-                            let body_opt = (!body.is_empty()).then_some(body.as_str());
-                            let sha = rt.commit_staged(&t, &final_subj, body_opt).await?;
-                            if push_after {
-                                let pf = rt.preflight_command(GitNestCommand::BatchPush {
-                                    targets: vec![t],
-                                    remote: None,
-                                    force_with_lease: false,
-                                });
-                                let _ = rt.execute_preflighted(&pf.preflight_id).await?;
-                            }
-                            Ok::<_, gitnest_core::GitNestError>(sha)
-                        })
-                    }
-                })
-                .await;
-
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.commit_busy = false;
-                app.sync_from_runtime(cx);
-                match res {
-                    Ok(sha) => {
-                        app.commit_subject_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        app.commit_body_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        app.auto_select_first_change(&target, window, cx);
-                        window.push_notification(
-                            (NotificationType::Success, format!("提交成功 ({sha})")),
-                            cx,
-                        );
-                    }
-                    Err(e) => {
-                        window.push_notification((NotificationType::Error, e.to_string()), cx);
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn generate_ai_commit_message(
-        &mut self,
-        target: RepositoryTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.ai_generating = true;
-        cx.notify();
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_spawn(async move {
-                    rt.block_on(async { rt.generate_ai_commit_draft(&target).await })
-                })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.ai_generating = false;
-                match res {
-                    Ok(draft) => {
-                        let mut lines = draft.lines();
-                        let first = lines.next().unwrap_or("").trim().to_string();
-                        let rest = lines.collect::<Vec<_>>().join("\n").trim().to_string();
-                        app.commit_subject_input
-                            .update(cx, |s, cx| s.set_value(first, window, cx));
-                        app.commit_body_input
-                            .update(cx, |s, cx| s.set_value(rest, window, cx));
-                        window.push_notification(
-                            (NotificationType::Info, "已将 AI 提交草稿填入输入框，请核对后提交"),
-                            cx,
-                        );
-                    }
-                    Err(e) => {
-                        window.push_notification((NotificationType::Warning, e.to_string()), cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn reload_commit_history(
-        &mut self,
-        target: RepositoryTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.history_loading = true;
-        cx.notify();
-
-        let scope = self.history_ref_filter.clone().or_else(|| {
-            if self.history_all_branches {
-                Some("all".to_string())
-            } else {
-                Some("HEAD".to_string())
-            }
-        });
-        let limit = self.history_limit;
-        let kw = self.history_keyword_input.read(cx).value().to_string();
-        let au = self.history_author_input.read(cx).value().to_string();
-        let fp = self.history_path_input.read(cx).value().to_string();
-        let rt = Arc::clone(&self.runtime);
-
-        self._history_query_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_spawn({
-                    let t = target.clone();
-                    async move {
-                        rt.block_on(async {
-                            rt.load_history(
-                                &t,
-                                limit,
-                                0,
-                                scope.as_deref(),
-                                Some(&kw),
-                                Some(&au),
-                                Some(&fp),
-                            )
-                            .await
-                        })
-                    }
-                })
-                .await;
-
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.history_loading = false;
-                match res {
-                    Ok(rows) => {
-                        app.history_has_more = rows.len() >= limit;
-                        let preserved_hash = app
-                            .selected_commit_hash
-                            .as_ref()
-                            .filter(|cur| rows.iter().any(|r| &r.commit.hash == *cur))
-                            .cloned();
-                        let target_hash = preserved_hash
-                            .or_else(|| rows.first().map(|r| r.commit.hash.clone()));
-                        app.history_rows = rows;
-                        if let Some(h) = target_hash {
-                            let keep_open = app.history_detail_open && app.inspector_open;
-                            app.load_history_commit_internal(target, h, keep_open, window, cx);
-                        } else {
-                            app.selected_commit_hash = None;
-                            app.selected_commit_detail = None;
-                            app.history_detail_open = false;
-                            app.commit_drawer_file = None;
-                            app.history_diff_state
-                                .update(cx, |d, cx| d.set_files(Vec::<DiffFile>::new(), cx));
-                        }
-                    }
-                    Err(err) => {
-                        window.push_notification((NotificationType::Error, err.to_string()), cx);
-                    }
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    pub fn clear_history_filters_and_reload(
-        &mut self,
-        target: RepositoryTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.history_keyword_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.history_author_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.history_path_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.reload_commit_history(target, window, cx);
-    }
-
-    /// 用户点击历史提交行（或概览页最近提交）：立即打开右侧 `DetailInspector` 提交详情面板
-    pub fn select_history_commit(
-        &mut self,
-        target: RepositoryTarget,
-        commit_hash: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.repo_tab == RepoWorkbenchTab::Overview {
-            self.repo_tab = RepoWorkbenchTab::History;
-        }
-        self.load_history_commit_internal(target, commit_hash, true, window, cx);
-    }
-
-    pub fn step_history_commit_selection(
-        &mut self,
-        delta: isize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.history_rows.is_empty() || !self.history_detail_open {
-            return;
-        }
-        let Some(target) = self.current_target() else {
-            return;
-        };
-        let cur_ix = self
-            .selected_commit_hash
-            .as_deref()
-            .and_then(|h| self.history_rows.iter().position(|r| r.commit.hash == h))
-            .unwrap_or(0);
-        let next_ix = (cur_ix as isize + delta)
-            .clamp(0, self.history_rows.len().saturating_sub(1) as isize)
-            as usize;
-        if let Some(row) = self.history_rows.get(next_ix) {
-            let next_hash = row.commit.hash.clone();
-            self.load_history_commit_internal(target, next_hash, true, window, cx);
-        }
-    }
-
-    fn load_history_commit_internal(
-        &mut self,
-        target: RepositoryTarget,
-        commit_hash: String,
-        open_detail_inspector: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let hash_changed = self.selected_commit_hash.as_deref() != Some(commit_hash.as_str());
-        self.selected_commit_hash = Some(commit_hash.clone());
-        if hash_changed {
-            self.commit_drawer_file = None;
-            self.inspector_commit_view = CommitInspectorView::Details;
-        }
-        if open_detail_inspector {
-            self.history_detail_open = true;
-            self.inspector_open = true;
-        }
-        cx.notify();
-        let rt = Arc::clone(&self.runtime);
-        self._commit_detail_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let expected_hash = commit_hash.clone();
-            let res = cx
-                .background_spawn(async move {
-                    rt.block_on(async { rt.load_commit_detail(&target, &commit_hash).await })
-                })
-                .await;
-            let _ = this.update_in(cx, |app, _win, cx| {
-                if app.selected_commit_hash.as_deref() != Some(expected_hash.as_str()) {
-                    return;
-                }
-                if let Ok((detail, patch)) = res {
-                    app.selected_commit_detail = Some(detail);
-                    let files = DiffFile::parse(&patch).unwrap_or_default();
-                    app.history_diff_state
-                        .update(cx, |d, cx| d.set_files(files, cx));
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    pub fn load_branches_and_stashes_async(
-        &mut self,
-        target: RepositoryTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_spawn(async move {
-                    rt.block_on(async { rt.load_branches_and_stashes(&target).await })
-                })
-                .await;
-            let _ = this.update_in(cx, |app, _win, cx| {
-                if let Ok((branches, stashes)) = res {
-                    app.branches = branches;
-                    app.stashes = stashes;
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn preview_stash_diff(
-        &mut self,
-        target: RepositoryTarget,
-        stash_ref: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.selected_stash_ref = Some(stash_ref.clone());
-        cx.notify();
-        let rt = Arc::clone(&self.runtime);
-        self._stash_diff_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let expected_ref = stash_ref.clone();
-            let res = cx
-                .background_spawn(async move {
-                    rt.block_on(async {
-                        let wt_path = rt
-                            .snapshot()
-                            .workspace
-                            .find_worktree(&target.worktree_id)
-                            .map(|w| PathBuf::from(&w.path));
-                        if let Some(p) = wt_path {
-                            rt.git().read_stash_patch(&p, &stash_ref).await
-                        } else {
-                            Ok(String::new())
-                        }
-                    })
-                })
-                .await;
-            let _ = this.update_in(cx, |app, _win, cx| {
-                if app.selected_stash_ref.as_deref() != Some(expected_ref.as_str()) {
-                    return;
-                }
-                if let Ok(patch) = res {
-                    let files = DiffFile::parse(&patch).unwrap_or_default();
-                    app.stash_diff_state
-                        .update(cx, |d, cx| d.set_files(files, cx));
-                }
-                cx.notify();
-            });
-        }));
-    }
-
-    pub fn confirm_stash_mutation(
-        &mut self,
-        target: RepositoryTarget,
-        stash_ref: String,
-        action: StashAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let entity = cx.entity().clone();
-        let (title, desc, ok_text, is_danger) = match action {
-            StashAction::Pop => (
-                "弹出并删除 Stash (Pop)",
-                format!("确定要将 `{stash_ref}` 应用到工作区并从 Stash 栈移除吗？若存在冲突，条目将保留在栈中。"),
-                "确认 Pop",
-                false,
-            ),
-            StashAction::Drop => (
-                "永久丢弃 Stash (Drop)",
-                format!("确定要永久删除 `{stash_ref}` 吗？此操作无法撤销。"),
-                "确认丢弃",
-                true,
-            ),
-            StashAction::Apply => {
-                self.apply_or_pop_stash(target, stash_ref, action, window, cx);
-                return;
-            }
-        };
-
-        window.open_alert_dialog(cx, move |alert, _, cx| {
-            let ent = entity.clone();
-            let t = target.clone();
-            let sref = stash_ref.clone();
-            let icon_color = if is_danger {
-                cx.theme().danger
-            } else {
-                cx.theme().primary
-            };
-            alert
-                .icon(
-                    Icon::new(if is_danger {
-                        IconName::TriangleAlert
-                    } else {
-                        IconName::Info
-                    })
-                    .text_color(icon_color),
-                )
-                .title(title)
-                .description(desc.clone())
-                .entrance(DialogEntrance::FadeSlide)
-                .confirm()
-                .ok_text(ok_text)
-                .ok_variant(if is_danger {
-                    ButtonVariant::Danger
-                } else {
-                    ButtonVariant::Primary
-                })
-                .cancel_text("取消")
-                .on_ok(move |_, window, cx| {
-                    ent.update(cx, |app, cx| {
-                        app.apply_or_pop_stash(t.clone(), sref.clone(), action, window, cx);
-                    });
-                    true
-                })
-        });
-    }
-
-    pub fn apply_or_pop_stash(
-        &mut self,
-        target: RepositoryTarget,
-        stash_ref: String,
-        action: StashAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_spawn({
-                    let t = target.clone();
-                    async move { rt.block_on(async { rt.stash_mutate(&t, &stash_ref, action).await }) }
-                })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.sync_from_runtime(cx);
-                app.load_branches_and_stashes_async(target, window, cx);
-                if let Err(e) = res {
-                    window.push_notification((NotificationType::Error, e.to_string()), cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn request_command_with_preflight(
-        &mut self,
-        command: GitNestCommand,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let preflight = self.runtime.preflight_command(command);
-        if !preflight.confirmation_required
-            && preflight.warnings.is_empty()
-            && preflight.blocked_reason.is_none()
-        {
-            self.execute_preflight_token(preflight.preflight_id, window, cx);
-            return;
-        }
-        self.open_preflight_confirmation_dialog(preflight, window, cx);
-    }
-
-    fn open_preflight_confirmation_dialog(
-        &mut self,
-        pf: CommandPreflight,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let entity = cx.entity().clone();
-        let title = format!("操作预检确认 · {}", pf.command.kind_label());
-        let destructive = pf.command.is_destructive();
-
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let ent_exec = entity.clone();
-            let pf_id = pf.preflight_id.clone();
-            let blocked = pf.blocked_reason.is_some();
-
-            dialog
-                .title(title.clone())
-                .w(px(520.))
-                .centered()
-                .entrance(DialogEntrance::FadeSlide)
-                .overlay_closable(!destructive)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2p5()
-                        .text_xs()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    Tag::secondary()
-                                        .small()
-                                        .child(format!("作用范围: {}", pf.target_summary)),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("预检快照有效期 60 秒"),
-                                ),
-                        )
-                        .when_some(pf.blocked_reason.clone(), |el, reason| {
-                            el.child(
-                                div()
-                                    .p_2p5()
-                                    .rounded_sm()
-                                    .bg(cx.theme().danger)
-                                    .text_color(cx.theme().danger_foreground)
-                                    .child(format!("阻断原因: {reason}")),
-                            )
-                        })
-                        .children(pf.warnings.iter().map(|w| {
-                            let tag = match w.severity {
-                                WarningSeverity::Danger => Tag::danger().small().child("高风险"),
-                                WarningSeverity::Warning => Tag::warning().small().child("注意"),
-                                WarningSeverity::Info => Tag::info().small().child("提示"),
-                            };
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .p_2()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .child(tag)
-                                .child(div().flex_1().child(w.message.clone()))
-                        }))
-                        .child(
-                            div()
-                                .id("pf-impacts-scroll")
-                                .max_h(px(180.))
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .overflow_y_scrollbar()
-                                .children(pf.impacts.iter().take(20).map(|imp| {
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .p_2()
-                                        .rounded_sm()
-                                        .bg(cx.theme().sidebar)
-                                        .child(
-                                            div()
-                                                .font_semibold()
-                                                .text_color(cx.theme().foreground)
-                                                .child(format!(
-                                                    "{} — {}",
-                                                    imp.target_label, imp.summary
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(imp.detail.clone()),
-                                        )
-                                })),
-                        ),
-                )
-                .footer({
-                    let e = ent_exec.clone();
-                    let id = pf_id.clone();
-                    let confirm_base = style_rect_button(
-                        Button::new("pf-confirm-btn"),
-                        CONTROL_H_REGULAR,
-                        false,
-                        1200.0,
-                    )
-                    .label("确认执行")
-                    .disabled(blocked)
-                    .tooltip(if let Some(reason) = &pf.blocked_reason {
-                        format!("已被阻断：{reason}")
-                    } else if destructive {
-                        "此操作具有破坏性，确认后将立即执行".to_string()
-                    } else {
-                        "确认并执行此 Git 操作".to_string()
-                    });
-                    let confirm_btn = if destructive {
-                        confirm_base.danger()
-                    } else {
-                        confirm_base.primary()
-                    };
-                    DialogFooter::new()
-                        .child(
-                            flat_bordered_button(
-                                "pf-cancel-btn",
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                                cx,
-                            )
-                            .label("取消")
-                            .on_click(|_, window, cx| {
-                                window.close_dialog(cx);
-                            }),
-                        )
-                        .child(confirm_btn.on_click(move |_, window, cx| {
-                            window.close_dialog(cx);
-                            e.update(cx, |app, cx| {
-                                app.execute_preflight_token(id.clone(), window, cx);
-                            });
-                        }))
-                })
-        });
-    }
-
-    fn execute_preflight_token(
-        &mut self,
-        preflight_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_spawn(async move {
-                    rt.block_on(async { rt.execute_preflighted(&preflight_id).await })
-                })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.sync_from_runtime(cx);
-                if let Some(t) = app.current_target() {
-                    app.load_branches_and_stashes_async(t, window, cx);
-                }
-                match res {
-                    Ok(msg) => window.push_notification((NotificationType::Success, msg), cx),
-                    Err(err) => {
-                        window.push_notification((NotificationType::Error, err.to_string()), cx)
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn pick_and_add_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let picked = cx
-                .background_spawn(async move {
-                    rfd::FileDialog::new()
-                        .set_title("选择 Git 仓库或包含多个项目的父文件夹")
-                        .pick_folder()
-                })
-                .await;
-            if let Some(folder) = picked {
-                let res = cx
-                    .background_spawn(async move {
-                        rt.block_on(async { rt.add_directory_to_workspace(folder).await })
-                    })
-                    .await;
-                let _ = this.update_in(cx, |app, window, cx| {
-                    app.sync_from_runtime(cx);
-                    match res {
-                        Ok(added) => window.push_notification(
-                            (
-                                NotificationType::Success,
-                                format!("目录扫描完成，新增识别 {added} 个工作目录"),
-                            ),
-                            cx,
-                        ),
-                        Err(e) => {
-                            window.push_notification((NotificationType::Error, e.to_string()), cx)
-                        }
-                    }
-                });
-            }
-        })
-        .detach();
-    }
-
-    pub fn add_dropped_directories(
-        &mut self,
-        dirs: Vec<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if dirs.is_empty() {
-            return;
-        }
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_spawn(async move {
-                    rt.block_on(async {
-                        let mut total = 0usize;
-                        for d in dirs {
-                            total += rt.add_directory_to_workspace(d).await?;
-                        }
-                        Ok::<_, gitnest_core::GitNestError>(total)
-                    })
-                })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.sync_from_runtime(cx);
-                if let Ok(n) = res {
-                    window.push_notification(
-                        (
-                            NotificationType::Success,
-                            format!("已通过拖拽导入目录（新增 {n} 个工作目录）"),
-                        ),
-                        cx,
-                    );
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn rescan_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_spawn(async move {
-                    rt.block_on(async { rt.rescan_current_workspace().await })
-                })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.sync_from_runtime(cx);
-                if let Err(e) = res {
-                    window.push_notification((NotificationType::Error, e.to_string()), cx);
-                } else {
-                    window.push_notification((NotificationType::Info, "已完成目录重新扫描"), cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn switch_workspace(
-        &mut self,
-        workspace_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rt = Arc::clone(&self.runtime);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_spawn(async move {
-                    rt.block_on(async { rt.switch_workspace(&workspace_id).await })
-                })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.surface = ActiveMainSurface::WorkspaceMatrix;
-                app.matrix_selected_keys.clear();
-                app.sync_from_runtime(cx);
-                app.sync_inspector_ws_name(window, cx);
-                if let Err(e) = res {
-                    window.push_notification((NotificationType::Error, e.to_string()), cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub fn open_create_workspace_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dialog_primary_input.update(cx, |s, cx| {
-            s.set_value("", window, cx);
-        });
-        let input = self.dialog_primary_input.clone();
-        let entity = cx.entity().clone();
-
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let inp = input.clone();
-            let ent = entity.clone();
-            configure_container_dialog(dialog, 420.0)
-                .title("新建 Workspace")
-                .centered()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .text_xs()
-                        .child("输入新 Workspace 名称（创建后可拖入或添加多个项目目录）：")
-                        .child(Input::new(&inp).h(px(CONTROL_H_REGULAR))),
-                )
-                .footer({
-                    let e = ent.clone();
-                    let i = inp.clone();
-                    DialogFooter::new()
-                        .child(
-                            flat_bordered_button(
-                                "ws-new-cancel",
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                                cx,
-                            )
-                            .label("取消")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            style_rect_button(
-                                Button::new("ws-new-ok").primary(),
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                            )
-                            .label("创建")
-                            .on_click(
-                            move |_, window, cx| {
-                                let name = i.read(cx).value().trim().to_string();
-                                if name.is_empty() {
-                                    return;
-                                }
-                                window.close_dialog(cx);
-                                e.update(cx, |app, cx| {
-                                    let rt = Arc::clone(&app.runtime);
-                                    cx.spawn_in(window, async move |this, cx| {
-                                        let _ = cx
-                                            .background_spawn(async move {
-                                                rt.block_on(async {
-                                                    rt.create_workspace(name, None).await
-                                                })
-                                            })
-                                            .await;
-                                        let _ = this.update_in(cx, |app, window, cx| {
-                                            app.surface = ActiveMainSurface::WorkspaceMatrix;
-                                            app.sync_from_runtime(cx);
-                                            app.sync_inspector_ws_name(window, cx);
-                                        });
-                                    })
-                                    .detach();
-                                });
-                            },
-                        ))
-                })
-        });
-    }
-
-    pub fn open_rename_workspace_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current_id = self.runtime_snap.workspace.id.clone();
-        let current_name = self.runtime_snap.workspace.name.clone();
-        self.dialog_primary_input
-            .update(cx, |s, cx| s.set_value(current_name, window, cx));
-        let input = self.dialog_primary_input.clone();
-        let entity = cx.entity().clone();
-        let initial_focus = std::cell::Cell::new(true);
-
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if initial_focus.replace(false) {
-                input.update(cx, |s, cx| s.focus(window, cx));
-            }
-            let inp = input.clone();
-            let ent = entity.clone();
-            let ws_id = current_id.clone();
-            configure_container_dialog(dialog, 420.0)
-                .title("重命名当前 Workspace")
-                .centered()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .text_xs()
-                        .child("输入新的 Workspace 显示名称：")
-                        .child(Input::new(&inp).h(px(CONTROL_H_REGULAR))),
-                )
-                .footer({
-                    let e = ent;
-                    let i = inp;
-                    DialogFooter::new()
-                        .child(
-                            flat_bordered_button(
-                                "ws-ren-cancel",
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                                cx,
-                            )
-                            .label("取消")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            style_rect_button(
-                                Button::new("ws-ren-ok").primary(),
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                            )
-                            .label("保存")
-                            .on_click(
-                            move |_, window, cx| {
-                                let name = i.read(cx).value().trim().to_string();
-                                if name.is_empty() {
-                                    return;
-                                }
-                                window.close_dialog(cx);
-                                e.update(cx, |app, cx| {
-                                    match app.runtime.rename_workspace(&ws_id, &name) {
-                                        Ok(()) => {
-                                            app.sync_from_runtime(cx);
-                                            app.sync_inspector_ws_name(window, cx);
-                                            window.push_notification(
-                                                (NotificationType::Success, "已更新 Workspace 名称"),
-                                                cx,
-                                            );
-                                        }
-                                        Err(err) => {
-                                            window.push_notification(
-                                                (NotificationType::Error, err.to_string()),
-                                                cx,
-                                            );
-                                        }
-                                    }
-                                });
-                            },
-                        ))
-                })
-        });
-    }
-
-    pub fn confirm_remove_repository(
-        &mut self,
-        repository_id: String,
-        repo_name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let entity = cx.entity().clone();
-        let desc = format!(
-            "确定要将仓库 `{repo_name}` 从当前 Workspace 登记中移除吗？磁盘上的本地 Git 仓库不会被删除。"
-        );
-        window.open_alert_dialog(cx, move |alert, _, cx| {
-            let ent = entity.clone();
-            let rid = repository_id.clone();
-            let danger_color = cx.theme().danger;
-            alert
-                .icon(Icon::new(IconName::TriangleAlert).text_color(danger_color))
-                .title("移出 Workspace")
-                .description(desc.clone())
-                .entrance(DialogEntrance::FadeSlide)
-                .confirm()
-                .ok_text("确认移出")
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text("取消")
-                .on_ok(move |_, window, cx| {
-                    ent.update(cx, |app, cx| {
-                        match app.runtime.remove_repository_from_workspace(&rid) {
-                            Ok(()) => {
-                                app.matrix_selected_keys.retain(|k| !k.starts_with(&format!("{rid}:")));
-                                if app
-                                    .current_target()
-                                    .is_none_or(|t| t.repository_id == rid)
-                                    && app.surface == ActiveMainSurface::RepositoryWorkbench
-                                {
-                                    app.surface = ActiveMainSurface::WorkspaceMatrix;
-                                }
-                                app.sync_from_runtime(cx);
-                                window.push_notification(
-                                    (NotificationType::Success, "已从当前 Workspace 移出仓库"),
-                                    cx,
-                                );
-                            }
-                            Err(err) => {
-                                window.push_notification(
-                                    (NotificationType::Error, err.to_string()),
-                                    cx,
-                                );
-                            }
-                        }
-                    });
-                    true
-                })
-        });
-    }
-
-    pub fn confirm_delete_active_workspace(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let ws_id = self.runtime_snap.workspace.id.clone();
-        let ws_name = self.runtime_snap.workspace.name.clone();
-        let entity = cx.entity().clone();
-        let desc = format!(
-            "确定要从 GitNest 移除 Workspace `{ws_name}` 的登记吗？磁盘上的本地 Git 代码仓库不会被删除。"
-        );
-        window.open_alert_dialog(cx, move |alert, _, cx| {
-            let ent = entity.clone();
-            let id = ws_id.clone();
-            let danger_color = cx.theme().danger;
-            alert
-                .icon(Icon::new(IconName::TriangleAlert).text_color(danger_color))
-                .title("删除 Workspace 登记")
-                .description(desc.clone())
-                .entrance(DialogEntrance::FadeSlide)
-                .confirm()
-                .ok_text("确认移除")
-                .ok_variant(ButtonVariant::Danger)
-                .cancel_text("取消")
-                .on_ok(move |_, window, cx| {
-                    ent.update(cx, |app, cx| {
-                        let rt = Arc::clone(&app.runtime);
-                        let id_run = id.clone();
-                        cx.spawn_in(window, async move |this, cx| {
-                            let res = cx
-                                .background_spawn(async move {
-                                    rt.block_on(async { rt.delete_workspace(&id_run).await })
-                                })
-                                .await;
-                            let _ = this.update_in(cx, |app, window, cx| {
-                                app.surface = ActiveMainSurface::WorkspaceMatrix;
-                                app.matrix_selected_keys.clear();
-                                app.sync_from_runtime(cx);
-                                app.sync_inspector_ws_name(window, cx);
-                                match res {
-                                    Ok(()) => window.push_notification(
-                                        (NotificationType::Success, "已移除 Workspace 并切换至相邻工作区"),
-                                        cx,
-                                    ),
-                                    Err(err) => window.push_notification(
-                                        (NotificationType::Error, err.to_string()),
-                                        cx,
-                                    ),
-                                }
-                            });
-                        })
-                        .detach();
-                    });
-                    true
-                })
-        });
-    }
-
-    pub fn open_clone_or_init_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dialog_primary_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.dialog_secondary_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        let url_in = self.dialog_primary_input.clone();
-        let path_in = self.dialog_secondary_input.clone();
-        let entity = cx.entity().clone();
-
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let u = url_in.clone();
-            let p = path_in.clone();
-            let ent = entity.clone();
-            configure_container_dialog(dialog, 480.0)
-                .title("克隆远程仓库或初始化本地仓库")
-                .centered()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2p5()
-                        .text_xs()
-                        .child("远程 Git 地址（若留空则直接初始化新本地仓库 git init）：")
-                        .child(Input::new(&u).h(px(CONTROL_H_REGULAR)))
-                        .child("本地目标文件夹绝对路径（须为空目录或尚未创建的目录）：")
-                        .child(Input::new(&p).h(px(CONTROL_H_REGULAR))),
-                )
-                .footer({
-                    let e = ent.clone();
-                    let u_f = u.clone();
-                    let p_f = p.clone();
-                    DialogFooter::new()
-                        .child(
-                            flat_bordered_button(
-                                "clone-cancel",
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                                cx,
-                            )
-                            .label("取消")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            style_rect_button(
-                                Button::new("clone-submit").primary(),
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                            )
-                            .label("执行并加入 Workspace")
-                                .on_click(move |_, window, cx| {
-                                    let url = u_f.read(cx).value().trim().to_string();
-                                    let dest = p_f.read(cx).value().trim().to_string();
-                                    if dest.is_empty() {
-                                        return;
-                                    }
-                                    window.close_dialog(cx);
-                                    e.update(cx, |app, cx| {
-                                        let rt = Arc::clone(&app.runtime);
-                                        cx.spawn_in(window, async move |this, cx| {
-                                            let res = cx
-                                                .background_spawn(async move {
-                                                    rt.block_on(async {
-                                                        let pb = PathBuf::from(dest);
-                                                        if url.is_empty() {
-                                                            rt.init_and_add_to_workspace(pb).await
-                                                        } else {
-                                                            rt.clone_and_add_to_workspace(&url, pb)
-                                                                .await
-                                                        }
-                                                    })
-                                                })
-                                                .await;
-                                            let _ = this.update_in(cx, |app, window, cx| {
-                                                app.sync_from_runtime(cx);
-                                                if let Err(err) = res {
-                                                    window.push_notification(
-                                                        (NotificationType::Error, err.to_string()),
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        })
-                                        .detach();
-                                    });
-                                }),
-                        )
-                })
-        });
-    }
-
-    pub fn open_create_branch_dialog(
-        &mut self,
-        target: RepositoryTarget,
-        start_point: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.dialog_primary_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        let input = self.dialog_primary_input.clone();
-        let entity = cx.entity().clone();
-
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let inp = input.clone();
-            let ent = entity.clone();
-            let t = target.clone();
-            let sp = start_point.clone();
-            configure_container_dialog(dialog, 420.0)
-                .title("新建并检出分支")
-                .centered()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .text_xs()
-                        .child(format!("起点: {}", sp.as_deref().unwrap_or("当前 HEAD")))
-                        .child(Input::new(&inp).h(px(CONTROL_H_REGULAR))),
-                )
-                .footer({
-                    let e = ent.clone();
-                    let i = inp.clone();
-                    let t_c = t.clone();
-                    let sp_c = sp.clone();
-                    DialogFooter::new()
-                        .child(
-                            flat_bordered_button(
-                                "br-new-cancel",
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                                cx,
-                            )
-                            .label("取消")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            style_rect_button(
-                                Button::new("br-new-ok").primary(),
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                            )
-                            .label("创建并切换")
-                                .on_click(move |_, window, cx| {
-                                    let name = i.read(cx).value().trim().to_string();
-                                    if name.is_empty() {
-                                        return;
-                                    }
-                                    window.close_dialog(cx);
-                                    e.update(cx, |app, cx| {
-                                        app.request_command_with_preflight(
-                                            GitNestCommand::CreateBranch {
-                                                target: t_c.clone(),
-                                                branch: name,
-                                                start_point: sp_c.clone(),
-                                                checkout: true,
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }),
-                        )
-                })
-        });
-    }
-
-    pub fn open_create_worktree_dialog(
-        &mut self,
-        repository_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let suggested_path = self
-            .runtime_snap
-            .workspace
-            .worktrees
-            .iter()
-            .find(|w| w.repository_id == repository_id && w.is_primary)
-            .and_then(|wt| {
-                let p = Path::new(&wt.path);
-                let parent = p.parent()?;
-                let name = p.file_name()?.to_string_lossy();
-                Some(parent.join(format!("{name}-wt-new")).to_string_lossy().into_owned())
-            })
-            .unwrap_or_default();
-        self.dialog_primary_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.dialog_secondary_input
-            .update(cx, |s, cx| s.set_value(suggested_path, window, cx));
-        let branch_in = self.dialog_primary_input.clone();
-        let path_in = self.dialog_secondary_input.clone();
-        let entity = cx.entity().clone();
-
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let b_in = branch_in.clone();
-            let p_in = path_in.clone();
-            let ent = entity.clone();
-            let repo = repository_id.clone();
-            configure_container_dialog(dialog, 480.0)
-                .title("新建关联工作树 (Linked Worktree)")
-                .centered()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .text_xs()
-                        .child("新分支名称（将基于当前 HEAD 自动新建 -b）：")
-                        .child(Input::new(&b_in).h(px(CONTROL_H_REGULAR)))
-                        .child("新 Worktree 磁盘目录绝对路径：")
-                        .child(Input::new(&p_in).h(px(CONTROL_H_REGULAR))),
-                )
-                .footer({
-                    let e = ent.clone();
-                    let bi = b_in.clone();
-                    let pi = p_in.clone();
-                    let r_id = repo.clone();
-                    DialogFooter::new()
-                        .child(
-                            flat_bordered_button(
-                                "wt-new-cancel",
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                                cx,
-                            )
-                            .label("取消")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            style_rect_button(
-                                Button::new("wt-new-ok").primary(),
-                                CONTROL_H_REGULAR,
-                                false,
-                                1200.0,
-                            )
-                            .label("预检并创建")
-                                .on_click(move |_, window, cx| {
-                                    let br = bi.read(cx).value().trim().to_string();
-                                    let np = pi.read(cx).value().trim().to_string();
-                                    if br.is_empty() || np.is_empty() {
-                                        return;
-                                    }
-                                    window.close_dialog(cx);
-                                    e.update(cx, |app, cx| {
-                                        app.request_command_with_preflight(
-                                            GitNestCommand::CreateWorktree {
-                                                repository_id: r_id.clone(),
-                                                new_path: np,
-                                                branch: br,
-                                                create_new_branch: true,
-                                                start_point: None,
-                                            },
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }),
-                        )
-                })
-        });
-    }
-
-    pub fn open_quick_jump_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.quick_jump_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        let items = build_global_search_items(self);
-        let entity = cx.entity().clone();
-        let input = self.quick_jump_input.clone();
-        let panel = cx.new(|cx| GlobalSearchPanel::new(entity, input.clone(), items, cx));
-        let initial_focus = std::cell::Cell::new(true);
-
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if initial_focus.replace(false) {
-                input.update(cx, |s, cx| s.focus(window, cx));
-            }
-            configure_info_dialog(dialog, 600.0, true)
-                .title("全局搜索与命令面板 (Ctrl+K)")
-                .centered()
-                .child(panel.clone())
-        });
-    }
-
-    pub fn preferred_editor_kind(&self) -> ExternalToolKind {
-        self.discovered_tools
-            .iter()
-            .find(|t| t.kind.is_editor())
-            .map(|t| t.kind)
-            .unwrap_or(ExternalToolKind::Explorer)
-    }
-
-    pub fn launch_external_tool(
-        &self,
-        kind: ExternalToolKind,
-        worktree_path: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Err(err) = ExternalToolLauncher::open_directory(kind, Path::new(worktree_path)) {
-            window.push_notification((NotificationType::Warning, err.to_string()), cx);
-        }
-    }
-
-    pub fn launch_preferred_terminal(
-        &self,
-        worktree_path: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let dir = Path::new(worktree_path);
-        if let Some(pref) = self.runtime_snap.settings.general.default_terminal_kind {
-            let mapped = match pref {
-                ExternalTerminalKind::WindowsTerminal => ExternalToolKind::WindowsTerminal,
-                ExternalTerminalKind::PowerShell | ExternalTerminalKind::Cmd => {
-                    ExternalToolKind::PowerShell
-                }
-                ExternalTerminalKind::GitBash => ExternalToolKind::GitBash,
-            };
-            if ExternalToolLauncher::open_directory(mapped, dir).is_ok() {
-                return;
-            }
-        }
-        for candidate in [
-            ExternalToolKind::WindowsTerminal,
-            ExternalToolKind::PowerShell,
-            ExternalToolKind::GitBash,
-        ] {
-            if ExternalToolLauncher::open_directory(candidate, dir).is_ok() {
-                return;
-            }
-        }
-        window.push_notification((NotificationType::Warning, "未找到可用的本地终端程序"), cx);
+    pub fn should_show_page_skeleton(&self) -> bool {
+        self.workspace_busy_op == Some("switching")
+            || (!self.workspace_restored
+                && !self.runtime_snap.workspace.roots().is_empty()
+                && self.runtime_snap.workspace.repositories.is_empty())
     }
 }
 
 impl Render for GitNestApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_worktree_ui_scopes(window, cx);
+        self.sync_branches_ui_scope(window, cx);
+        self.sync_sidebar_ui_scope(window, cx);
+        self.sync_workspace_view_scope(window, cx);
+        self.sync_global_search_index(window, cx);
         self.refresh_debug_snapshot(window, cx);
         let full_page = self.surface.is_full_page();
         let show_sidebar = !full_page && !self.sidebar_collapsed;
         let show_inspector = !full_page && self.inspector_open;
+        let show_skeleton = self.should_show_page_skeleton();
+        let p = GitNestPalette::from_cx(cx);
 
         div()
             .id("gitnest-root-shell")
+            .test_support()
+            .relative()
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.surface == ActiveMainSurface::RepositoryWorkbench
+                    && this.repo_tab == RepoWorkbenchTab::History
+                    && this.root_focus.is_focused(window)
+                    && !window.has_active_dialog(cx)
+                {
+                    match ev.keystroke.key.as_str() {
+                        "up" | "arrowup" => this.step_history_commit_selection(-1, window, cx),
+                        "down" | "arrowdown" => this.step_history_commit_selection(1, window, cx),
+                        _ => {}
+                    }
+                }
+            }))
             .font_family("Segoe UI")
             .flex()
             .flex_col()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                let ctrl = ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform;
-                let shift = ev.keystroke.modifiers.shift;
-                let key = ev.keystroke.key.as_str();
-                if ctrl && key.eq_ignore_ascii_case("k") {
-                    this.open_quick_jump_dialog(window, cx);
-                } else if ctrl && key.eq_ignore_ascii_case("b") {
-                    this.toggle_sidebar_collapsed(cx);
-                } else if ctrl
-                    && key.eq_ignore_ascii_case("f")
-                    && this.surface == ActiveMainSurface::RepositoryWorkbench
-                {
-                    this.open_diff_search(window, cx);
-                } else if key.eq_ignore_ascii_case("f3") && this.diff_search_open {
-                    this.move_diff_search_hit(if shift { -1 } else { 1 }, cx);
-                } else if key.eq_ignore_ascii_case("escape") {
-                    if this.diff_search_open {
-                        this.close_diff_search(window, cx);
-                    } else if this.surface == ActiveMainSurface::RepositoryWorkbench
-                        && this.repo_tab == RepoWorkbenchTab::History
-                    {
-                        if this.commit_drawer_file.is_some() {
-                            this.commit_drawer_file = None;
-                            cx.notify();
-                        } else if this.history_detail_open && this.inspector_open {
-                            this.history_detail_open = false;
-                            this.inspector_open = false;
-                            cx.notify();
-                        } else if this.history_filter_open {
-                            this.history_filter_open = false;
-                            cx.notify();
-                        }
-                    }
-                } else if key.eq_ignore_ascii_case("f5") {
-                    this.trigger_manual_refresh(window, cx);
-                }
-            }))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                let dirs: Vec<PathBuf> = paths
-                    .paths()
-                    .iter()
-                    .filter(|p| p.is_dir())
-                    .cloned()
-                    .collect();
-                this.add_dropped_directories(dirs, window, cx);
-            }))
             .child(self.render_title_bar(window, cx))
             .child(
                 div()
@@ -3392,8 +1486,17 @@ impl Render for GitNestApp {
                                     .flex_1()
                                     .w_full()
                                     .overflow_hidden()
-                                    .child(
-                                        div().flex_1().size_full().overflow_hidden().child(
+                                    .child(div().flex_1().size_full().overflow_hidden().child(
+                                        if show_skeleton {
+                                            render_page_loading_skeleton(
+                                                self.surface,
+                                                self.workspace_tab,
+                                                self.repo_tab,
+                                                self.runtime_snap.settings.diff.commit_panel_height,
+                                                p,
+                                            )
+                                            .into_any_element()
+                                        } else {
                                             match self.surface {
                                                 ActiveMainSurface::WorkspaceMatrix => self
                                                     .render_workspace_matrix_view(window, cx)
@@ -3407,9 +1510,9 @@ impl Render for GitNestApp {
                                                 ActiveMainSurface::Settings => self
                                                     .render_settings_view(window, cx)
                                                     .into_any_element(),
-                                            },
-                                        ),
-                                    )
+                                            }
+                                        },
+                                    ))
                                     .when(show_inspector, |el| {
                                         el.child(self.render_detail_inspector(window, cx))
                                     }),
@@ -3417,75 +1520,8 @@ impl Render for GitNestApp {
                     ),
             )
             .child(self.render_status_bar(window, cx))
-    }
-}
-
-/// 在不裁剪任何 Hunk 的前提下提取 Unified Patch 中全部匹配项的 1-based 源码行坐标
-pub(crate) fn collect_patch_search_hits(
-    file_path: &str,
-    patch: &str,
-    kw_lower: &str,
-) -> Vec<(String, DiffSide, u32)> {
-    let mut hits = Vec::new();
-    let mut old_line: u32 = 0;
-    let mut new_line: u32 = 0;
-    let mut in_hunk = false;
-
-    for raw in patch.lines() {
-        if let Some(rest) = raw.strip_prefix("@@ -") {
-            let mut parts = rest.split_whitespace();
-            if let (Some(old_spec), Some(new_spec)) = (parts.next(), parts.next()) {
-                old_line = old_spec
-                    .split(',')
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(1);
-                new_line = new_spec
-                    .trim_start_matches('+')
-                    .split(',')
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or(1);
-                in_hunk = true;
-            }
-            continue;
-        }
-        if !in_hunk || raw.starts_with("\\ No newline") {
-            continue;
-        }
-        if let Some(added) = raw.strip_prefix('+') {
-            if !raw.starts_with("+++") {
-                if added.to_lowercase().contains(kw_lower) {
-                    hits.push((file_path.to_string(), DiffSide::Modified, new_line));
-                }
-                new_line += 1;
-            }
-        } else if let Some(removed) = raw.strip_prefix('-') {
-            if !raw.starts_with("---") {
-                if removed.to_lowercase().contains(kw_lower) {
-                    hits.push((file_path.to_string(), DiffSide::Original, old_line));
-                }
-                old_line += 1;
-            }
-        } else if let Some(ctx) = raw.strip_prefix(' ') {
-            if ctx.to_lowercase().contains(kw_lower) {
-                hits.push((file_path.to_string(), DiffSide::Modified, new_line));
-            }
-            old_line += 1;
-            new_line += 1;
-        }
-    }
-    hits
-}
-
-fn change_entry_section(change: &gitnest_core::ChangedPath) -> StagingSection {
-    if change.is_conflicted() {
-        StagingSection::Conflicted
-    } else if change.is_staged() {
-        StagingSection::Staged
-    } else if change.is_unstaged() {
-        StagingSection::Unstaged
-    } else {
-        StagingSection::Untracked
+            .when(self.global_search_open, |el| {
+                el.child(self.render_global_search_modal(window, cx))
+            })
     }
 }
