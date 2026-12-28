@@ -1,3 +1,4 @@
+use crate::ui_primitives::GnButtonCursorExt as _;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use gitnest_core::{
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
     scroll::ScrollableElement as _,
@@ -2122,7 +2123,7 @@ fn render_unconfigured_or_empty_block(
                             true,
                             1200.0,
                         )
-                        .disabled(busy)
+                        .gn_disabled(busy)
                         .icon(icon_plus())
                         .label("创建 Workspace")
                         .on_click(cx.listener(|this, _, window, cx| {

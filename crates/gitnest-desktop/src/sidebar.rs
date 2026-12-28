@@ -1,3 +1,4 @@
+use crate::ui_primitives::GnButtonCursorExt as _;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -5,13 +6,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::app::{ActiveMainSurface, GitNestApp};
+use crate::app_icons::{OpenInEntry, build_open_in_entries};
 use crate::icons::{
-    icon_branch, icon_check, icon_file_code, icon_layers, icon_more, icon_plus, icon_refresh,
-    icon_repository, icon_settings, icon_sidebar_collapse, icon_sidebar_expand, icon_tag,
-    icon_warning,
+    icon_branch, icon_check, icon_external, icon_file_code, icon_layers, icon_more, icon_plus,
+    icon_refresh, icon_repository, icon_settings, icon_sidebar_collapse, icon_sidebar_expand,
+    icon_tag, icon_warning,
 };
 use crate::menu_popover::{
-    gitnest_menu_popover, menu_heading, menu_item, menu_separator, render_external_tool_badge,
+    MENU_SURFACE_WIDTH_PX, gitnest_menu_popover, menu_heading, menu_item, menu_separator,
+    render_external_tool_badge,
 };
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::{
@@ -20,12 +23,12 @@ use crate::ui_primitives::{
     primary_button_variant, push_app_toast, style_rect_button, viewport_width_px,
 };
 use gitnest_core::{
-    ExternalToolKind, RepositoryGroup, RepositoryStatusSnapshot, RepositoryTarget, Workspace,
-    WorkspaceFacetFilter, WorkspaceScanIssueCode, WorkspaceWorktree, normalize_tapd_keyword,
+    RepositoryGroup, RepositoryStatusSnapshot, RepositoryTarget, Workspace, WorkspaceFacetFilter,
+    WorkspaceScanIssueCode, WorkspaceWorktree, normalize_tapd_keyword,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+    Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogFooter,
     input::{Input, InputState},
@@ -492,6 +495,7 @@ impl GitNestApp {
         let entity = cx.entity().clone();
 
         let trigger = Button::new("sidebar-ws-switcher")
+            .cursor_pointer()
             .custom(flat_ghost_variant(cx, p.text))
             .min_h(px(58.))
             .w_full()
@@ -726,88 +730,93 @@ impl GitNestApp {
                     ),
             )
             .child(
-                gitnest_menu_popover("sidebar-repo-filter-popover", 184.0, Anchor::TopRight, p)
-                    .trigger(filter_trigger)
-                    .content(move |_, _, cx| {
-                        let pop = cx.entity().downgrade();
-                        let p = GitNestPalette::from_cx(cx);
-                        let (e_chg, e_grp) = (entity.clone(), entity.clone());
-                        let chg_icon = if show_changed_only {
-                            icon_layers().xsmall().into_any_element()
-                        } else {
-                            icon_file_code().xsmall().into_any_element()
-                        };
-                        let chg_label = if show_changed_only {
-                            "全部仓库"
-                        } else {
-                            "变更仓库"
-                        };
-                        let grp_icon = if all_groups_have_expanded {
-                            icon_sidebar_collapse().xsmall().into_any_element()
-                        } else {
-                            icon_sidebar_expand().xsmall().into_any_element()
-                        };
-                        let grp_label = if all_groups_have_expanded {
-                            "收起分组"
-                        } else {
-                            "展开分组"
-                        };
-                        let grp_tip = if all_groups_have_expanded {
-                            "收起所有仓库分组"
-                        } else {
-                            "展开所有仓库分组"
-                        };
+                gitnest_menu_popover(
+                    "sidebar-repo-filter-popover",
+                    MENU_SURFACE_WIDTH_PX,
+                    Anchor::TopLeft,
+                    p,
+                )
+                .trigger(filter_trigger)
+                .content(move |_, _, cx| {
+                    let pop = cx.entity().downgrade();
+                    let p = GitNestPalette::from_cx(cx);
+                    let (e_chg, e_grp) = (entity.clone(), entity.clone());
+                    let chg_icon = if show_changed_only {
+                        icon_layers().with_size(px(15.)).into_any_element()
+                    } else {
+                        icon_file_code().with_size(px(15.)).into_any_element()
+                    };
+                    let chg_label = if show_changed_only {
+                        "全部仓库"
+                    } else {
+                        "变更仓库"
+                    };
+                    let grp_icon = if all_groups_have_expanded {
+                        icon_sidebar_collapse()
+                            .with_size(px(15.))
+                            .into_any_element()
+                    } else {
+                        icon_sidebar_expand().with_size(px(15.)).into_any_element()
+                    };
+                    let grp_label = if all_groups_have_expanded {
+                        "收起分组"
+                    } else {
+                        "展开分组"
+                    };
+                    let grp_tip = if all_groups_have_expanded {
+                        "收起所有仓库分组"
+                    } else {
+                        "展开所有仓库分组"
+                    };
 
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(menu_item(
-                                "sb-filter-toggle-changed",
-                                pop.clone(),
-                                Some(chg_icon),
-                                chg_label,
-                                None,
-                                false,
-                                false,
-                                false,
-                                p,
-                                move |_, cx| {
-                                    e_chg.update(cx, |app, cx| {
-                                        app.toggle_sidebar_changed_repositories_only(cx);
-                                    });
-                                },
-                            ))
-                            .when(has_visible_groups, |el| {
-                                el.child(
-                                    div()
-                                        .id("sb-filter-toggle-groups-wrap")
-                                        .w_full()
-                                        .child(menu_item(
-                                            "sb-filter-toggle-groups",
-                                            pop,
-                                            Some(grp_icon),
-                                            grp_label,
-                                            None,
-                                            false,
-                                            false,
-                                            false,
-                                            p,
-                                            move |_, cx| {
-                                                e_grp.update(cx, |app, cx| {
-                                                    app.toggle_all_groups_collapsed(
-                                                        all_groups_have_expanded,
-                                                        cx,
-                                                    );
-                                                });
-                                            },
-                                        ))
-                                        .tooltip(move |win, cx| {
-                                            Tooltip::new(grp_tip).build(win, cx)
-                                        }),
-                                )
-                            })
-                    }),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(menu_item(
+                            "sb-filter-toggle-changed",
+                            pop.clone(),
+                            Some(chg_icon),
+                            chg_label,
+                            None,
+                            false,
+                            false,
+                            false,
+                            p,
+                            move |_, cx| {
+                                e_chg.update(cx, |app, cx| {
+                                    app.toggle_sidebar_changed_repositories_only(cx);
+                                });
+                            },
+                        ))
+                        .when(has_visible_groups, |el| {
+                            el.child(
+                                div()
+                                    .id("sb-filter-toggle-groups-wrap")
+                                    .w_full()
+                                    .child(menu_item(
+                                        "sb-filter-toggle-groups",
+                                        pop,
+                                        Some(grp_icon),
+                                        grp_label,
+                                        None,
+                                        false,
+                                        false,
+                                        false,
+                                        p,
+                                        move |_, cx| {
+                                            e_grp.update(cx, |app, cx| {
+                                                app.toggle_all_groups_collapsed(
+                                                    all_groups_have_expanded,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ))
+                                    .tooltip(move |win, cx| Tooltip::new(grp_tip).build(win, cx)),
+                            )
+                        })
+                }),
             )
     }
 
@@ -946,7 +955,7 @@ impl GitNestApp {
             .or_else(|| ws.additional_roots.first().map(|r| r.path.clone()));
         let busy = self.workspace_busy_op.is_some();
         let can_del_ws = self.runtime_snap.catalog.workspaces.len() > 1 && !busy;
-        let tools: Vec<ExternalToolKind> = self.discovered_tools.iter().map(|t| t.kind).collect();
+        let tools: Vec<OpenInEntry> = build_open_in_entries(&self.discovered_tools);
         let entity_ctx = cx.entity().clone();
 
         div()
@@ -1133,7 +1142,7 @@ impl GitNestApp {
         let entity = cx.entity().clone();
         let selected_key = self.current_target().map(|t| t.key());
         let ws = &self.runtime_snap.workspace;
-        let tools: Vec<ExternalToolKind> = self.discovered_tools.iter().map(|t| t.kind).collect();
+        let tools: Vec<OpenInEntry> = build_open_in_entries(&self.discovered_tools);
         let busy = self.workspace_busy_op.is_some();
 
         let is_dragging = self
@@ -1375,7 +1384,7 @@ impl GitNestApp {
                         cx,
                     )
                     .w_full()
-                    .disabled(busy)
+                    .gn_disabled(busy)
                     .icon(IconName::Plus)
                     .label("添加目录")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1388,7 +1397,7 @@ impl GitNestApp {
                     .border_1()
                     .border_color(p.border)
                     .bg(p.surface_2)
-                    .disabled(busy || !has_ws_roots)
+                    .gn_disabled(busy || !has_ws_roots)
                     .icon(icon_refresh())
                     .tooltip("重新扫描 Workspace")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1424,7 +1433,7 @@ fn render_sidebar_repository_row(
     selected: bool,
     is_root_repo: bool,
     busy: bool,
-    tools: Vec<ExternalToolKind>,
+    tools: Vec<OpenInEntry>,
     p: GitNestPalette,
     cx: &mut Context<GitNestApp>,
 ) -> impl IntoElement + use<> {
@@ -1507,7 +1516,7 @@ fn render_sidebar_repository_row(
                 .items_center()
                 .justify_center()
                 .text_color(p.text_soft)
-                .child(icon_repository().xsmall())
+                .child(icon_repository().with_size(px(13.)))
                 .when_some(dot_color, |el, dot_bg| {
                     el.child(
                         div()
@@ -1572,22 +1581,23 @@ fn attach_open_in_submenu(
     menu: PopupMenu,
     entity: Entity<GitNestApp>,
     dir_path: String,
-    tools: Vec<ExternalToolKind>,
+    entries: Vec<OpenInEntry>,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let mut all_tools = tools;
-    if !all_tools.contains(&ExternalToolKind::Explorer) {
-        all_tools.push(ExternalToolKind::Explorer);
-    }
     menu.submenu_with_icon(
-        Some(Icon::new(IconName::ExternalLink).small()),
+        Some(icon_external().with_size(px(14.))),
         "打开方式",
         window,
         cx,
         move |mut sub, _, _| {
-            for kind in &all_tools {
-                let k = *kind;
+            sub = sub
+                .min_w(px(MENU_SURFACE_WIDTH_PX))
+                .max_w(px(MENU_SURFACE_WIDTH_PX));
+            for entry in &entries {
+                let k = entry.kind;
+                let exe = entry.executable.clone();
+                let lbl = entry.label;
                 let ent = entity.clone();
                 let target_dir = dir_path.clone();
                 sub = sub.item(
@@ -1596,8 +1606,8 @@ fn attach_open_in_submenu(
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(render_external_tool_badge(k))
-                            .child(k.label())
+                            .child(render_external_tool_badge(k, exe.as_deref()))
+                            .child(lbl)
                     })
                     .on_click(move |_, window, cx| {
                         ent.update(cx, |app, cx| {
@@ -1616,7 +1626,7 @@ fn build_workspace_root_context_menu(
     mut menu: PopupMenu,
     entity: Entity<GitNestApp>,
     root_path_opt: Option<String>,
-    tools: Vec<ExternalToolKind>,
+    tools: Vec<OpenInEntry>,
     busy: bool,
     can_del_ws: bool,
     window: &mut Window,
@@ -1630,6 +1640,8 @@ fn build_workspace_root_context_menu(
         entity,
     );
     menu = menu
+        .min_w(px(MENU_SURFACE_WIDTH_PX))
+        .max_w(px(MENU_SURFACE_WIDTH_PX))
         .item(
             PopupMenuItem::new("修改显示名称")
                 .disabled(busy)
@@ -1684,13 +1696,16 @@ fn build_sidebar_row_context_menu(
     wt_path: String,
     is_root_repo: bool,
     busy: bool,
-    tools: Vec<ExternalToolKind>,
+    tools: Vec<OpenInEntry>,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let e_open = entity.clone();
     let e_rm = entity;
     let rm_path = wt_path.clone();
+    menu = menu
+        .min_w(px(MENU_SURFACE_WIDTH_PX))
+        .max_w(px(MENU_SURFACE_WIDTH_PX));
     menu = attach_open_in_submenu(menu, e_open, wt_path, tools, window, cx);
     let rm_label = if is_root_repo {
         "Workspace 根仓库"
@@ -1821,7 +1836,7 @@ impl GitNestApp {
                                 true,
                                 1200.0,
                             )
-                            .disabled(empty)
+                            .gn_disabled(empty)
                             .icon(icon_check())
                             .label("保存分组名称")
                             .on_click(move |_, window, cx| {
@@ -1921,7 +1936,7 @@ impl GitNestApp {
                                 true,
                                 1200.0,
                             )
-                            .disabled(save_disabled)
+                            .gn_disabled(save_disabled)
                             .icon(icon_check())
                             .label("保存名称")
                             .on_click(move |_, window, cx| {

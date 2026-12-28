@@ -136,6 +136,22 @@ pub fn danger_strong_button_variant(cx: &App) -> ButtonCustomVariant {
         .active(hover_bg)
 }
 
+/// 对齐旧版 `primitives.css:15, 102`：启用态按钮使用 `cursor: pointer`，禁用态同步 `disabled(true)` 与 `cursor: not-allowed`。
+pub trait GnButtonCursorExt {
+    fn gn_disabled(self, disabled: bool) -> Self;
+}
+
+impl GnButtonCursorExt for Button {
+    fn gn_disabled(self, disabled: bool) -> Self {
+        use gpui_kit::component::Disableable as _;
+        if disabled {
+            self.disabled(true).cursor_not_allowed()
+        } else {
+            self.disabled(false).cursor_pointer()
+        }
+    }
+}
+
 pub fn style_rect_button(btn: Button, height: f32, compact: bool, viewport_w: f32) -> Button {
     let h_pad = if compact {
         CONTROL_PX_COMPACT
@@ -146,6 +162,7 @@ pub fn style_rect_button(btn: Button, height: f32, compact: bool, viewport_w: f3
         .px(px(h_pad))
         .gap(px(BUTTON_ICON_GAP))
         .rounded(px(RADIUS_MD))
+        .cursor_pointer()
 }
 
 pub fn flat_bordered_button(
@@ -190,6 +207,7 @@ pub fn flat_icon_button(id: impl Into<ElementId>, size_px: f32, active: bool, cx
         .h(px(hit))
         .p(px(0.))
         .rounded(px(RADIUS_MD))
+        .cursor_pointer()
         .custom(
             ButtonCustomVariant::new(cx)
                 .color(bg)

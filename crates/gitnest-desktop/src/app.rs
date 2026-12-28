@@ -237,6 +237,7 @@ pub struct GitNestApp {
     pub standalone_diff_state: Entity<DiffState>,
     pub last_diff_patch: Option<(bool, String, String)>,
     pub diff_search_open: bool,
+    pub diff_search_focused: bool,
     pub diff_search_hits: Vec<(String, DiffSide, u32)>,
     pub diff_search_active_ix: usize,
     pub diff_collapsed_sections: HashSet<StagingSection>,
@@ -505,6 +506,7 @@ impl GitNestApp {
             standalone_diff_state,
             last_diff_patch: None,
             diff_search_open: false,
+            diff_search_focused: false,
             diff_search_hits: Vec::new(),
             diff_search_active_ix: 0,
             diff_collapsed_sections: HashSet::new(),
@@ -838,8 +840,11 @@ impl GitNestApp {
         ));
         subs.push(
             cx.subscribe(changes_diff_filter_input, |this, _, ev: &InputEvent, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.recompute_diff_search_hits(cx);
+                match ev {
+                    InputEvent::Change => this.recompute_diff_search_hits(cx),
+                    InputEvent::Focus => this.diff_search_focused = true,
+                    InputEvent::Blur => this.diff_search_focused = false,
+                    _ => {}
                 }
                 cx.notify();
             }),

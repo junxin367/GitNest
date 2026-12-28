@@ -23,7 +23,7 @@ use gitnest_runtime::{RuntimeSnapshot, WorkspaceRuntime};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
     Sizable as _, StyledExt as _,
-    button::Button,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     scroll::ScrollableElement as _,
@@ -1005,16 +1005,71 @@ impl GitNestApp {
                                 gitnest_menu_popover(
                                     "settings-terminal-popover",
                                     320.0,
-                                    Anchor::BottomLeft,
+                                    Anchor::TopLeft,
                                     p,
                                 )
                                 .trigger(
                                     Button::new("settings-terminal-select")
-                                        .outline()
+                                        .cursor_pointer()
+                                        .accessibility_label(cur_label.clone())
                                         .h(px(CONTROL_H_REGULAR))
                                         .w(px(320.))
-                                        .icon(icon_terminal())
-                                        .label(cur_label),
+                                        .p(px(0.))
+                                        .rounded(px(8.))
+                                        .custom(
+                                            ButtonCustomVariant::new(cx)
+                                                .color(transparent_black())
+                                                .foreground(p.text)
+                                                .hover(transparent_black())
+                                                .active(transparent_black()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h_full()
+                                                .px_3()
+                                                .rounded(px(8.))
+                                                .bg(p.surface_2)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .hover(move |s| {
+                                                    s.bg(p.surface_hover).border_color(p.accent)
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .text_color(p.text)
+                                                        .child(
+                                                            div()
+                                                                .text_color(p.muted)
+                                                                .child(
+                                                                    icon_terminal()
+                                                                        .with_size(px(14.)),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .truncate()
+                                                                .child(cur_label),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(p.muted)
+                                                        .child(
+                                                            icon_chevron().with_size(px(14.)),
+                                                        ),
+                                                ),
+                                        ),
                                 )
                                 .content(move |_, _, cx| {
                                     let weak_pop = cx.entity().downgrade();

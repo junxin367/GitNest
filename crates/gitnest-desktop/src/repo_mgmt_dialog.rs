@@ -1,6 +1,7 @@
 use crate::app::GitNestApp;
 use crate::icons::{icon_branch, icon_tag, icon_warning};
 use crate::theme::GitNestPalette;
+use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
     CONTROL_H_COMPACT, CONTROL_H_REGULAR, configure_busy_dialog, configure_info_dialog,
     danger_strong_button_variant, empty_state_block, flat_bordered_button, no_results_state_block,
@@ -11,7 +12,7 @@ use gitnest_git::{InspectedManagementState, InspectedRemote};
 use gitnest_runtime::{RepoManagementAction, RepoManagementPreflight, WorkspaceRuntime};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+    IconName, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogFooter,
     diff::{Diff, DiffChangeIndicator, DiffFile, DiffState},
@@ -520,7 +521,7 @@ impl RepoManagementPanel {
                             1200.0,
                             cx,
                         )
-                        .disabled(busy)
+                        .gn_disabled(busy)
                         .label("返回编辑")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.preflight = None;
@@ -535,7 +536,7 @@ impl RepoManagementPanel {
                             true,
                             1200.0,
                         )
-                        .disabled(busy)
+                        .gn_disabled(busy)
                         .label(confirm_lbl)
                         .on_click(cx.listener(|this, _, win, cx| {
                             this.execute_confirmed(win, cx);
@@ -600,7 +601,7 @@ impl RepoManagementPanel {
                         true,
                         1200.0,
                     )
-                    .disabled(save_disabled)
+                    .gn_disabled(save_disabled)
                     .label("保存远程")
                     .on_click(cx.listener(move |this, _, win, cx| {
                         let nm = this.remote_name_in.read(cx).value().trim().to_string();
@@ -707,7 +708,7 @@ impl RepoManagementPanel {
                             1200.0,
                             cx,
                         )
-                        .disabled(busy)
+                        .gn_disabled(busy)
                         .label("编辑")
                         .on_click(cx.listener(move |this, _, win, cx| {
                             this.edit_remote(n_ed.clone(), u_ed.clone(), win, cx);
@@ -721,7 +722,7 @@ impl RepoManagementPanel {
                             1200.0,
                             cx,
                         )
-                        .disabled(busy)
+                        .gn_disabled(busy)
                         .label("删除远程")
                         .on_click(cx.listener(move |this, _, win, cx| {
                             this.prepare_action(
@@ -797,7 +798,7 @@ impl RepoManagementPanel {
                         true,
                         1200.0,
                     )
-                    .disabled(create_disabled)
+                    .gn_disabled(create_disabled)
                     .label("创建标签")
                     .on_click(cx.listener(|this, _, win, cx| {
                         let name = this.tag_name_in.read(cx).value().trim().to_string();
@@ -847,7 +848,7 @@ impl RepoManagementPanel {
                                     1200.0,
                                     cx,
                                 )
-                                .disabled(busy)
+                                .gn_disabled(busy)
                                 .when(active, |b| b.border_color(p.accent).bg(p.accent_soft))
                                 .label(rn.clone())
                                 .on_click(cx.listener(
@@ -940,7 +941,7 @@ impl RepoManagementPanel {
                             1200.0,
                             cx,
                         )
-                        .disabled(push_disabled)
+                        .gn_disabled(push_disabled)
                         .label("推送标签")
                         .on_click(cx.listener(move |this, _, win, cx| {
                             this.prepare_action(
@@ -962,7 +963,7 @@ impl RepoManagementPanel {
                             1200.0,
                             cx,
                         )
-                        .disabled(busy)
+                        .gn_disabled(busy)
                         .label("删除本地标签")
                         .on_click(cx.listener(move |this, _, win, cx| {
                             this.prepare_action(
@@ -1339,7 +1340,7 @@ impl Render for RepoTagActionPanel {
                                 1200.0,
                                 cx,
                             )
-                            .disabled(busy)
+                            .gn_disabled(busy)
                             .when(active, |b| b.border_color(p.accent).bg(p.accent_soft))
                             .label(rn.clone())
                             .on_click(cx.listener(
@@ -1590,7 +1591,7 @@ impl GitNestApp {
                                         1200.0,
                                         cx,
                                     )
-                                    .disabled(busy)
+                                    .gn_disabled(busy)
                                     .label("刷新")
                                     .on_click(
                                         move |_, win, cx| {
@@ -1606,7 +1607,7 @@ impl GitNestApp {
                                         1200.0,
                                         cx,
                                     )
-                                    .disabled(busy)
+                                    .gn_disabled(busy)
                                     .label("关闭")
                                     .on_click(|_, w, cx| w.close_dialog(cx)),
                                 ),
@@ -1676,7 +1677,7 @@ impl GitNestApp {
                             1200.0,
                         )
                     }
-                    .disabled(!can_ok)
+                    .gn_disabled(!can_ok)
                     .icon(if destructive {
                         icon_warning()
                     } else {
@@ -1701,7 +1702,7 @@ impl GitNestApp {
                                         1200.0,
                                         cx,
                                     )
-                                    .disabled(busy)
+                                    .gn_disabled(busy)
                                     .label("取消")
                                     .on_click(|_, w, cx| w.close_dialog(cx)),
                                 )

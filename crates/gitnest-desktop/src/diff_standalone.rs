@@ -1,16 +1,22 @@
 use crate::app::{GitNestApp, SelectedChangeEntry};
-use crate::diff_workbench::{change_sec, collect_patch_search_hits, count_patch_line_stats};
-use crate::icons::{
-    icon_close, icon_file_code, icon_history, icon_maximize, icon_minimize, icon_restore,
+use crate::app_icons::{OpenInEntry, build_open_in_entries};
+use crate::diff_workbench::{
+    change_sec, collect_patch_search_hits, count_patch_line_stats, nav_inline_action_btn,
 };
+use crate::icons::{
+    icon_close, icon_external, icon_file_code, icon_history, icon_maximize, icon_minimize,
+    icon_minus, icon_plus, icon_restore, icon_search, icon_undo,
+};
+use crate::menu_popover::{MENU_SURFACE_WIDTH_PX, render_external_tool_badge};
 use crate::theme::GitNestPalette;
+use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
     CONTROL_H_COMPACT, CONTROL_H_REGULAR, RADIUS_MD, empty_state_block, flat_bordered_button,
     flat_icon_button, style_rect_button,
 };
 use gitnest_core::{
-    ChangedPath, DiffDisplayPreference, DiffFileView, DiffMediaPreview, ExternalToolKind,
-    GitIgnoreScope, RepositoryTarget, StagingSection,
+    ChangedPath, DiffDisplayPreference, DiffFileView, DiffMediaPreview, GitIgnoreScope,
+    RepositoryTarget, StagingSection,
 };
 use gitnest_runtime::{ExternalToolLauncher, WorkspaceRuntime};
 use gpui_kit::base::TestSupportExt as _;
@@ -22,8 +28,7 @@ enum StandaloneFileOp {
     DiscardUntracked(String),
 }
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
-    WindowExt as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     diff::{
         Diff, DiffChangeIndicator, DiffFile, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
@@ -108,6 +113,7 @@ pub struct StandaloneDiffWindow {
     pub diff_error: Option<String>,
     pub target_missing: bool,
     pub search_open: bool,
+    pub search_focused: bool,
     pub search_hits: Vec<(String, DiffSide, u32)>,
     pub search_active_ix: usize,
     pub collapsed_sections: HashSet<StagingSection>,
@@ -152,8 +158,11 @@ impl StandaloneDiffWindow {
             }),
         );
         subs.push(cx.subscribe(&search_input, |this, _, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.recompute_search_hits(cx);
+            match ev {
+                InputEvent::Change => this.recompute_search_hits(cx),
+                InputEvent::Focus => this.search_focused = true,
+                InputEvent::Blur => this.search_focused = false,
+                _ => {}
             }
             cx.notify();
         }));
@@ -207,6 +216,7 @@ impl StandaloneDiffWindow {
             diff_error: None,
             target_missing: false,
             search_open: false,
+            search_focused: false,
             search_hits: Vec::new(),
             search_active_ix: 0,
             collapsed_sections: HashSet::new(),
@@ -216,6 +226,7 @@ impl StandaloneDiffWindow {
         };
         window.focus(&root_focus, cx);
         view.update_window_title(window);
+        crate::app_icons::apply_app_icon_to_process_windows();
         view.start_runtime_watch(window, cx);
         view.select_file(initial, window, cx);
         view
@@ -541,12 +552,12 @@ impl StandaloneDiffWindow {
         let wk = self.window_key.clone();
         let app_ent = self.app_entity.clone();
 
-        TitleBar::new()
-            .window_controls(false)
+        div()
             .h(px(CONTROL_H_REGULAR))
-            .pl_0()
-            .pr_0()
+            .w_full()
+            .flex_shrink_0()
             .bg(p.titlebar)
+            .border_b_1()
             .border_color(p.border_soft)
             .child(
                 div()
@@ -559,6 +570,8 @@ impl StandaloneDiffWindow {
                     .min_w_0()
                     .child(
                         div()
+                            .id("sd-titlebar-brand")
+                            .window_control_area(WindowControlArea::Drag)
                             .flex()
                             .flex_shrink_0()
                             .items_center()
@@ -590,6 +603,10 @@ impl StandaloneDiffWindow {
                         div()
                             .id("sd-win-context")
                             .test_support()
+                            .window_control_area(WindowControlArea::Drag)
+                            .h_full()
+                            .flex()
+                            .items_center()
                             .px_2p5()
                             .text_xs()
                             .font_family("Cascadia Code")
@@ -600,14 +617,10 @@ impl StandaloneDiffWindow {
                     .child(
                         div()
                             .id("sd-titlebar-drag")
+                            .window_control_area(WindowControlArea::Drag)
                             .flex_1()
                             .h_full()
-                            .min_w(px(16.))
-                            .on_click(|ev: &ClickEvent, window, _| {
-                                if ev.click_count() >= 2 {
-                                    window.zoom_window();
-                                }
-                            }),
+                            .min_w(px(16.)),
                     )
                     .child(
                         div()
@@ -621,7 +634,6 @@ impl StandaloneDiffWindow {
                                     .test_support()
                                     .role(Role::Button)
                                     .aria_label("最小化")
-                                    .window_control_area(WindowControlArea::Min)
                                     .w(px(CONTROL_H_REGULAR))
                                     .h_full()
                                     .flex()
@@ -631,8 +643,9 @@ impl StandaloneDiffWindow {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(p.surface_hover).text_color(p.text))
                                     .tooltip(|win, cx| Tooltip::new("最小化").build(win, cx))
-                                    .on_mouse_down(MouseButton::Left, |_, win, _| {
+                                    .on_mouse_down(MouseButton::Left, |_, win, cx| {
                                         win.prevent_default();
+                                        cx.stop_propagation();
                                     })
                                     .on_click(|_, win, _| win.minimize_window())
                                     .child(icon_minimize().with_size(px(14.))),
@@ -643,7 +656,6 @@ impl StandaloneDiffWindow {
                                     .test_support()
                                     .role(Role::Button)
                                     .aria_label(max_label)
-                                    .window_control_area(WindowControlArea::Max)
                                     .w(px(CONTROL_H_REGULAR))
                                     .h_full()
                                     .flex()
@@ -653,8 +665,9 @@ impl StandaloneDiffWindow {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(p.surface_hover).text_color(p.text))
                                     .tooltip(move |win, cx| Tooltip::new(max_label).build(win, cx))
-                                    .on_mouse_down(MouseButton::Left, |_, win, _| {
+                                    .on_mouse_down(MouseButton::Left, |_, win, cx| {
                                         win.prevent_default();
+                                        cx.stop_propagation();
                                     })
                                     .on_click(|_, win, _| win.zoom_window())
                                     .child(
@@ -672,7 +685,6 @@ impl StandaloneDiffWindow {
                                     .test_support()
                                     .role(Role::Button)
                                     .aria_label("关闭")
-                                    .window_control_area(WindowControlArea::Close)
                                     .w(px(CONTROL_H_REGULAR))
                                     .h_full()
                                     .flex()
@@ -871,25 +883,33 @@ impl StandaloneDiffWindow {
         let path_discard = c.path.clone();
         let is_staged = sec == StagingSection::Staged;
         let is_untracked = sec == StagingSection::Untracked || c.is_untracked();
-        let is_conflicted = sec == StagingSection::Conflicted || c.is_conflicted();
 
         let row = div()
             .id(("sd-file", ix))
             .test_support()
             .h(px(30.))
+            .relative()
+            .group(SharedString::from(format!("sd-row-grp-{ix}")))
             .px_2()
             .gap_1p5()
-            .rounded(px(6.))
             .cursor_pointer()
             .flex()
             .items_center()
             .justify_between()
+            .border_l_2()
+            .border_color(if sel { p.accent } else { transparent_black() })
             .bg(if sel {
-                p.accent_soft
+                p.diff_file_selected_bg()
             } else {
                 transparent_black()
             })
-            .when(!sel, |el| el.hover(|s| s.bg(p.surface_hover)))
+            .hover(move |s| {
+                s.bg(if sel {
+                    p.diff_file_selected_bg()
+                } else {
+                    p.surface_hover
+                })
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.select_file(entry_click.clone(), window, cx);
             }))
@@ -902,77 +922,91 @@ impl StandaloneDiffWindow {
                     .text_color(if sel { p.text } else { p.text_soft })
                     .child(display_label),
             )
+            .when(adds > 0 || dels > 0, |el| {
+                el.child(
+                    div()
+                        .font_family("Cascadia Code")
+                        .text_xs()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .child(div().text_color(p.green).child(format!("+{adds}")))
+                        .child(div().text_color(p.red).child(format!("-{dels}"))),
+                )
+            })
             .child(
                 div()
+                    .absolute()
+                    .right(px(8.))
+                    .top_0()
+                    .bottom_0()
+                    .pl(px(14.))
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .flex_shrink_0()
-                    .when(adds > 0 || dels > 0, |el| {
-                        el.child(
-                            div()
-                                .font_family("Cascadia Code")
-                                .text_xs()
-                                .flex()
-                                .items_center()
-                                .gap_0p5()
-                                .child(div().text_color(p.green).child(format!("+{adds}")))
-                                .child(div().text_color(p.red).child(format!("-{dels}"))),
-                        )
+                    .gap(px(6.))
+                    .bg(if sel {
+                        p.diff_file_selected_bg()
+                    } else {
+                        p.surface_hover
                     })
-                    .when(!is_conflicted, |el| {
-                        el.child(
-                            flat_icon_button(
-                                SharedString::from(format!("sd-stage-{ix}")),
-                                22.0,
-                                false,
-                                cx,
-                            )
-                            .icon(
-                                Icon::new(if is_staged {
-                                    IconName::Minus
+                    .opacity(0.)
+                    .group_hover(SharedString::from(format!("sd-row-grp-{ix}")), |s| {
+                        s.opacity(1.)
+                    })
+                    .when(!is_staged, |el| {
+                        el.child(nav_inline_action_btn(
+                            SharedString::from(format!("sd-discard-{ix}")),
+                            icon_undo().with_size(px(12.)),
+                            "放弃更改".to_string(),
+                            false,
+                            p,
+                            cx.listener(move |this, _, win, cx| {
+                                let op = if is_untracked {
+                                    StandaloneFileOp::DiscardUntracked(path_discard.clone())
                                 } else {
-                                    IconName::Plus
-                                })
-                                .xsmall(),
-                            )
-                            .tooltip(if is_staged { "取消暂存" } else { "暂存" })
-                            .on_click(cx.listener(
-                                move |this, _, win, cx| {
-                                    let op = if is_staged {
-                                        StandaloneFileOp::Unstage(path_stage.clone())
-                                    } else {
-                                        StandaloneFileOp::Stage(path_stage.clone())
-                                    };
-                                    this.run_git_file_op(op, win, cx);
-                                },
-                            )),
-                        )
+                                    StandaloneFileOp::DiscardTracked(path_discard.clone())
+                                };
+                                this.run_git_file_op(op, win, cx);
+                            }),
+                        ))
                     })
-                    .when(!is_staged && !is_conflicted, |el| {
-                        el.child(
-                            flat_icon_button(
-                                SharedString::from(format!("sd-discard-{ix}")),
-                                22.0,
-                                false,
-                                cx,
-                            )
-                            .icon(Icon::new(IconName::Undo2).xsmall())
-                            .tooltip("放弃更改")
-                            .on_click(cx.listener(
-                                move |this, _, win, cx| {
-                                    let op = if is_untracked {
-                                        StandaloneFileOp::DiscardUntracked(path_discard.clone())
-                                    } else {
-                                        StandaloneFileOp::DiscardTracked(path_discard.clone())
-                                    };
-                                    this.run_git_file_op(op, win, cx);
-                                },
-                            )),
-                        )
-                    }),
+                    .child(nav_inline_action_btn(
+                        SharedString::from(format!("sd-stage-{ix}")),
+                        if is_staged {
+                            icon_minus().with_size(px(12.))
+                        } else {
+                            icon_plus().with_size(px(12.))
+                        },
+                        if is_staged {
+                            "取消暂存".to_string()
+                        } else {
+                            "暂存".to_string()
+                        },
+                        false,
+                        p,
+                        cx.listener(move |this, _, win, cx| {
+                            let op = if is_staged {
+                                StandaloneFileOp::Unstage(path_stage.clone())
+                            } else {
+                                StandaloneFileOp::Stage(path_stage.clone())
+                            };
+                            this.run_git_file_op(op, win, cx);
+                        }),
+                    )),
             );
 
+        self.attach_standalone_file_context_menu(row, rel_path, is_untracked)
+    }
+
+    fn attach_standalone_file_context_menu<
+        E: InteractiveElement + Styled + gpui_kit::component::menu::ContextMenuExt + Element + 'static,
+    >(
+        &self,
+        row: E,
+        rel_path: String,
+        is_untracked: bool,
+    ) -> AnyElement {
         let app_ent = self.app_entity.clone();
         let target = self.target.clone();
         let has_parent = rel_path.contains('/');
@@ -985,13 +1019,13 @@ impl StandaloneDiffWindow {
             .workspace
             .find_worktree(&self.target.worktree_id)
             .map(|w| PathBuf::from(&w.path));
-        let tools: Vec<ExternalToolKind> = ExternalToolLauncher::discover_available()
-            .into_iter()
-            .map(|t| t.kind)
-            .filter(|k| !k.is_terminal())
-            .collect();
+        let discovered = ExternalToolLauncher::discover_available();
+        let open_in_entries: Vec<OpenInEntry> = build_open_in_entries(&discovered);
 
-        row.context_menu(move |mut menu: PopupMenu, window, cx| {
+        row.context_menu(move |menu: PopupMenu, window, cx| {
+            let mut menu = menu
+                .min_w(px(MENU_SURFACE_WIDTH_PX))
+                .max_w(px(MENU_SURFACE_WIDTH_PX));
             if !is_untracked {
                 let ae = app_ent.clone();
                 let t = target.clone();
@@ -1086,25 +1120,42 @@ impl StandaloneDiffWindow {
             let abs_path = wt_root
                 .as_ref()
                 .map(|r| r.join(rel_path.replace('/', "\\")));
-            let tools_sub = tools.clone();
-            menu.submenu("打开方式", window, cx, move |mut sub, _, _| {
-                if let Some(full) = abs_path.clone() {
-                    let f_exp = full.clone();
-                    sub = sub.item(PopupMenuItem::new("资源管理器").on_click(move |_, _, _| {
-                        let _ = ExternalToolLauncher::reveal_in_explorer(&f_exp);
-                    }));
-                    for kind in &tools_sub {
-                        let k = *kind;
-                        let fp = full.clone();
-                        sub = sub.item(PopupMenuItem::new(k.label()).on_click(move |_, _, _| {
-                            let _ = ExternalToolLauncher::open_file(k, &fp);
-                        }));
+            let entries_sub = open_in_entries.clone();
+            menu.submenu_with_icon(
+                Some(icon_external().with_size(px(14.))),
+                "打开方式",
+                window,
+                cx,
+                move |mut sub, _, _| {
+                    sub = sub
+                        .min_w(px(MENU_SURFACE_WIDTH_PX))
+                        .max_w(px(MENU_SURFACE_WIDTH_PX));
+                    if let Some(full) = abs_path.clone() {
+                        for entry in &entries_sub {
+                            let k = entry.kind;
+                            let exe = entry.executable.clone();
+                            let lbl = entry.label;
+                            let fp = full.clone();
+                            sub = sub.item(
+                                PopupMenuItem::element(move |_, _| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(render_external_tool_badge(k, exe.as_deref()))
+                                        .child(lbl)
+                                })
+                                .on_click(move |_, _, _| {
+                                    let _ = ExternalToolLauncher::open_file(k, &fp);
+                                }),
+                            );
+                        }
+                    } else {
+                        sub = sub.item(PopupMenuItem::new("未检测到可用应用").disabled(true));
                     }
-                } else {
-                    sub = sub.item(PopupMenuItem::new("暂无可用应用").disabled(true));
-                }
-                sub
-            })
+                    sub
+                },
+            )
         })
         .into_any_element()
     }
@@ -1155,7 +1206,7 @@ impl StandaloneDiffWindow {
                     .child(
                         flat_icon_button("sd-copy-path", CONTROL_H_COMPACT, false, cx)
                             .icon(icon_file_code().small())
-                            .disabled(copy_path.is_none())
+                            .gn_disabled(copy_path.is_none())
                             .tooltip("复制文件路径")
                             .on_click(move |_, win, cx| {
                                 if let Some(fp) = &copy_path {
@@ -1309,21 +1360,29 @@ impl StandaloneDiffWindow {
             format!("{} / {total}", (self.search_active_ix + 1).min(total))
         };
 
+        // 对齐 `primitives.css:815-899` `.gn-diff-search-popover`：内层 Input 无边框，仅外层容器单层 1px 描边
+        let outer_border = if self.search_focused {
+            p.diff_search_focus_border()
+        } else {
+            p.border
+        };
         div()
             .id("sd-floating-search-popover")
             .test_support()
             .absolute()
-            .top(px(10.))
-            .right(px(16.))
-            .px_2()
-            .py_1p5()
-            .rounded(px(10.))
-            .bg(p.surface_2)
+            .top(px(12.))
+            .right(px(12.))
+            .w(px(344.))
+            .min_h(px(32.))
+            .px_1()
+            .py_0p5()
+            .rounded(px(8.))
+            .bg(p.diff_search_popover_bg())
             .border_1()
-            .border_color(p.border)
+            .border_color(outer_border)
             .flex()
             .items_center()
-            .gap_1()
+            .gap_0p5()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let k = ev.keystroke.key.as_str();
                 if k.eq_ignore_ascii_case("enter") {
@@ -1333,16 +1392,18 @@ impl StandaloneDiffWindow {
                 }
             }))
             .child(
-                div().w(px(192.)).child(
+                div().flex_1().min_w_0().child(
                     Input::new(&self.search_input)
-                        .h(px(CONTROL_H_COMPACT))
+                        .appearance(false)
+                        .small()
+                        .h(px(28.))
                         .cleanable(true)
-                        .prefix(IconName::Search),
+                        .prefix(icon_search().with_size(px(14.))),
                 ),
             )
             .child(
                 div()
-                    .min_w(px(46.))
+                    .min_w(px(36.))
                     .px_1()
                     .text_center()
                     .font_family("Cascadia Code")
@@ -1352,21 +1413,21 @@ impl StandaloneDiffWindow {
             )
             .child(
                 flat_icon_button("sd-search-prev", CONTROL_H_COMPACT, false, cx)
-                    .icon(Icon::new(IconName::ArrowUp).small())
-                    .disabled(total == 0)
+                    .icon(Icon::new(IconName::ArrowUp).with_size(px(13.)))
+                    .gn_disabled(total == 0)
                     .tooltip("上一处匹配 (Shift+Enter / Shift+F3)")
                     .on_click(cx.listener(|this, _, _, cx| this.move_search_hit(-1, cx))),
             )
             .child(
                 flat_icon_button("sd-search-next", CONTROL_H_COMPACT, false, cx)
-                    .icon(Icon::new(IconName::ArrowDown).small())
-                    .disabled(total == 0)
+                    .icon(Icon::new(IconName::ArrowDown).with_size(px(13.)))
+                    .gn_disabled(total == 0)
                     .tooltip("下一处匹配 (Enter / F3)")
                     .on_click(cx.listener(|this, _, _, cx| this.move_search_hit(1, cx))),
             )
             .child(
                 flat_icon_button("sd-search-close", CONTROL_H_COMPACT, false, cx)
-                    .icon(Icon::new(IconName::Close).small())
+                    .icon(Icon::new(IconName::Close).with_size(px(13.)))
                     .tooltip("关闭搜索 (Esc)")
                     .on_click(cx.listener(|this, _, window, cx| this.close_search(window, cx))),
             )
@@ -1480,16 +1541,18 @@ impl StandaloneDiffWindow {
                 } else {
                     "展开全部上下文"
                 };
-                menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                    ds.update(cx, |d, cx| {
-                        let next = if d.context_lines().is_some() {
-                            None
-                        } else {
-                            Some(default_ctx)
-                        };
-                        d.set_context_lines(next, cx);
-                    });
-                }))
+                menu.min_w(px(MENU_SURFACE_WIDTH_PX))
+                    .max_w(px(MENU_SURFACE_WIDTH_PX))
+                    .item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        ds.update(cx, |d, cx| {
+                            let next = if d.context_lines().is_some() {
+                                None
+                            } else {
+                                Some(default_ctx)
+                            };
+                            d.set_context_lines(next, cx);
+                        });
+                    }))
             })
             .into_any_element()
     }
@@ -1602,21 +1665,29 @@ impl GitNestApp {
             format!("{} / {total}", (self.diff_search_active_ix + 1).min(total))
         };
 
+        // 对齐 `primitives.css:815-899` `.gn-diff-search-popover`：内层 Input 无边框，仅外层容器聚焦时 1px 高亮描边
+        let outer_border = if self.diff_search_focused {
+            p.diff_search_focus_border()
+        } else {
+            p.border
+        };
         div()
             .id("diff-floating-search-popover")
             .test_support()
             .absolute()
-            .top(px(10.))
-            .right(px(16.))
-            .px_2()
-            .py_1p5()
-            .rounded(px(10.))
-            .bg(p.surface_2)
+            .top(px(12.))
+            .right(px(12.))
+            .w(px(344.))
+            .min_h(px(32.))
+            .px_1()
+            .py_0p5()
+            .rounded(px(8.))
+            .bg(p.diff_search_popover_bg())
             .border_1()
-            .border_color(p.border)
+            .border_color(outer_border)
             .flex()
             .items_center()
-            .gap_1()
+            .gap_0p5()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let k = ev.keystroke.key.as_str();
                 if k.eq_ignore_ascii_case("enter") {
@@ -1627,16 +1698,18 @@ impl GitNestApp {
                 }
             }))
             .child(
-                div().w(px(192.)).child(
+                div().flex_1().min_w_0().child(
                     Input::new(&self.changes_diff_filter_input)
-                        .h(px(CONTROL_H_COMPACT))
+                        .appearance(false)
+                        .small()
+                        .h(px(28.))
                         .cleanable(true)
-                        .prefix(IconName::Search),
+                        .prefix(icon_search().with_size(px(14.))),
                 ),
             )
             .child(
                 div()
-                    .min_w(px(46.))
+                    .min_w(px(36.))
                     .px_1()
                     .text_center()
                     .font_family("Cascadia Code")
@@ -1646,8 +1719,8 @@ impl GitNestApp {
             )
             .child(
                 flat_icon_button("diff-search-prev", CONTROL_H_COMPACT, false, cx)
-                    .icon(Icon::new(IconName::ArrowUp).small())
-                    .disabled(total == 0)
+                    .icon(Icon::new(IconName::ArrowUp).with_size(px(13.)))
+                    .gn_disabled(total == 0)
                     .tooltip("上一处匹配 (Shift+Enter / Shift+F3)")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.move_diff_search_hit(-1, cx);
@@ -1655,8 +1728,8 @@ impl GitNestApp {
             )
             .child(
                 flat_icon_button("diff-search-next", CONTROL_H_COMPACT, false, cx)
-                    .icon(Icon::new(IconName::ArrowDown).small())
-                    .disabled(total == 0)
+                    .icon(Icon::new(IconName::ArrowDown).with_size(px(13.)))
+                    .gn_disabled(total == 0)
                     .tooltip("下一处匹配 (Enter / F3)")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.move_diff_search_hit(1, cx);
@@ -1664,7 +1737,7 @@ impl GitNestApp {
             )
             .child(
                 flat_icon_button("diff-search-close", CONTROL_H_COMPACT, false, cx)
-                    .icon(Icon::new(IconName::Close).small())
+                    .icon(Icon::new(IconName::Close).with_size(px(13.)))
                     .tooltip("关闭搜索 (Esc)")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_diff_search(window, cx);

@@ -6,8 +6,8 @@ use crate::icons::{
 };
 use crate::theme::{GitNestPalette, dag_lane_color, stash_node_color};
 use crate::ui_primitives::{
-    AppToastTone, CONTROL_H_COMPACT, empty_state_block, flat_bordered_button, push_app_toast,
-    skeleton_list_rows, style_rect_button,
+    AppToastTone, CONTROL_H_COMPACT, GnButtonCursorExt as _, empty_state_block,
+    flat_bordered_button, push_app_toast, skeleton_list_rows, style_rect_button,
 };
 use gitnest_core::{
     BranchInfo, CommitGraphRow, CommitSummary, ExternalToolKind, GitNestCommand,
@@ -17,7 +17,7 @@ use gitnest_core::{
 use gitnest_git::{STASH_COLOR_INDEX, layout_commit_dag};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     diff::DiffFile,
     input::Input,
@@ -632,7 +632,7 @@ impl GitNestApp {
                                     cx,
                                 )
                                 .label("打开编辑器")
-                                .disabled(preferred_ed.is_none())
+                                .gn_disabled(preferred_ed.is_none())
                                 .tooltip(if let Some(ed) = preferred_ed {
                                     format!("使用 {} 打开", ed.label())
                                 } else {
@@ -685,7 +685,7 @@ impl GitNestApp {
                                 true,
                                 1200.0,
                             )
-                            .disabled(!can_continue)
+                            .gn_disabled(!can_continue)
                             .label(format!("继续 {op_name}"))
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
@@ -732,7 +732,7 @@ impl GitNestApp {
                                         1200.0,
                                         cx,
                                     )
-                                    .disabled(!wf.can_keep_empty)
+                                    .gn_disabled(!wf.can_keep_empty)
                                     .label("保留空提交")
                                     .on_click(cx.listener(
                                         move |this, _, window, cx| {
@@ -879,13 +879,15 @@ impl GitNestApp {
                                 .label("提交操作")
                                 .tooltip("操作当前工作区的最近提交（HEAD）")
                                 .dropdown_caret(true)
-                                .disabled(head_hash.is_none())
-                                .dropdown_menu(
+                                .gn_disabled(head_hash.is_none())
+                                .dropdown_menu_with_anchor(
+                                    Anchor::TopRight,
                                     move |menu, _, _| {
                                         let (e_am, e_un) = (entity.clone(), entity.clone());
                                         let (t_am, t_un) = (t_ops.clone(), t_ops.clone());
                                         let (h_am, h_un) = (hh_ops.clone(), hh_ops.clone());
-                                        menu.min_w(px(236.))
+                                        menu.min_w(px(252.))
+                                            .max_w(px(400.))
                                             .label("当前工作区 · 最近提交 HEAD")
                                             .item(
                                                 PopupMenuItem::new("修改最近一次提交（Amend）…")
@@ -2518,7 +2520,7 @@ fn build_ref_label_context_menu(
     include_copy_sha: bool,
 ) -> PopupMenu {
     let ref_full = ref_label.display_ref_name();
-    menu = menu.min_w(px(236.)).label(ref_full.clone());
+    menu = menu.min_w(px(252.)).max_w(px(400.)).label(ref_full.clone());
     match ref_label {
         HistoryRefLabel::Tag { name, .. } => {
             build_tag_ref_context_menu(menu, entity, ctx_info, name, include_copy_sha)

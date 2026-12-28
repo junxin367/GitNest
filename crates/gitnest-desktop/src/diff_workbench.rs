@@ -1,18 +1,23 @@
 use crate::app::{CommitDraftState, GitNestApp, SelectedChangeEntry};
+use crate::app_icons::{OpenInEntry, build_open_in_entries};
 use crate::icons::{
-    icon_file_code, icon_history, icon_layers, icon_merge, icon_more, icon_sparkles,
+    icon_external, icon_file_code, icon_history, icon_layers, icon_merge, icon_minus, icon_more,
+    icon_plus, icon_sparkles, icon_undo,
 };
-use crate::menu_popover::{gitnest_menu_popover, menu_item};
+use crate::menu_popover::{
+    FILE_VIEW_MENU_WIDTH_PX, MENU_SURFACE_WIDTH_PX, gitnest_menu_popover, menu_item,
+    render_external_tool_badge,
+};
 use crate::theme::GitNestPalette;
+use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
     CONTROL_H_COMPACT, empty_state_block, flat_bordered_button, flat_icon_button, style_rect_button,
 };
 use gitnest_core::{
     ChangedPath, CommitFileStat, DiffDisplayPreference, DiffFileView, DiffMediaPreview,
-    ExternalToolKind, GitIgnoreScope, GitNestCommand, MAX_DIFF_COMMIT_PANEL_HEIGHT,
-    MIN_DIFF_COMMIT_PANEL_HEIGHT, MediaPreviewKind, RepositoryFileBrowsingPreference,
-    RepositoryStatusSnapshot, RepositoryTarget, StagingSection, StashAction, StashEntry,
-    apply_tapd_keyword_to_commit_message,
+    GitIgnoreScope, GitNestCommand, MAX_DIFF_COMMIT_PANEL_HEIGHT, MIN_DIFF_COMMIT_PANEL_HEIGHT,
+    MediaPreviewKind, RepositoryFileBrowsingPreference, RepositoryStatusSnapshot, RepositoryTarget,
+    StagingSection, StashAction, StashEntry, apply_tapd_keyword_to_commit_message,
 };
 use gitnest_runtime::ExternalToolLauncher;
 use gpui_kit::base::TestSupportExt as _;
@@ -29,6 +34,7 @@ use gpui_kit::component::{
     resizable::{h_resizable, resizable_panel},
     scroll::ScrollableElement as _,
     tag::Tag,
+    tooltip::Tooltip,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -37,6 +43,43 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const DIFF_CONTENT_SEARCH_MIN_CHARS: usize = 2;
+
+/// 1:1 对齐旧版 `diff-workspace.css:225-252,455-484`：
+/// 14×14 无框透明图标动作按钮（12px 图标，`color: var(--muted)` -> `:hover` `var(--text)`），阻断冒泡避免误触文件选中。
+pub(crate) fn nav_inline_action_btn(
+    id: impl Into<ElementId>,
+    icon: Icon,
+    tooltip_label: String,
+    disabled: bool,
+    p: GitNestPalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let tip_text = tooltip_label.clone();
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(tooltip_label)
+        .w(px(16.))
+        .h(px(16.))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(if disabled { p.text_disabled } else { p.muted })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .when(disabled, |el| el.opacity(0.45).cursor_not_allowed())
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.text_color(p.text))
+                .on_click(move |ev, window, cx| {
+                    cx.stop_propagation();
+                    on_click(ev, window, cx);
+                })
+        })
+        .tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
+        .child(icon)
+}
 
 pub(crate) fn change_sec(c: &ChangedPath) -> StagingSection {
     if c.is_conflicted() {
@@ -525,7 +568,7 @@ impl GitNestApp {
                     .child(
                         gitnest_menu_popover(
                             "changes-file-view-popover",
-                            222.0,
+                            FILE_VIEW_MENU_WIDTH_PX,
                             Anchor::TopRight,
                             p,
                         )
@@ -722,7 +765,8 @@ impl GitNestApp {
         let (adds, dels, has_stats) = aggregate_section_line_stats(items, section);
         let count = items.len();
         let is_staged = section == StagingSection::Staged;
-        let is_conflicted = section == StagingSection::Conflicted;
+        let mutation_busy = self.commit_busy;
+        let sec_grp = SharedString::from(format!("sec-grp-{section:?}"));
 
         let t_toggle = target.clone();
         let t_discard = target.clone();
@@ -741,11 +785,15 @@ impl GitNestApp {
             .mb_1()
             .child(
                 div()
+                    .group(sec_grp.clone())
                     .flex()
                     .items_center()
                     .justify_between()
                     .h(px(28.))
-                    .px_2p5()
+                    .mx_1()
+                    .px_1p5()
+                    .rounded(px(6.))
+                    .hover(move |s| s.bg(p.surface_hover))
                     .child(
                         div()
                             .id(SharedString::from(format!("sec-hdr-{section:?}")))
@@ -768,12 +816,12 @@ impl GitNestApp {
                                 } else {
                                     IconName::ChevronDown
                                 })
-                                .xsmall()
+                                .with_size(px(12.))
                                 .text_color(p.muted),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(11.))
                                     .font_semibold()
                                     .text_color(p.muted)
                                     .child(title),
@@ -785,91 +833,106 @@ impl GitNestApp {
                                         .items_center()
                                         .gap_1()
                                         .font_family("Cascadia Code")
-                                        .text_xs()
+                                        .text_size(px(11.))
                                         .child(div().text_color(p.green).child(format!("+{adds}")))
                                         .child(div().text_color(p.red).child(format!("-{dels}"))),
                                 )
                             }),
                     )
                     .child(
+                        // 对齐 `diff-workspace.css:187-252`：默认仅显示计数胶囊，悬停分组头时原位切换为 12px 批量操作按钮
                         div()
+                            .relative()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .justify_end()
+                            .min_w(px(36.))
+                            .h(px(18.))
+                            .flex_shrink_0()
                             .child(
                                 div()
+                                    .min_w(px(20.))
+                                    .h(px(18.))
                                     .px_1p5()
                                     .rounded(px(999.))
-                                    .bg(p.surface_2)
-                                    .text_xs()
+                                    .bg(p.surface_3)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.))
                                     .text_color(p.muted)
+                                    .group_hover(sec_grp.clone(), |s| s.opacity(0.))
                                     .child(count.to_string()),
                             )
-                            .when(!is_staged && !is_conflicted, |el| {
-                                el.child(
-                                    flat_icon_button(
-                                        SharedString::from(format!("sec-discard-{section:?}")),
-                                        24.0,
-                                        false,
-                                        cx,
-                                    )
-                                    .icon(Icon::new(IconName::Undo2).xsmall())
-                                    .tooltip(format!("放弃更改（{count} 个文件）"))
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.open_discard_confirmation_dialog(
-                                                t_discard.clone(),
-                                                false,
-                                                group_tracked_discard.clone(),
-                                                group_untracked_discard.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(!is_conflicted, |el| {
-                                el.child(
-                                    flat_icon_button(
-                                        SharedString::from(format!("sec-stage-toggle-{section:?}")),
-                                        24.0,
-                                        false,
-                                        cx,
-                                    )
-                                    .icon(
-                                        Icon::new(if is_staged {
-                                            IconName::Minus
+                            .child(
+                                div()
+                                    .absolute()
+                                    .right_0()
+                                    .top_0()
+                                    .bottom_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .opacity(0.)
+                                    .group_hover(sec_grp, |s| s.opacity(1.))
+                                    .when(!is_staged, |el| {
+                                        let tip = format!("放弃更改（{count} 个文件）");
+                                        el.child(nav_inline_action_btn(
+                                            SharedString::from(format!("sec-discard-{section:?}")),
+                                            icon_undo().with_size(px(12.)),
+                                            tip,
+                                            mutation_busy,
+                                            p,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.open_discard_confirmation_dialog(
+                                                    t_discard.clone(),
+                                                    false,
+                                                    group_tracked_discard.clone(),
+                                                    group_untracked_discard.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        ))
+                                    })
+                                    .child({
+                                        let tip = format!(
+                                            "{}（{count} 个文件）",
+                                            if is_staged { "取消暂存" } else { "暂存" }
+                                        );
+                                        let ic = if is_staged {
+                                            icon_minus().with_size(px(12.))
                                         } else {
-                                            IconName::Plus
-                                        })
-                                        .xsmall(),
-                                    )
-                                    .tooltip(format!(
-                                        "{}（{count} 个文件）",
-                                        if is_staged { "取消暂存" } else { "暂存" }
-                                    ))
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            if is_staged {
-                                                this.unstage_directory_files(
-                                                    t_toggle.clone(),
-                                                    group_items_toggle.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            } else {
-                                                this.stage_directory_files(
-                                                    t_toggle.clone(),
-                                                    group_items_toggle.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        },
-                                    )),
-                                )
-                            }),
+                                            icon_plus().with_size(px(12.))
+                                        };
+                                        nav_inline_action_btn(
+                                            SharedString::from(format!(
+                                                "sec-stage-toggle-{section:?}"
+                                            )),
+                                            ic,
+                                            tip,
+                                            mutation_busy,
+                                            p,
+                                            cx.listener(move |this, _, window, cx| {
+                                                if is_staged {
+                                                    this.unstage_directory_files(
+                                                        t_toggle.clone(),
+                                                        group_items_toggle.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    this.stage_directory_files(
+                                                        t_toggle.clone(),
+                                                        group_items_toggle.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        )
+                                    }),
+                            ),
                     ),
             )
             .when(!collapsed, |el| {
@@ -918,7 +981,7 @@ impl GitNestApp {
                     .items_center()
                     .justify_between()
                     .w_full()
-                    .h(px(28.))
+                    .h(px(32.))
                     .pl(px(12.0 + depth as f32 * 14.0))
                     .pr_2p5()
                     .cursor_pointer()
@@ -942,10 +1005,14 @@ impl GitNestApp {
                                 } else {
                                     IconName::ChevronDown
                                 })
-                                .xsmall()
+                                .with_size(px(13.))
                                 .text_color(p.muted),
                             )
-                            .child(Icon::new(IconName::Folder).xsmall().text_color(p.muted))
+                            .child(
+                                Icon::new(IconName::Folder)
+                                    .with_size(px(13.))
+                                    .text_color(p.accent),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -958,10 +1025,15 @@ impl GitNestApp {
                     .when_some(file_count, |el, cnt| {
                         el.child(
                             div()
+                                .min_w(px(20.))
+                                .h(px(18.))
                                 .px_1p5()
                                 .rounded(px(999.))
-                                .bg(p.surface_2)
-                                .text_xs()
+                                .bg(p.surface_3)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.))
                                 .text_color(p.muted)
                                 .child(cnt.to_string()),
                         )
@@ -1019,7 +1091,9 @@ impl GitNestApp {
         let has_match = content_match.is_some();
         let stats = change.section_line_stats(section == StagingSection::Staged);
         let is_staged = section == StagingSection::Staged;
-        let is_conflicted = section == StagingSection::Conflicted;
+        let mutation_busy = self.commit_busy;
+        let row_grp = SharedString::from(format!("chg-grp-{section:?}-{}", change.path));
+        let sel_bg = p.diff_file_selected_bg();
 
         let t_sel = target.clone();
         let p_sel = change.path.clone();
@@ -1040,13 +1114,12 @@ impl GitNestApp {
                 change.path
             )))
             .test_support()
-            .group("chg-file-row")
+            .relative()
+            .group(row_grp.clone())
             .flex()
             .items_center()
-            .justify_between()
-            .gap_1p5()
             .w_full()
-            .min_h(px(34.))
+            .min_h(px(36.))
             .pl(px(12.0 + depth as f32 * 14.0))
             .pr_2()
             .py_1()
@@ -1058,17 +1131,11 @@ impl GitNestApp {
                 gpui_kit::transparent_black()
             })
             .bg(if is_selected {
-                p.accent_soft
+                sel_bg
             } else {
                 gpui_kit::transparent_black()
             })
-            .hover(move |s| {
-                s.bg(if is_selected {
-                    p.accent_soft
-                } else {
-                    p.surface_hover
-                })
-            })
+            .hover(move |s| s.bg(if is_selected { sel_bg } else { p.surface_hover }))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if this.changes_stash_mode {
                     this.changes_stash_mode = false;
@@ -1100,7 +1167,7 @@ impl GitNestApp {
                         div()
                             .text_xs()
                             .font_medium()
-                            .text_color(p.text)
+                            .text_color(if is_selected { p.text } else { p.text_soft })
                             .truncate()
                             .child(display_name),
                     )
@@ -1150,84 +1217,80 @@ impl GitNestApp {
                     ),
             )
             .child(
+                // 对齐 `DiffFileNavigator.tsx:1254-1367` + `diff-workspace.css:298-323,455-484`：
+                // 所有文件行（含选中行）默认隐藏动作按钮，仅悬停该行时在右侧带行底色叠层显示 14×14 (12px 图标) 动作键
                 div()
+                    .absolute()
+                    .right(px(8.))
+                    .top_0()
+                    .bottom_0()
+                    .pl(px(16.))
                     .flex()
                     .items_center()
-                    .gap_0p5()
-                    .flex_shrink_0()
-                    .when(!is_staged && !is_conflicted, |el| {
-                        el.child(
-                            flat_icon_button(
-                                SharedString::from(format!(
-                                    "chg-discard-{section:?}-{}",
-                                    change.path
-                                )),
-                                24.0,
-                                false,
-                                cx,
-                            )
-                            .icon(Icon::new(IconName::Undo2).xsmall())
-                            .tooltip("放弃更改")
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    let (trk, unt) = if section == StagingSection::Untracked
-                                        || c_disc.is_untracked()
-                                    {
-                                        (Vec::new(), vec![c_disc.path.clone()])
-                                    } else {
-                                        (vec![c_disc.path.clone()], Vec::new())
-                                    };
-                                    this.open_discard_confirmation_dialog(
-                                        t_disc.clone(),
-                                        true,
-                                        trk,
-                                        unt,
+                    .gap(px(6.))
+                    .bg(if is_selected { sel_bg } else { p.surface_hover })
+                    .opacity(0.)
+                    .group_hover(row_grp, |s| s.opacity(1.))
+                    .when(!is_staged, |el| {
+                        el.child(nav_inline_action_btn(
+                            SharedString::from(format!("chg-discard-{section:?}-{}", change.path)),
+                            icon_undo().with_size(px(12.)),
+                            "放弃更改".to_string(),
+                            mutation_busy,
+                            p,
+                            cx.listener(move |this, _, window, cx| {
+                                let (trk, unt) = if section == StagingSection::Untracked
+                                    || c_disc.is_untracked()
+                                {
+                                    (Vec::new(), vec![c_disc.path.clone()])
+                                } else {
+                                    (vec![c_disc.path.clone()], Vec::new())
+                                };
+                                this.open_discard_confirmation_dialog(
+                                    t_disc.clone(),
+                                    true,
+                                    trk,
+                                    unt,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ))
+                    })
+                    .child({
+                        let ic = if is_staged {
+                            icon_minus().with_size(px(12.))
+                        } else {
+                            icon_plus().with_size(px(12.))
+                        };
+                        let tip = if is_staged {
+                            "取消暂存".to_string()
+                        } else {
+                            "暂存".to_string()
+                        };
+                        nav_inline_action_btn(
+                            SharedString::from(format!("chg-stage-{section:?}-{}", change.path)),
+                            ic,
+                            tip,
+                            mutation_busy,
+                            p,
+                            cx.listener(move |this, _, window, cx| {
+                                if is_staged {
+                                    this.unstage_single_file(
+                                        t_stage.clone(),
+                                        p_stage.clone(),
                                         window,
                                         cx,
                                     );
-                                },
-                            )),
-                        )
-                    })
-                    .when(!is_conflicted, |el| {
-                        el.child(
-                            flat_icon_button(
-                                SharedString::from(format!(
-                                    "chg-stage-{section:?}-{}",
-                                    change.path
-                                )),
-                                24.0,
-                                false,
-                                cx,
-                            )
-                            .icon(
-                                Icon::new(if is_staged {
-                                    IconName::Minus
                                 } else {
-                                    IconName::Plus
-                                })
-                                .xsmall(),
-                            )
-                            .tooltip(if is_staged { "取消暂存" } else { "暂存" })
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    if is_staged {
-                                        this.unstage_single_file(
-                                            t_stage.clone(),
-                                            p_stage.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    } else {
-                                        this.stage_single_file(
-                                            t_stage.clone(),
-                                            p_stage.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                },
-                            )),
+                                    this.stage_single_file(
+                                        t_stage.clone(),
+                                        p_stage.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }),
                         )
                     }),
             );
@@ -1263,15 +1326,12 @@ impl GitNestApp {
             .workspace
             .find_worktree(&target.worktree_id)
             .map(|w| PathBuf::from(&w.path));
-        let tools: Vec<ExternalToolKind> = self
-            .discovered_tools
-            .iter()
-            .map(|t| t.kind)
-            .filter(|k| !k.is_terminal())
-            .collect();
+        let open_in_entries: Vec<OpenInEntry> = build_open_in_entries(&self.discovered_tools);
 
         el.context_menu(move |menu: PopupMenu, window, cx| {
-            let mut menu = menu;
+            let mut menu = menu
+                .min_w(px(MENU_SURFACE_WIDTH_PX))
+                .max_w(px(MENU_SURFACE_WIDTH_PX));
             if !is_untracked {
                 let ent_h = entity.clone();
                 let t_h = t_base.clone();
@@ -1352,25 +1412,42 @@ impl GitNestApp {
             let abs_path = wt_root
                 .as_ref()
                 .map(|root| root.join(rel_path.replace('/', "\\")));
-            let tools_sub = tools.clone();
-            menu.submenu("打开方式", window, cx, move |mut sub, _, _| {
-                if let Some(full) = abs_path.clone() {
-                    let full_exp = full.clone();
-                    sub = sub.item(PopupMenuItem::new("资源管理器").on_click(move |_, _, _| {
-                        let _ = ExternalToolLauncher::reveal_in_explorer(&full_exp);
-                    }));
-                    for kind in &tools_sub {
-                        let k = *kind;
-                        let fp = full.clone();
-                        sub = sub.item(PopupMenuItem::new(k.label()).on_click(move |_, _, _| {
-                            let _ = ExternalToolLauncher::open_file(k, &fp);
-                        }));
+            let entries_sub = open_in_entries.clone();
+            menu.submenu_with_icon(
+                Some(icon_external().with_size(px(14.))),
+                "打开方式",
+                window,
+                cx,
+                move |mut sub, _, _| {
+                    sub = sub
+                        .min_w(px(MENU_SURFACE_WIDTH_PX))
+                        .max_w(px(MENU_SURFACE_WIDTH_PX));
+                    if let Some(full) = abs_path.clone() {
+                        for entry in &entries_sub {
+                            let k = entry.kind;
+                            let exe = entry.executable.clone();
+                            let lbl = entry.label;
+                            let fp = full.clone();
+                            sub = sub.item(
+                                PopupMenuItem::element(move |_, _| {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(render_external_tool_badge(k, exe.as_deref()))
+                                        .child(lbl)
+                                })
+                                .on_click(move |_, _, _| {
+                                    let _ = ExternalToolLauncher::open_file(k, &fp);
+                                }),
+                            );
+                        }
+                    } else {
+                        sub = sub.item(PopupMenuItem::new("未检测到可用应用").disabled(true));
                     }
-                } else {
-                    sub = sub.item(PopupMenuItem::new("暂无可用应用").disabled(true));
-                }
-                sub
-            })
+                    sub
+                },
+            )
         })
         .into_any_element()
     }
@@ -1502,7 +1579,7 @@ impl GitNestApp {
                                     .py_2()
                                     .rounded(px(8.))
                                     .cursor_pointer()
-                                    .border_1()
+                                    .border_l_2()
                                     .border_color(if selected {
                                         p.accent
                                     } else {
@@ -1852,11 +1929,14 @@ impl GitNestApp {
         el.context_menu(move |menu: PopupMenu, _, _| {
             let ent_c = entity.clone();
             let t_c = t_base.clone();
-            let mut menu = menu.item(PopupMenuItem::new("创建储藏").on_click(move |_, win, cx| {
-                ent_c.update(cx, |app, cx| {
-                    app.open_create_stash_dialog(t_c.clone(), win, cx);
-                });
-            }));
+            let mut menu = menu
+                .min_w(px(MENU_SURFACE_WIDTH_PX))
+                .max_w(px(MENU_SURFACE_WIDTH_PX))
+                .item(PopupMenuItem::new("创建储藏").on_click(move |_, win, cx| {
+                    ent_c.update(cx, |app, cx| {
+                        app.open_create_stash_dialog(t_c.clone(), win, cx);
+                    });
+                }));
 
             let ent_f = entity.clone();
             let t_f = t_base.clone();
@@ -2119,7 +2199,7 @@ impl GitNestApp {
                                 } else {
                                     icon_sparkles().small()
                                 })
-                                .disabled(ai_disabled)
+                                .gn_disabled(ai_disabled)
                                 .tooltip(ai_tip)
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
@@ -2144,7 +2224,7 @@ impl GitNestApp {
                                         })
                                         .small(),
                                     )
-                                    .disabled(!can_commit)
+                                    .gn_disabled(!can_commit)
                                     .label(submit_label)
                                     .on_click(cx.listener(
                                         move |this, _, window, cx| {
@@ -2226,18 +2306,20 @@ impl GitNestApp {
                 } else {
                     "展开全部上下文"
                 };
-                menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                    ent.update(cx, |app, cx| {
-                        app.diff_state.update(cx, |d, cx| {
-                            let next = if d.context_lines().is_some() {
-                                None
-                            } else {
-                                Some(app.runtime_snap.settings.diff.context_lines)
-                            };
-                            d.set_context_lines(next, cx);
+                menu.min_w(px(MENU_SURFACE_WIDTH_PX))
+                    .max_w(px(MENU_SURFACE_WIDTH_PX))
+                    .item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        ent.update(cx, |app, cx| {
+                            app.diff_state.update(cx, |d, cx| {
+                                let next = if d.context_lines().is_some() {
+                                    None
+                                } else {
+                                    Some(app.runtime_snap.settings.diff.context_lines)
+                                };
+                                d.set_context_lines(next, cx);
+                            });
                         });
-                    });
-                }))
+                    }))
             })
             .into_any_element()
         } else {
@@ -2277,7 +2359,7 @@ impl GitNestApp {
                                     cx,
                                 )
                                 .icon(icon_file_code().small())
-                                .disabled(copy_path.is_none())
+                                .gn_disabled(copy_path.is_none())
                                 .tooltip("复制文件路径")
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
@@ -2386,7 +2468,7 @@ impl GitNestApp {
                                     cx,
                                 )
                                 .icon(Icon::new(IconName::ExternalLink).small())
-                                .disabled(active_path_opt.is_none())
+                                .gn_disabled(active_path_opt.is_none())
                                 .tooltip("在独立窗口中打开完整 Diff 查看器")
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {

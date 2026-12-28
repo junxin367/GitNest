@@ -8,13 +8,14 @@ use crate::icons::{
     icon_panel_right, icon_repository, icon_terminal, icon_undo, icon_warning,
 };
 use crate::theme::GitNestPalette;
+use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
     CONTROL_H_COMPACT, flat_bordered_button, flat_icon_button, win_display_path,
 };
 use gitnest_core::{CommitDetail, CommitFileStat, MonitorMode, OperationState, RepositoryTarget};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    Disableable as _, IconName, Sizable as _, StyledExt as _,
+    IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     input::Input,
     scroll::ScrollableElement as _,
@@ -463,7 +464,7 @@ impl GitNestApp {
                             1200.0,
                             cx,
                         )
-                        .disabled(remote_disabled)
+                        .gn_disabled(remote_disabled)
                         .icon(icon_external().xsmall())
                         .label("远程查看")
                         .on_click(cx.listener(
@@ -481,7 +482,7 @@ impl GitNestApp {
                     )
                     .child(
                         flat_bordered_button("insp-act-cp", CONTROL_H_COMPACT, true, 1200.0, cx)
-                            .disabled(cp_disabled)
+                            .gn_disabled(cp_disabled)
                             .tooltip(cp_blocked.unwrap_or("将此提交拣选到当前分支"))
                             .icon(icon_commit().xsmall())
                             .label("拣选提交")
@@ -508,7 +509,7 @@ impl GitNestApp {
                             1200.0,
                             cx,
                         )
-                        .disabled(rv_disabled)
+                        .gn_disabled(rv_disabled)
                         .tooltip(rv_blocked.unwrap_or("创建反向提交抵消此提交变更"))
                         .icon(icon_undo().xsmall())
                         .label("还原此提交")
@@ -537,7 +538,7 @@ impl GitNestApp {
                             1200.0,
                             cx,
                         )
-                        .disabled(branch_disabled)
+                        .gn_disabled(branch_disabled)
                         .icon(icon_branch().xsmall())
                         .label("创建分支")
                         .on_click(cx.listener(
@@ -905,7 +906,7 @@ impl GitNestApp {
                                     .h(px(CONTROL_H_COMPACT))
                                     .min_w(px(54.))
                                     .primary()
-                                    .disabled(!can_save_name)
+                                    .gn_disabled(!can_save_name)
                                     .tooltip(if can_save_name {
                                         "保存 Workspace 新名称"
                                     } else {
@@ -1209,8 +1210,12 @@ impl GitNestApp {
                     .rounded(px(6.))
                     .cursor_pointer()
                     .bg(if active { p.accent_soft } else { p.surface })
-                    .border_1()
-                    .border_color(if active { p.accent } else { p.border_soft })
+                    .border_l_2()
+                    .border_color(if active {
+                        p.accent
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
                     .when(!active, |el| el.hover(|s| s.bg(p.surface_hover)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(t) = &t_click {

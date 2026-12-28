@@ -401,6 +401,8 @@ fn is_valid_hex_color(value: &str) -> bool {
 pub enum ExternalToolKind {
     VsCode,
     Cursor,
+    IntelliJIdea,
+    SublimeText,
     Windsurf,
     Trae,
     Zed,
@@ -420,18 +422,20 @@ impl ExternalToolKind {
         match self {
             Self::VsCode => "VS Code",
             Self::Cursor => "Cursor",
+            Self::IntelliJIdea => "IntelliJ IDEA",
+            Self::SublimeText => "Sublime Text",
             Self::Windsurf => "Windsurf",
             Self::Trae => "Trae",
             Self::Zed => "Zed",
             Self::VisualStudio => "Visual Studio",
-            Self::RustRover => "JetBrains IDE",
+            Self::RustRover => "RustRover",
             Self::NotepadPlusPlus => "Notepad++",
             Self::WindowsTerminal => "Windows Terminal",
             Self::PowerShell7 => "PowerShell 7 (pwsh)",
             Self::PowerShell => "Windows PowerShell",
             Self::Cmd => "命令提示符 (cmd)",
             Self::GitBash => "Git Bash",
-            Self::Explorer => "文件资源管理器",
+            Self::Explorer => "File Explorer",
         }
     }
 

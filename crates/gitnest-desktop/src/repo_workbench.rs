@@ -5,19 +5,23 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::app::{ActiveMainSurface, GitNestApp, RepoWorkbenchTab};
+use crate::app_icons::{build_open_in_entries, open_in_label_for_kind};
 use crate::icons::{
-    icon_activity, icon_branch, icon_check, icon_download, icon_file_code, icon_grid, icon_history,
-    icon_panel_right, icon_refresh, icon_repository, icon_warning, icon_worktree,
+    icon_activity, icon_branch, icon_check, icon_download, icon_external, icon_file_code,
+    icon_grid, icon_history, icon_panel_right, icon_refresh, icon_repository, icon_warning,
+    icon_worktree,
 };
 use crate::menu_popover::{
-    gitnest_menu_popover, menu_heading, menu_item, menu_separator, render_external_tool_badge,
+    MENU_SURFACE_WIDTH_PX, gitnest_menu_popover, menu_heading, menu_item,
+    render_external_tool_badge,
 };
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::{
-    AppToastTone, CONTROL_H_COMPACT, CONTROL_H_REGULAR, RADIUS_MD, configure_busy_dialog,
-    configure_container_dialog, danger_strong_button_variant, empty_state_block,
-    flat_bordered_button, flat_ghost_button, flat_ghost_variant, flat_icon_button, metric_card,
-    primary_button_variant, push_app_toast, style_rect_button, viewport_width_px, win_display_path,
+    AppToastTone, CONTROL_H_COMPACT, CONTROL_H_REGULAR, GnButtonCursorExt as _, RADIUS_MD,
+    configure_busy_dialog, configure_container_dialog, danger_strong_button_variant,
+    empty_state_block, flat_bordered_button, flat_ghost_button, flat_ghost_variant,
+    flat_icon_button, metric_card, primary_button_variant, push_app_toast, style_rect_button,
+    viewport_width_px, win_display_path,
 };
 use gitnest_core::{
     BranchInfo, CommandPreflight, ExternalTerminalKind, ExternalToolKind, GitNestCommand,
@@ -25,7 +29,7 @@ use gitnest_core::{
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+    Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogFooter,
     notification::NotificationType,
@@ -247,7 +251,8 @@ impl GitNestApp {
             })
     }
 
-    /// 对齐原版 `OpenInControl.tsx`：左半键启动首选工具，右半键弹出 `Open in` 菜单并更新首选记忆
+    /// 对齐原版 `OpenInControl.tsx` + `content-chrome.css:132-214`：
+    /// 左半键 32×32 启动首选工具，右半键 20×32（12px 箭头）弹出 222px 扁平 `Open in` 菜单（18×18 原生图标）
     fn render_open_in_split_control(
         &self,
         id_prefix: &'static str,
@@ -256,19 +261,29 @@ impl GitNestApp {
         p: GitNestPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let entries = build_open_in_entries(&self.discovered_tools);
         let preferred = self.preferred_editor_kind();
-        let available_tools = self.discovered_tools.clone();
+        let preferred_exe = entries
+            .iter()
+            .find(|e| e.kind == preferred)
+            .and_then(|e| e.executable.clone());
         let active_tool = self.active_external_tool;
-        let disabled = target_dir.is_none() || available_tools.is_empty() || active_tool.is_some();
+        let disabled = target_dir.is_none() || entries.is_empty() || active_tool.is_some();
         let dir_primary = target_dir.clone().unwrap_or_default();
         let dir_menu = target_dir.unwrap_or_default();
         let ent_open = cx.entity().clone();
-        let primary_tip = if available_tools.is_empty() {
+        let pref_label = open_in_label_for_kind(preferred);
+        let primary_tip = if entries.is_empty() {
             "未检测到可用的本地应用".to_string()
         } else if active_tool == Some(preferred) {
-            format!("正在使用 {} 打开{scope_label}", preferred.label())
+            format!("正在使用 {pref_label} 打开{scope_label}")
         } else {
-            format!("使用 {} 打开{scope_label}", preferred.label())
+            format!("使用 {pref_label} 打开{scope_label}")
+        };
+        let primary_icon: AnyElement = if entries.is_empty() {
+            icon_external().with_size(px(14.)).into_any_element()
+        } else {
+            render_external_tool_badge(preferred, preferred_exe.as_deref()).into_any_element()
         };
 
         div()
@@ -290,88 +305,70 @@ impl GitNestApp {
                     .p(px(0.))
                     .rounded(px(0.))
                     .custom(flat_ghost_variant(cx, p.text_soft))
-                    .disabled(disabled)
+                    .gn_disabled(disabled)
                     .tooltip(primary_tip)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !dir_primary.is_empty() {
                             this.launch_external_tool(preferred, &dir_primary, window, cx);
                         }
                     }))
-                    .child(render_external_tool_badge(preferred)),
+                    .child(primary_icon),
             )
-            .child(div().w(px(1.)).h(px(18.)).bg(p.border_soft))
+            .child(div().w(px(1.)).h(px(30.)).bg(p.border_soft))
             .child(
-                gitnest_menu_popover((id_prefix, 2usize), 228.0, Anchor::TopRight, p)
-                    .trigger(
-                        Button::new((id_prefix, 1usize))
-                            .w(px(22.))
-                            .h(px(30.))
-                            .p(px(0.))
-                            .rounded(px(0.))
-                            .custom(flat_ghost_variant(cx, p.text_soft))
-                            .disabled(disabled)
-                            .icon(Icon::new(IconName::ChevronDown).xsmall())
-                            .tooltip("选择另一个本地应用"),
-                    )
-                    .content(move |_, _, cx| {
-                        let pop = cx.entity().downgrade();
-                        let p = GitNestPalette::from_cx(cx);
-                        let editors: Vec<_> = available_tools
-                            .iter()
-                            .filter(|t| {
-                                !t.kind.is_terminal() && t.kind != ExternalToolKind::Explorer
-                            })
-                            .collect();
-                        let terms: Vec<_> = available_tools
-                            .iter()
-                            .filter(|t| t.kind.is_terminal())
-                            .collect();
-                        let explorers: Vec<_> = available_tools
-                            .iter()
-                            .filter(|t| t.kind == ExternalToolKind::Explorer)
-                            .collect();
-
-                        let mut box_el = div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(menu_heading("Open in", p));
-                        let mut row_ix = 0usize;
-                        for (g_idx, group) in [&editors, &terms, &explorers].into_iter().enumerate()
-                        {
-                            if group.is_empty() {
-                                continue;
-                            }
-                            if g_idx > 0 && row_ix > 0 {
-                                box_el = box_el.child(menu_separator(p));
-                            }
-                            for tool in group {
-                                let kind = tool.kind;
-                                let e = ent_open.clone();
-                                let p_dir = dir_menu.clone();
-                                box_el = box_el.child(menu_item(
-                                    ("open-in-opt", row_ix),
-                                    pop.clone(),
-                                    Some(render_external_tool_badge(kind).into_any_element()),
-                                    kind.label(),
-                                    None,
-                                    false,
-                                    false,
-                                    false,
-                                    p,
-                                    move |window, cx| {
-                                        e.update(cx, |app, cx| {
-                                            app.preferred_open_in_tool = Some(kind);
-                                            app.launch_external_tool(kind, &p_dir, window, cx);
-                                            cx.notify();
-                                        });
-                                    },
-                                ));
-                                row_ix += 1;
-                            }
-                        }
-                        box_el
-                    }),
+                gitnest_menu_popover(
+                    (id_prefix, 2usize),
+                    MENU_SURFACE_WIDTH_PX,
+                    Anchor::TopRight,
+                    p,
+                )
+                .trigger(
+                    Button::new((id_prefix, 1usize))
+                        .w(px(20.))
+                        .h(px(30.))
+                        .p(px(0.))
+                        .rounded(px(0.))
+                        .custom(flat_ghost_variant(cx, p.text_soft))
+                        .gn_disabled(disabled)
+                        .icon(Icon::new(IconName::ChevronDown).xsmall())
+                        .tooltip("选择另一个本地应用"),
+                )
+                .content(move |_, _, cx| {
+                    let pop = cx.entity().downgrade();
+                    let p = GitNestPalette::from_cx(cx);
+                    let mut box_el = div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(menu_heading("Open in", p));
+                    for (row_ix, entry) in entries.iter().enumerate() {
+                        let kind = entry.kind;
+                        let exe = entry.executable.clone();
+                        let e = ent_open.clone();
+                        let p_dir = dir_menu.clone();
+                        box_el = box_el.child(menu_item(
+                            ("open-in-opt", row_ix),
+                            pop.clone(),
+                            Some(
+                                render_external_tool_badge(kind, exe.as_deref()).into_any_element(),
+                            ),
+                            entry.label,
+                            None,
+                            false,
+                            false,
+                            false,
+                            p,
+                            move |window, cx| {
+                                e.update(cx, |app, cx| {
+                                    app.preferred_open_in_tool = Some(kind);
+                                    app.launch_external_tool(kind, &p_dir, window, cx);
+                                    cx.notify();
+                                });
+                            },
+                        ));
+                    }
+                    box_el
+                }),
             )
     }
 
@@ -1269,7 +1266,7 @@ impl GitNestApp {
                         )
                         .w_full()
                         .text_xs()
-                        .disabled(!has_dir || dir_opening)
+                        .gn_disabled(!has_dir || dir_opening)
                         .icon(Icon::new(IconName::FolderOpen))
                         .label(if dir_opening {
                             "打开中…"
@@ -2366,7 +2363,7 @@ impl GitNestApp {
                     1200.0,
                 )
             }
-            .disabled(blocked || busy)
+            .gn_disabled(blocked || busy)
             .label(btn_lbl)
             .on_click(move |_, window, cx| {
                 if busy_set.get() {
@@ -2450,7 +2447,7 @@ impl GitNestApp {
                                 1200.0,
                                 cx,
                             )
-                            .disabled(busy)
+                            .gn_disabled(busy)
                             .label("取消")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
@@ -2531,16 +2528,15 @@ impl GitNestApp {
     }
 
     pub fn preferred_editor_kind(&self) -> ExternalToolKind {
+        let entries = build_open_in_entries(&self.discovered_tools);
         if let Some(saved) = self.preferred_open_in_tool
-            && self.discovered_tools.iter().any(|t| t.kind == saved)
+            && entries.iter().any(|e| e.kind == saved)
         {
             return saved;
         }
-        self.discovered_tools
-            .iter()
-            .find(|t| t.kind.is_editor())
-            .or_else(|| self.discovered_tools.first())
-            .map(|t| t.kind)
+        entries
+            .first()
+            .map(|e| e.kind)
             .unwrap_or(ExternalToolKind::Explorer)
     }
 

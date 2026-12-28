@@ -233,44 +233,138 @@ _detect_done:
   Pop $0
 FunctionEnd
 
-; 检测并等待用户关闭正在运行的 GitNest.exe
-Function CheckAppNotRunning
-  ${Do}
-    nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq ${APP_EXE_NAME}" /FO CSV /NH'
-    Pop $0
-    Pop $1
-    ${StrCase} $1 "$1" "L"
-    ${StrStr} $2 "$1" "gitnest.exe"
-    ${If} $2 == ""
-      ${Break}
-    ${EndIf}
-    ${If} ${Silent}
-      SetErrorLevel 2
-      Abort
-    ${EndIf}
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "检测到 ${APP_NAME} 正在运行。请先关闭 ${APP_NAME} 后点击“重试”，或点击“取消”退出安装。" IDRETRY +2
-    Abort
-  ${Loop}
-FunctionEnd
+; 自动结束正在运行的 GitNest（支持托盘优雅退出 -> 强制结束进程树 -> 文件句柄解锁轮询，兼容交互与 /S 静默模式）
+!macro GITNEST_ENSURE_APP_CLOSED UN_PREFIX ACTION_LABEL
+Function ${UN_PREFIX}EnsureAppClosed
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
 
-Function un.CheckAppNotRunning
   ${Do}
     nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq ${APP_EXE_NAME}" /FO CSV /NH'
     Pop $0
     Pop $1
-    ${UnStrCase} $1 "$1" "L"
-    ${UnStrStr} $2 "$1" "gitnest.exe"
+    !if "${UN_PREFIX}" == "un."
+      ${UnStrCase} $1 "$1" "L"
+      ${UnStrStr} $2 "$1" "gitnest.exe"
+    !else
+      ${StrCase} $1 "$1" "L"
+      ${StrStr} $2 "$1" "gitnest.exe"
+    !endif
+
+    ${If} $2 != ""
+      DetailPrint "检测到 ${APP_NAME} 正在运行，正在自动请求安全退出..."
+      ; 1) 优先向新版 Rust 托盘宿主窗口发送 WM_GITNEST_QUIT (WM_APP + 99 = 0x8063)，移除托盘图标并安全退出
+      FindWindow $0 "GitNestTrayHostClass" "GitNestTrayHost"
+      ${If} $0 != 0
+        SendMessage $0 0x8063 0 0 /TIMEOUT=1500
+      ${EndIf}
+      ; 同时发送常规窗口关闭请求（兼容旧版 Electron 与普通主窗口）
+      nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /IM ${APP_EXE_NAME}'
+      Pop $0
+      Pop $1
+
+      StrCpy $3 0
+      ${DoWhile} $3 < 6
+        Sleep 250
+        nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq ${APP_EXE_NAME}" /FO CSV /NH'
+        Pop $0
+        Pop $1
+        !if "${UN_PREFIX}" == "un."
+          ${UnStrCase} $1 "$1" "L"
+          ${UnStrStr} $2 "$1" "gitnest.exe"
+        !else
+          ${StrCase} $1 "$1" "L"
+          ${StrStr} $2 "$1" "gitnest.exe"
+        !endif
+        ${If} $2 == ""
+          ${Break}
+        ${EndIf}
+        IntOp $3 $3 + 1
+      ${Loop}
+
+      ; 2) 若后台托盘旧进程或 Electron 子进程仍驻留，自动强制结束进程树
+      ${If} $2 != ""
+        DetailPrint "${APP_NAME} 仍在后台驻留，正在自动结束进程树..."
+        nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /F /T /IM ${APP_EXE_NAME}'
+        Pop $0
+        Pop $1
+        StrCpy $3 0
+        ${DoWhile} $3 < 16
+          Sleep 250
+          nsExec::ExecToStack '"$SYSDIR\tasklist.exe" /FI "IMAGENAME eq ${APP_EXE_NAME}" /FO CSV /NH'
+          Pop $0
+          Pop $1
+          !if "${UN_PREFIX}" == "un."
+            ${UnStrCase} $1 "$1" "L"
+            ${UnStrStr} $2 "$1" "gitnest.exe"
+          !else
+            ${StrCase} $1 "$1" "L"
+            ${StrStr} $2 "$1" "gitnest.exe"
+          !endif
+          ${If} $2 == ""
+            ${Break}
+          ${EndIf}
+          IntOp $3 $3 + 1
+        ${Loop}
+      ${EndIf}
+    ${EndIf}
+
+    ; 3) 等待目标可执行文件句柄彻底释放，防止进程刚退出时覆盖失败
+    StrCpy $4 "0"
     ${If} $2 == ""
+      ${If} ${FileExists} "$INSTDIR\${APP_EXE_NAME}"
+        StrCpy $3 0
+        ${DoWhile} $3 < 12
+          ClearErrors
+          FileOpen $0 "$INSTDIR\${APP_EXE_NAME}" a
+          ${IfNot} ${Errors}
+            FileClose $0
+            StrCpy $4 "1"
+            ${Break}
+          ${EndIf}
+          Sleep 250
+          IntOp $3 $3 + 1
+        ${Loop}
+      ${Else}
+        StrCpy $4 "1"
+      ${EndIf}
+    ${EndIf}
+
+    ${If} $4 == "1"
       ${Break}
     ${EndIf}
+
     ${If} ${Silent}
+      Pop $4
+      Pop $3
+      Pop $2
+      Pop $1
+      Pop $0
       SetErrorLevel 2
       Abort
     ${EndIf}
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "检测到 ${APP_NAME} 正在运行。请先关闭 ${APP_NAME} 后点击“重试”，或点击“取消”退出卸载。" IDRETRY +2
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "无法自动结束正在运行的 ${APP_NAME}（可能由更高权限账户启动或文件仍被占用）。请手动关闭 ${APP_NAME} 后点击“重试”，或点击“取消”退出${ACTION_LABEL}。" IDRETRY +7
+    Pop $4
+    Pop $3
+    Pop $2
+    Pop $1
+    Pop $0
     Abort
   ${Loop}
+
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
 FunctionEnd
+!macroend
+
+!insertmacro GITNEST_ENSURE_APP_CLOSED "" "安装"
+!insertmacro GITNEST_ENSURE_APP_CLOSED "un." "卸载"
 
 ; 清理指向同一安装目录的旧版 Electron 卸载登记项（同时兼容 HKLM / HKCU 64 位视图）
 Function RemoveLegacyElectronUninstallKeys
@@ -407,7 +501,7 @@ FunctionEnd
 Section "${APP_NAME}" SecMain
   SectionIn RO
 
-  Call CheckAppNotRunning
+  Call EnsureAppClosed
 
   SetOutPath "$INSTDIR"
   Call RemoveLegacyElectronUninstallKeys
@@ -440,7 +534,7 @@ Section "${APP_NAME}" SecMain
 SectionEnd
 
 Section "Uninstall"
-  Call un.CheckAppNotRunning
+  Call un.EnsureAppClosed
 
   Delete "$DESKTOP\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}.lnk"

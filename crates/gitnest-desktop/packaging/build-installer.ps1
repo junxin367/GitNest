@@ -19,9 +19,9 @@ if (-not $SkipCargoBuild) {
     Write-Host "[1/4] Building Rust release binary..."
     Push-Location $repoRoot
     try {
-        cargo build --release -p gitnest-desktop
+        cargo build --release -p gitnest-desktop --locked
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release -p gitnest-desktop failed with exit code $LASTEXITCODE"
+            throw "cargo build --release -p gitnest-desktop --locked failed with exit code $LASTEXITCODE"
         }
     } finally {
         Pop-Location
@@ -33,19 +33,24 @@ if (-not (Test-Path $exePath)) {
     throw "Release binary not found: $exePath"
 }
 
-$pngPath = Join-Path $repoRoot "apps\desktop\build\icon.png"
-if (-not (Test-Path $pngPath)) {
-    throw "Source icon not found: $pngPath"
-}
-
+$embeddedIco = Join-Path $repoRoot "crates\gitnest-desktop\assets\app-icon.ico"
 $stagingDir = Join-Path $repoRoot "target\installer"
 New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
 $icoPath = Join-Path $stagingDir "gitnest.ico"
 
-Write-Host "[2/4] Generating multi-size ICO icon at $icoPath ..."
-python -c "from PIL import Image; img = Image.open(r'$pngPath').convert('RGBA'); img.save(r'$icoPath', format='ICO', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed to generate ICO icon from $pngPath"
+if (Test-Path $embeddedIco) {
+    Write-Host "[2/4] Reusing embedded multi-size ICO icon from $embeddedIco ..."
+    Copy-Item -Path $embeddedIco -Destination $icoPath -Force
+} else {
+    $pngPath = Join-Path $repoRoot "apps\desktop\build\icon.png"
+    if (-not (Test-Path $pngPath)) {
+        throw "Source icon not found: $pngPath"
+    }
+    Write-Host "[2/4] Generating multi-size ICO icon at $icoPath ..."
+    python -c "from PIL import Image; img = Image.open(r'$pngPath').convert('RGBA'); img.save(r'$icoPath', format='ICO', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to generate ICO icon from $pngPath"
+    }
 }
 
 $makensis = (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)

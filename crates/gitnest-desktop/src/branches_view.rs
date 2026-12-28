@@ -5,6 +5,7 @@ use crate::icons::{
 };
 use crate::menu_popover::{gitnest_menu_popover, menu_item};
 use crate::theme::GitNestPalette;
+use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
     AppToastTone, CONTROL_H_COMPACT, CONTROL_H_REGULAR, configure_busy_dialog, empty_state_block,
     flat_bordered_button, flat_icon_button, primary_button_variant, push_app_toast,
@@ -486,7 +487,7 @@ impl GitNestApp {
                                     true,
                                     1200.0,
                                 )
-                                .disabled(busy || draft_empty)
+                                .gn_disabled(busy || draft_empty)
                                 .icon(if creating {
                                     icon_refresh()
                                 } else {
@@ -559,6 +560,7 @@ impl GitNestApp {
         div()
             .id(("br-row-item", ix))
             .test_support()
+            .relative()
             .min_h(px(40.))
             .px_3()
             .flex()
@@ -566,7 +568,15 @@ impl GitNestApp {
             .border_b_1()
             .border_color(p.border_soft)
             .when(is_cur, |el| {
-                el.bg(p.accent_soft).border_l(px(3.)).border_color(p.accent)
+                el.bg(p.accent_soft).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.))
+                        .bg(p.accent),
+                )
             })
             .when(!is_cur, |el| {
                 el.bg(p.surface).hover(|s| s.bg(p.surface_hover))
@@ -713,7 +723,7 @@ impl GitNestApp {
                         1200.0,
                         cx,
                     )
-                    .disabled(save_disabled)
+                    .gn_disabled(save_disabled)
                     .label("保存")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.submit_inline_rename_branch(
@@ -732,7 +742,7 @@ impl GitNestApp {
                         1200.0,
                         cx,
                     )
-                    .disabled(busy)
+                    .gn_disabled(busy)
                     .label("取消")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.cancel_inline_branch_rename(window, cx);
@@ -754,7 +764,7 @@ impl GitNestApp {
             .items_center()
             .justify_end()
             .child(
-                gitnest_menu_popover(("br-row-popover", ix), 188.0, Anchor::TopRight, p)
+                gitnest_menu_popover(("br-row-popover", ix), 222.0, Anchor::TopRight, p)
                     .trigger(trigger)
                     .content(move |_, _, cx| {
                         let weak_pop = cx.entity().downgrade();
@@ -1711,7 +1721,7 @@ impl Render for RepoCreationDialogPanel {
                                     1200.0,
                                     cx,
                                 )
-                                .disabled(kind_locked)
+                                .gn_disabled(kind_locked)
                                 .when(is_clone, |b| b.border_color(p.accent).bg(p.accent_soft))
                                 .label("克隆已有仓库")
                                 .on_click(cx.listener(
@@ -1729,7 +1739,7 @@ impl Render for RepoCreationDialogPanel {
                                     1200.0,
                                     cx,
                                 )
-                                .disabled(kind_locked)
+                                .gn_disabled(kind_locked)
                                 .when(!is_clone, |b| b.border_color(p.accent).bg(p.accent_soft))
                                 .label("初始化本地仓库")
                                 .on_click(cx.listener(
@@ -1818,7 +1828,7 @@ impl Render for RepoCreationDialogPanel {
                                     1200.0,
                                     cx,
                                 )
-                                .disabled(running)
+                                .gn_disabled(running)
                                 .icon(icon_folder())
                                 .label("选择空目录")
                                 .on_click(cx.listener(
@@ -1912,7 +1922,7 @@ fn render_creation_dialog_footer(
             })
     } else {
         flat_bordered_button("create-repo-close", CONTROL_H_REGULAR, true, 1200.0, cx)
-            .disabled(submitting)
+            .gn_disabled(submitting)
             .label("关闭")
             .on_click(|_, w, cx| w.close_dialog(cx))
     };
@@ -1925,7 +1935,7 @@ fn render_creation_dialog_footer(
             true,
             1200.0,
         )
-        .disabled(submitting)
+        .gn_disabled(submitting)
         .label("加入 Workspace")
         .on_click(move |_, win, cx| {
             p_join.update(cx, |s, cx| s.add_created_to_workspace(win, cx));
@@ -1938,7 +1948,7 @@ fn render_creation_dialog_footer(
             true,
             1200.0,
         )
-        .disabled(!can_submit)
+        .gn_disabled(!can_submit)
         .label(submit_lbl)
         .on_click(move |_, win, cx| {
             p_sub.update(cx, |s, cx| s.submit(win, cx));

@@ -309,6 +309,27 @@ impl GitNestPalette {
         let mixed = mix_rgb(base_rgb, mix_target, 0.12);
         rgb_to_hsla(mixed.0, mixed.1, mixed.2)
     }
+
+    /// 旧版 `primitives.css:825`：
+    /// `background: color-mix(in srgb, var(--surface) 94%, var(--canvas))`
+    pub fn diff_search_popover_bg(&self) -> Hsla {
+        let mixed = mix_rgb(hsla_to_rgb8(self.canvas), hsla_to_rgb8(self.surface), 0.94);
+        rgb_to_hsla(mixed.0, mixed.1, mixed.2)
+    }
+
+    /// 旧版 `primitives.css:832-836`：
+    /// `border-color: color-mix(in srgb, var(--color-focus) 64%, var(--border))`
+    pub fn diff_search_focus_border(&self) -> Hsla {
+        let mixed = mix_rgb(hsla_to_rgb8(self.border), hsla_to_rgb8(self.focus), 0.64);
+        rgb_to_hsla(mixed.0, mixed.1, mixed.2)
+    }
+
+    /// 旧版 `diff-workspace.css:326`：
+    /// `background: color-mix(in srgb, var(--accent) 13%, var(--surface))`
+    pub fn diff_file_selected_bg(&self) -> Hsla {
+        let mixed = mix_rgb(hsla_to_rgb8(self.surface), hsla_to_rgb8(self.accent), 0.13);
+        rgb_to_hsla(mixed.0, mixed.1, mixed.2)
+    }
 }
 
 pub fn normalize_hex_color(value: Option<&str>) -> Option<String> {
@@ -728,7 +749,8 @@ pub fn apply_app_theme_with_colors(
         theme.radius = px(8.);
         theme.radius_lg = px(12.);
         theme.shadow = true;
-        theme.focus_ring = true;
+        // 对齐旧版 `primitives.css:593,713`：带边框控件聚焦时仅将 1px 边框切换为 `--color-focus`，不叠加外圈光晕环
+        theme.focus_ring = false;
         theme.notification.placement = Anchor::TopCenter;
         apply_motion_policy(theme, reduced_motion);
 

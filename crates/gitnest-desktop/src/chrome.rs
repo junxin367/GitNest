@@ -12,7 +12,7 @@ use crate::ui_primitives::{
 use gitnest_core::MonitorMode;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
+    Disableable as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenuItem},
     tooltip::Tooltip,
@@ -42,12 +42,14 @@ impl GitNestApp {
         let is_maximized = window.is_maximized();
         let search_w = (vw * 0.36).clamp(220.0, 314.0);
 
-        TitleBar::new()
-            .window_controls(false)
+        // 自定义 35px 顶栏容器：仅在品牌区与空白拖拽区标记 `WindowControlArea::Drag`，
+        // 防止外层 `HTCAPTION` 吞掉菜单、全局搜索框与右上角最小化/最大化/关闭按钮的单击事件和手型光标。
+        div()
             .h(px(CONTROL_H_REGULAR))
-            .pl_0()
-            .pr_0()
+            .w_full()
+            .flex_shrink_0()
             .bg(p.titlebar)
+            .border_b_1()
             .border_color(p.border_soft)
             .child(
                 div()
@@ -69,6 +71,7 @@ impl GitNestApp {
                     .child(
                         div()
                             .id("titlebar-drag-spacer")
+                            .window_control_area(WindowControlArea::Drag)
                             .flex_1()
                             .h_full()
                             .min_w(px(16.)),
@@ -468,8 +471,14 @@ impl GitNestApp {
     }
 }
 
-fn render_titlebar_brand(version_pill: &str, show_pill: bool, p: GitNestPalette) -> Div {
+fn render_titlebar_brand(
+    version_pill: &str,
+    show_pill: bool,
+    p: GitNestPalette,
+) -> impl IntoElement {
     div()
+        .id("titlebar-brand")
+        .window_control_area(WindowControlArea::Drag)
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -545,11 +554,12 @@ fn render_titlebar_menus(
                 .px_2()
                 .rounded(px(RADIUS_SM))
                 .text_sm()
+                .cursor_pointer()
                 .custom(menu_btn_variant())
                 .label("文件")
                 .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
                     let e1 = entity_file.clone();
-                    menu.min_w(px(222.)).item(
+                    menu.min_w(px(222.)).max_w(px(222.)).item(
                         PopupMenuItem::new("新建 Workspace")
                             .icon(icon_plus().with_size(px(14.)))
                             .on_click(move |_, window, cx| {
@@ -566,12 +576,14 @@ fn render_titlebar_menus(
                 .px_2()
                 .rounded(px(RADIUS_SM))
                 .text_sm()
+                .cursor_pointer()
                 .custom(menu_btn_variant())
                 .label("帮助")
                 .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
                     let e1 = entity_help.clone();
                     let e2 = entity_help.clone();
                     menu.min_w(px(222.))
+                        .max_w(px(222.))
                         .item(
                             PopupMenuItem::new("快捷键与命令面板")
                                 .icon(icon_search().with_size(px(14.)))
@@ -696,7 +708,6 @@ fn render_titlebar_window_controls(
                 .test_support()
                 .role(Role::Button)
                 .aria_label("最小化")
-                .window_control_area(WindowControlArea::Min)
                 .w(px(CONTROL_H_REGULAR))
                 .h_full()
                 .flex()
@@ -706,8 +717,9 @@ fn render_titlebar_window_controls(
                 .cursor_pointer()
                 .hover(|s| s.bg(p.surface_hover).text_color(p.text))
                 .tooltip(|window, cx| Tooltip::new("最小化").build(window, cx))
-                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
+                    cx.stop_propagation();
                 })
                 .on_click(|_, window, _| window.minimize_window())
                 .child(icon_minimize().with_size(px(16.))),
@@ -718,7 +730,6 @@ fn render_titlebar_window_controls(
                 .test_support()
                 .role(Role::Button)
                 .aria_label(max_label)
-                .window_control_area(WindowControlArea::Max)
                 .w(px(CONTROL_H_REGULAR))
                 .h_full()
                 .flex()
@@ -728,8 +739,9 @@ fn render_titlebar_window_controls(
                 .cursor_pointer()
                 .hover(|s| s.bg(p.surface_hover).text_color(p.text))
                 .tooltip(move |window, cx| Tooltip::new(max_label).build(window, cx))
-                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
+                    cx.stop_propagation();
                 })
                 .on_click(|_, window, _| window.zoom_window())
                 .child(
@@ -747,7 +759,6 @@ fn render_titlebar_window_controls(
                 .test_support()
                 .role(Role::Button)
                 .aria_label("关闭")
-                .window_control_area(WindowControlArea::Close)
                 .w(px(CONTROL_H_REGULAR))
                 .h_full()
                 .flex()
@@ -805,6 +816,8 @@ fn rail_icon_slot(
                 .active(p.surface_3),
         )
         .when(active, |b| b.bg(p.accent_soft))
+        .when(!disabled, |b| b.cursor_pointer())
+        .when(disabled, |b| b.cursor_not_allowed())
         .disabled(disabled)
         .icon(icon.with_size(px(20.)))
         .when_some(tooltip, |b, tip| b.tooltip(tip))
@@ -1003,7 +1016,29 @@ mod tests {
                 "conflicting dark custom backgroundColor must clear when toggling to Light"
             );
 
-            // 4. 页面骨架屏在切换 Workspace 等待态展示对应中文无障碍标签
+            // 4. 单击标题栏全局搜索框立即唤醒 GlobalSearchDialog（不再被外层 Drag 吞掉单击），且右上角窗口按钮具备独立可点命中区
+            app.update(cx, |a, cx| {
+                a.global_search_open = false;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("titlebar-global-search", cx);
+            assert!(
+                app.read(cx).global_search_open,
+                "single click on titlebar-global-search must immediately open GlobalSearchDialog"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+            for btn_id in [
+                "titlebar-win-minimize",
+                "titlebar-win-maximize",
+                "titlebar-win-close",
+            ] {
+                let b = window.find(btn_id).bounds();
+                assert!(b.size.width > px(0.) && b.size.height > px(0.));
+            }
+
+            // 5. 页面骨架屏在切换 Workspace 等待态展示对应中文无障碍标签
             app.update(cx, |a, cx| {
                 a.surface = ActiveMainSurface::Settings;
                 a.workspace_busy_op = Some("switching");

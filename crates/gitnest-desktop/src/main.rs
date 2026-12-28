@@ -2,6 +2,7 @@
 
 mod about_dialog;
 mod app;
+mod app_icons;
 mod branches_view;
 mod changes_dialogs;
 mod chrome;
@@ -382,6 +383,8 @@ fn spawn_system_tray_thread(
     }
 
     const WM_TRAY_ICON: u32 = WM_APP + 42;
+    /// NSIS 安装/卸载器发送的优雅退出信号（`WM_APP + 99 = 0x8063`）：先移除托盘图标再通知主循环安全退出
+    const WM_GITNEST_QUIT: u32 = WM_APP + 99;
     struct TrayCtx {
         bridge: Arc<SystemShellBridge>,
         tx: mpsc::UnboundedSender<SystemShellEvent>,
@@ -432,6 +435,16 @@ fn spawn_system_tray_thread(
                         }
                     }
                 }
+            }
+            return 0;
+        }
+        if msg == WM_GITNEST_QUIT {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayCtx;
+            if let Some(ctx) = unsafe { ptr.as_ref() } {
+                let _ = ctx.tx.send(SystemShellEvent::ForceQuitFromTray);
+            }
+            unsafe {
+                DestroyWindow(hwnd);
             }
             return 0;
         }
@@ -500,7 +513,12 @@ fn spawn_system_tray_thread(
             nid.uID = 1;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY_ICON;
-            nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+            let tray_icon = app_icons::load_app_hicon(16);
+            nid.hIcon = if !tray_icon.is_null() {
+                tray_icon
+            } else {
+                LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+            };
             for (i, ch) in "GitNest"
                 .encode_utf16()
                 .take(nid.szTip.len() - 1)
@@ -535,6 +553,7 @@ fn parse_env_window_bounds() -> Option<(i32, i32, u32, u32)> {
 }
 
 fn main() {
+    app_icons::set_app_user_model_id();
     #[cfg(windows)]
     let single_instance = match SingleInstanceGuard::acquire() {
         Some(guard) => guard,
@@ -652,6 +671,7 @@ fn main() {
         let rx_for_app = Arc::clone(&shell_rx_cell);
         open_window(options, cx, move |window, cx| {
             window.set_window_title(&title_for_win);
+            app_icons::apply_app_icon_to_process_windows();
             let taken_dbg = dbg_cell.lock().ok().and_then(|mut g| g.take());
             let taken_rx = rx_for_app.lock().ok().and_then(|mut g| g.take());
             cx.new(|cx| {

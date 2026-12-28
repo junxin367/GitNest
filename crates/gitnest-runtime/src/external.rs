@@ -17,6 +17,8 @@ impl ExternalToolLauncher {
         let candidates = [
             ExternalToolKind::VsCode,
             ExternalToolKind::Cursor,
+            ExternalToolKind::IntelliJIdea,
+            ExternalToolKind::SublimeText,
             ExternalToolKind::Windsurf,
             ExternalToolKind::Trae,
             ExternalToolKind::Zed,
@@ -62,9 +64,12 @@ impl ExternalToolLauncher {
             ExternalToolKind::Cmd => {
                 cmd.arg("/K");
             }
+            ExternalToolKind::VsCode | ExternalToolKind::Cursor => {
+                cmd.arg("--reuse-window").arg(worktree_dir);
+            }
             ExternalToolKind::Explorer
-            | ExternalToolKind::VsCode
-            | ExternalToolKind::Cursor
+            | ExternalToolKind::IntelliJIdea
+            | ExternalToolKind::SublimeText
             | ExternalToolKind::Windsurf
             | ExternalToolKind::Trae
             | ExternalToolKind::Zed
@@ -81,9 +86,19 @@ impl ExternalToolLauncher {
     }
 
     pub fn open_file(kind: ExternalToolKind, file_path: &Path) -> Result<()> {
+        if kind == ExternalToolKind::Explorer {
+            return Self::reveal_in_explorer(file_path);
+        }
+        if kind.is_terminal() {
+            let dir = file_path.parent().unwrap_or(file_path);
+            return Self::open_directory(kind, dir);
+        }
         let exe = resolve_tool_executable(kind)
             .ok_or_else(|| GitNestError::Workspace(format!("未在本机检测到 {}", kind.label())))?;
         let mut cmd = Command::new(&exe);
+        if matches!(kind, ExternalToolKind::VsCode | ExternalToolKind::Cursor) {
+            cmd.arg("--reuse-window");
+        }
         cmd.arg(file_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -142,6 +157,42 @@ impl ExternalToolLauncher {
     }
 }
 
+fn find_jetbrains_ide_exe(
+    local: Option<&Path>,
+    prog: Option<&Path>,
+    dir_prefix: &str,
+    exe_name: &str,
+) -> Option<PathBuf> {
+    for base in [
+        prog.map(|p| p.join("JetBrains")),
+        local.map(|p| p.join("Programs")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(entries) = std::fs::read_dir(base) {
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(dir_prefix))
+                })
+                .collect();
+            dirs.sort();
+            dirs.reverse();
+            for d in dirs {
+                let exe = d.join("bin").join(exe_name);
+                if exe.is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn resolve_tool_executable(kind: ExternalToolKind) -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let prog = std::env::var_os("ProgramFiles").map(PathBuf::from);
@@ -171,6 +222,28 @@ fn resolve_tool_executable(kind: ExternalToolKind) -> Option<PathBuf> {
                 prog.as_ref().map(|p| p.join(r"Cursor\Cursor.exe")),
             ],
             &["Cursor.exe", "cursor.cmd"],
+        ),
+        ExternalToolKind::IntelliJIdea => (
+            vec![find_jetbrains_ide_exe(
+                local.as_deref(),
+                prog.as_deref(),
+                "IntelliJ IDEA",
+                "idea64.exe",
+            )],
+            &["idea64.exe"],
+        ),
+        ExternalToolKind::SublimeText => (
+            vec![
+                prog.as_ref()
+                    .map(|p| p.join(r"Sublime Text\sublime_text.exe")),
+                prog_x86
+                    .as_ref()
+                    .map(|p| p.join(r"Sublime Text\sublime_text.exe")),
+                local
+                    .as_ref()
+                    .map(|p| p.join(r"Programs\Sublime Text\sublime_text.exe")),
+            ],
+            &["sublime_text.exe"],
         ),
         ExternalToolKind::Windsurf => (
             vec![
@@ -214,16 +287,14 @@ fn resolve_tool_executable(kind: ExternalToolKind) -> Option<PathBuf> {
                 local
                     .as_ref()
                     .map(|p| p.join(r"Programs\RustRover\bin\rustrover64.exe")),
-                prog.as_ref()
-                    .map(|p| p.join(r"JetBrains\RustRover\bin\rustrover64.exe")),
+                find_jetbrains_ide_exe(
+                    local.as_deref(),
+                    prog.as_deref(),
+                    "RustRover",
+                    "rustrover64.exe",
+                ),
             ],
-            &[
-                "rustrover64.exe",
-                "idea64.exe",
-                "webstorm64.exe",
-                "goland64.exe",
-                "pycharm64.exe",
-            ],
+            &["rustrover64.exe"],
         ),
         ExternalToolKind::NotepadPlusPlus => (
             vec![
@@ -267,18 +338,69 @@ fn resolve_tool_executable(kind: ExternalToolKind) -> Option<PathBuf> {
     };
 
     if let Some(found) = candidates.into_iter().flatten().find(|p| p.is_file()) {
-        return Some(found);
+        return Some(resolve_shim_target(&found).unwrap_or(found));
     }
-    find_executable_in_path(path_names)
+    let primary_exe = path_names.first().copied().unwrap_or("");
+    find_executable_in_path_with_unwrap(path_names, primary_exe)
 }
 
 fn find_executable_in_path(binary_names: &[&str]) -> Option<PathBuf> {
+    let primary_exe = binary_names.first().copied().unwrap_or("");
+    find_executable_in_path_with_unwrap(binary_names, primary_exe)
+}
+
+/// 从 `PATH` 查找可执行文件；若命中 `bin\code.cmd` 包装脚本或 Scoop `.shim`，自动还原真实 `.exe` 路径。
+fn find_executable_in_path_with_unwrap(
+    binary_names: &[&str],
+    primary_exe: &str,
+) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         for name in binary_names {
             let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
+            if !candidate.is_file() {
+                continue;
+            }
+            if candidate
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+            {
+                if !primary_exe.is_empty() {
+                    if let Some(parent_exe) = dir
+                        .parent()
+                        .map(|p| p.join(primary_exe))
+                        .filter(|p| p.is_file())
+                    {
+                        return Some(parent_exe);
+                    }
+                    let sibling_exe = dir.join(primary_exe);
+                    if sibling_exe.is_file() {
+                        return Some(sibling_exe);
+                    }
+                }
+                continue;
+            }
+            if let Some(shim_target) = resolve_shim_target(&candidate) {
+                return Some(shim_target);
+            }
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_shim_target(exe_path: &Path) -> Option<PathBuf> {
+    let shim_file = exe_path.with_extension("shim");
+    let content = std::fs::read_to_string(shim_file).ok()?;
+    for line in content.lines() {
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("path")
+        {
+            let cleaned = v.trim().trim_matches('"');
+            let target = PathBuf::from(cleaned);
+            if target.is_file() {
+                return Some(target);
             }
         }
     }

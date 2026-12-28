@@ -1,6 +1,7 @@
 use crate::app::GitNestApp;
 use crate::icons::{icon_files, icon_history, icon_operations, icon_undo, icon_warning};
 use crate::theme::GitNestPalette;
+use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
     AppToastTone, CONTROL_H_COMPACT, CONTROL_H_REGULAR, configure_busy_dialog,
     configure_container_dialog, danger_strong_button_variant, empty_state_block,
@@ -234,7 +235,7 @@ impl Render for IgnoreRuleModalView {
                     .child(
                         regular_action_button("ign-cancel", CONTROL_H_REGULAR, cx)
                             .label("取消")
-                            .disabled(busy)
+                            .gn_disabled(busy)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(if show_retry {
@@ -251,7 +252,7 @@ impl Render for IgnoreRuleModalView {
                             } else {
                                 "写入 .gitignore"
                             })
-                            .disabled(self.preview.is_none() || self.loading || busy)
+                            .gn_disabled(self.preview.is_none() || self.loading || busy)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit_write(window, cx);
                             }))
@@ -411,13 +412,13 @@ impl Render for DiscardModalView {
                     .child(
                         regular_action_button("discard-cancel", CONTROL_H_COMPACT, cx)
                             .label("取消")
-                            .disabled(self.submitting)
+                            .gn_disabled(self.submitting)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         danger_action_button("discard-confirm", CONTROL_H_COMPACT, cx)
                             .label(confirm_label)
-                            .disabled(self.submitting)
+                            .gn_disabled(self.submitting)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit(window, cx);
                             })),
@@ -545,7 +546,7 @@ impl Render for CreateStashModalView {
                     .child(
                         regular_action_button("stash-dlg-cancel", CONTROL_H_REGULAR, cx)
                             .label("取消")
-                            .disabled(self.submitting)
+                            .gn_disabled(self.submitting)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
@@ -555,7 +556,7 @@ impl Render for CreateStashModalView {
                             } else {
                                 "创建储藏"
                             })
-                            .disabled(self.submitting)
+                            .gn_disabled(self.submitting)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit(window, cx);
                             })),
@@ -750,13 +751,13 @@ impl Render for StashActionModalView {
                     .child(
                         regular_action_button("stash-act-cancel", CONTROL_H_COMPACT, cx)
                             .label("取消")
-                            .disabled(self.submitting)
+                            .gn_disabled(self.submitting)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(if is_danger {
                         danger_action_button("stash-act-confirm", CONTROL_H_COMPACT, cx)
                             .label(btn_label)
-                            .disabled(self.submitting)
+                            .gn_disabled(self.submitting)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit(window, cx);
                             }))
@@ -765,7 +766,7 @@ impl Render for StashActionModalView {
                         primary_action_button("stash-act-confirm", CONTROL_H_COMPACT, cx)
                             .icon(icon_undo().with_size(px(14.)))
                             .label(btn_label)
-                            .disabled(self.submitting)
+                            .gn_disabled(self.submitting)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit(window, cx);
                             }))
@@ -1067,7 +1068,7 @@ impl FileHistoryModalView {
                         .child(if self.has_more {
                             regular_action_button("fh-load-more", CONTROL_H_COMPACT, cx)
                                 .label("加载更多历史")
-                                .disabled(self.loading_list)
+                                .gn_disabled(self.loading_list)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.load_page(cur_offset, window, cx);
                                 }))

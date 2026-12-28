@@ -1,13 +1,17 @@
-use crate::icons::{icon_branch, icon_file_code, icon_folder, icon_sparkles, icon_terminal};
+use crate::app_icons::render_external_app_icon;
 use crate::theme::GitNestPalette;
 use gitnest_core::ExternalToolKind;
 use gpui_kit::base::{A11yDisabledExt as _, TestSupportExt as _};
 use gpui_kit::component::{
-    Sizable as _, StyledExt as _,
+    StyledExt as _,
     popover::{Popover, PopoverState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::path::Path;
+
+pub const MENU_SURFACE_WIDTH_PX: f32 = 222.0;
+pub const FILE_VIEW_MENU_WIDTH_PX: f32 = 184.0;
 
 /// 1:1 还原旧版 `shell.css` `.menu-surface` 浮层容器：
 /// 默认宽度 222px、间距 4px、内边距 8px、12px 圆角、不透明 `p.surface` 底色与 `1px p.border` 边框
@@ -145,49 +149,14 @@ pub fn menu_item(
         .a11y_disabled(disabled)
 }
 
-/// 1:1 还原旧版 `OpenInControl.tsx`：每款编辑器、终端与资源管理器独立彩色圆角品牌徽标
-pub fn render_external_tool_badge(kind: ExternalToolKind) -> Div {
-    let (bg_hex, fg_hex, txt): (u32, u32, Option<&'static str>) = match kind {
-        ExternalToolKind::VsCode => (0x0078D4, 0xFFFFFF, None),
-        ExternalToolKind::Cursor => (0x1E293B, 0x38BDF8, None),
-        ExternalToolKind::Windsurf => (0x0D9488, 0xFFFFFF, Some("W")),
-        ExternalToolKind::Trae => (0x7C3AED, 0xFFFFFF, Some("T")),
-        ExternalToolKind::Zed => (0x2563EB, 0xFFFFFF, Some("Z")),
-        ExternalToolKind::VisualStudio => (0x7C3AED, 0xFFFFFF, Some("VS")),
-        ExternalToolKind::RustRover => (0xE11D48, 0xFFFFFF, Some("JB")),
-        ExternalToolKind::NotepadPlusPlus => (0x65A30D, 0xFFFFFF, Some("N+")),
-        ExternalToolKind::WindowsTerminal => (0x334155, 0xE2E8F0, None),
-        ExternalToolKind::PowerShell7 => (0x0F172A, 0x38BDF8, Some("PS")),
-        ExternalToolKind::PowerShell => (0x1D4ED8, 0xFFFFFF, Some("PS")),
-        ExternalToolKind::Cmd => (0x27272A, 0xE4E4E7, Some("C:")),
-        ExternalToolKind::GitBash => (0xF05032, 0xFFFFFF, None),
-        ExternalToolKind::Explorer => (0xF59E0B, 0x111827, None),
-    };
-    let inner: AnyElement = if let Some(s) = txt {
-        div()
-            .font_family("Cascadia Code")
-            .text_size(px(9.))
-            .font_semibold()
-            .child(s)
-            .into_any_element()
-    } else {
-        match kind {
-            ExternalToolKind::VsCode => icon_file_code().xsmall().into_any_element(),
-            ExternalToolKind::Cursor => icon_sparkles().xsmall().into_any_element(),
-            ExternalToolKind::GitBash => icon_branch().xsmall().into_any_element(),
-            ExternalToolKind::Explorer => icon_folder().xsmall().into_any_element(),
-            _ => icon_terminal().xsmall().into_any_element(),
-        }
-    };
+/// 1:1 还原旧版 `OpenInControl.tsx::ApplicationIcon`：18x18 原生应用图标 + 多色品牌 SVG 兜底
+pub fn render_external_tool_badge(kind: ExternalToolKind, exe_opt: Option<&Path>) -> Div {
     div()
         .w(px(18.))
         .h(px(18.))
         .flex_shrink_0()
-        .rounded(px(4.))
-        .bg(rgb(bg_hex))
-        .text_color(rgb(fg_hex))
         .flex()
         .items_center()
         .justify_center()
-        .child(inner)
+        .child(render_external_app_icon(kind, exe_opt))
 }

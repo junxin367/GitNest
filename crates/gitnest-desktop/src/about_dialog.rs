@@ -1,6 +1,7 @@
 use crate::app::GitNestApp;
 use crate::icons::{icon_download, icon_external, icon_refresh, icon_repository, icon_sparkles};
 use crate::theme::GitNestPalette;
+use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
     CONTROL_H_COMPACT, CONTROL_H_REGULAR, configure_busy_dialog, flat_bordered_button,
     style_rect_button,
@@ -10,7 +11,7 @@ use gitnest_core::{ApplicationUpdateState, UpdateDistributionKind, UpdatePhase};
 use gitnest_storage::AtomicJsonStore;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
+    Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogFooter,
 };
@@ -667,7 +668,7 @@ impl GitNestApp {
                                 1200.0,
                                 cx,
                             )
-                            .disabled(busy)
+                            .gn_disabled(busy)
                             .label("关闭")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
@@ -914,7 +915,7 @@ fn render_version_primary_button(
                 true,
                 1200.0,
             )
-            .disabled(busy)
+            .gn_disabled(busy)
             .icon(icon_download().small())
             .label(lbl)
             .on_click(move |_, window, cx| {
@@ -950,7 +951,7 @@ fn render_version_primary_button(
         true,
         1200.0,
     )
-    .disabled(busy)
+    .gn_disabled(busy)
     .icon(icon)
     .label(lbl)
     .on_click(move |_, window, cx| {

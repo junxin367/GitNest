@@ -1,5 +1,6 @@
 use crate::app::GitNestApp;
 use crate::theme::GitNestPalette;
+use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
     AppToastTone, CONTROL_H_REGULAR, configure_busy_dialog, configure_container_dialog,
     danger_strong_button_variant, flat_bordered_button, primary_button_variant, push_app_toast,
@@ -519,13 +520,13 @@ impl Render for HistoryOpModalView {
                     .child(
                         flat_bordered_button("hop-cancel", CONTROL_H_REGULAR, true, 1200.0, cx)
                             .label("取消")
-                            .disabled(busy)
+                            .gn_disabled(busy)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(if hard_reset {
                         danger_btn("hop-ok", CONTROL_H_REGULAR, cx)
                             .label(self.confirm_label())
-                            .disabled(!can_submit)
+                            .gn_disabled(!can_submit)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit(window, cx);
                             }))
@@ -533,7 +534,7 @@ impl Render for HistoryOpModalView {
                     } else {
                         primary_btn("hop-ok", CONTROL_H_REGULAR, cx)
                             .label(self.confirm_label())
-                            .disabled(!can_submit)
+                            .gn_disabled(!can_submit)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit(window, cx);
                             }))
@@ -1068,13 +1069,13 @@ impl Render for WorkflowDraftModalView {
                     .child(
                         flat_bordered_button("wfd-cancel", CONTROL_H_REGULAR, true, 1200.0, cx)
                             .label("取消")
-                            .disabled(busy)
+                            .gn_disabled(busy)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         primary_btn("wfd-ok", CONTROL_H_REGULAR, cx)
                             .label(btn_label)
-                            .disabled(!can_submit)
+                            .gn_disabled(!can_submit)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit(window, cx);
                             })),
@@ -1220,13 +1221,13 @@ impl Render for CreateBranchFromCommitModalView {
                     .child(
                         flat_bordered_button("cbfc-cancel", CONTROL_H_REGULAR, true, 1200.0, cx)
                             .label("取消")
-                            .disabled(busy)
+                            .gn_disabled(busy)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         primary_btn("cbfc-ok", CONTROL_H_REGULAR, cx)
                             .label(btn_lbl)
-                            .disabled(busy || empty)
+                            .gn_disabled(busy || empty)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit(window, cx);
                             })),
@@ -1339,7 +1340,7 @@ impl Render for RenameHistoryBranchModalView {
                     .child(
                         flat_bordered_button("rhb-cancel", CONTROL_H_REGULAR, true, 1200.0, cx)
                             .label("取消")
-                            .disabled(busy)
+                            .gn_disabled(busy)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
@@ -1349,7 +1350,7 @@ impl Render for RenameHistoryBranchModalView {
                             } else {
                                 "重命名分支"
                             })
-                            .disabled(busy || invalid)
+                            .gn_disabled(busy || invalid)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit(window, cx);
                             })),

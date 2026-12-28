@@ -526,19 +526,21 @@ impl GitNestApp {
                 .size_full()
                 .context_menu(move |menu: PopupMenu, _, _| {
                     let ent = entity_ctx.clone();
-                    menu.item(PopupMenuItem::new(menu_label).on_click(move |_, _, cx| {
-                        ent.update(cx, |app, cx| {
-                            let def_ctx = app.runtime_snap.settings.diff.context_lines;
-                            app.commit_drawer_diff_state.update(cx, |d, cx| {
-                                let next = if d.context_lines().is_some() {
-                                    None
-                                } else {
-                                    Some(def_ctx)
-                                };
-                                d.set_context_lines(next, cx);
+                    menu.min_w(px(222.)).max_w(px(222.)).item(
+                        PopupMenuItem::new(menu_label).on_click(move |_, _, cx| {
+                            ent.update(cx, |app, cx| {
+                                let def_ctx = app.runtime_snap.settings.diff.context_lines;
+                                app.commit_drawer_diff_state.update(cx, |d, cx| {
+                                    let next = if d.context_lines().is_some() {
+                                        None
+                                    } else {
+                                        Some(def_ctx)
+                                    };
+                                    d.set_context_lines(next, cx);
+                                });
                             });
-                        });
-                    }))
+                        }),
+                    )
                 })
                 .child(
                     Diff::new(&self.commit_drawer_diff_state)

@@ -6,6 +6,7 @@ use crate::icons::{
 };
 use crate::menu_popover::{gitnest_menu_popover, menu_item};
 use crate::theme::GitNestPalette;
+use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
     AppToastTone, CONTROL_H_COMPACT, CONTROL_H_LARGE, CONTROL_H_REGULAR, RADIUS_LG, RADIUS_MD,
     RADIUS_SM, configure_busy_dialog, danger_soft_button_variant, danger_strong_button_variant,
@@ -23,7 +24,7 @@ use gitnest_runtime::{
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, StyledExt as _, WindowExt as _,
+    Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     dialog::DialogFooter,
     input::{Input, InputEvent, InputState},
@@ -990,7 +991,7 @@ impl GitNestApp {
                     true,
                     1200.0,
                 )
-                .disabled(busy)
+                .gn_disabled(busy)
                 .icon(if busy {
                     icon_refresh().xsmall()
                 } else if dangerous {
@@ -1029,7 +1030,7 @@ impl GitNestApp {
                                 1200.0,
                                 cx,
                             )
-                            .disabled(busy)
+                            .gn_disabled(busy)
                             .label("取消")
                             .on_click(|_, win, cx| win.close_dialog(cx)),
                         )
@@ -1502,7 +1503,7 @@ impl GitNestApp {
                 true,
                 1200.0,
             )
-            .disabled(!can_submit)
+            .gn_disabled(!can_submit)
             .icon(if creating {
                 icon_refresh().xsmall()
             } else {
@@ -1619,7 +1620,7 @@ impl GitNestApp {
                                                     1200.0,
                                                     cx,
                                                 )
-                                                .disabled(busy)
+                                                .gn_disabled(busy)
                                                 .icon(icon_folder().xsmall())
                                                 .label("选择")
                                                 .on_click(cx.listener(|this, _, win, cx| {
@@ -1801,7 +1802,7 @@ impl GitNestApp {
                 true,
                 1200.0,
             )
-            .disabled(busy)
+            .gn_disabled(busy)
             .custom(primary_button_variant(cx))
             .bg(p.primary_fill)
             .icon(icon_plus().xsmall())
@@ -2167,7 +2168,7 @@ impl GitNestApp {
                 true,
                 1200.0,
             )
-            .disabled(delete_disabled)
+            .gn_disabled(delete_disabled)
             .icon(if pruning {
                 icon_refresh().xsmall()
             } else {
