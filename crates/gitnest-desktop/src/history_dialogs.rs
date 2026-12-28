@@ -3,8 +3,8 @@ use crate::theme::GitNestPalette;
 use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
     AppToastTone, CONTROL_H_REGULAR, configure_busy_dialog, configure_container_dialog,
-    danger_strong_button_variant, flat_bordered_button, primary_button_variant, push_app_toast,
-    style_rect_button,
+    danger_strong_button_variant, flat_bordered_button, gn_input_regular, gn_input_regular_p,
+    primary_button_variant, push_app_toast, style_rect_button,
 };
 use gitnest_core::{GitNestCommand, MergeMode, RepositoryTarget, ResetMode, WorkflowAction};
 use gitnest_git::WorkflowInspectContext;
@@ -14,7 +14,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     dialog::DialogFooter,
-    input::{Input, InputState, Textarea, TextareaState},
+    input::{InputState, Textarea, TextareaState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -1196,7 +1196,7 @@ impl Render for CreateBranchFromCommitModalView {
                     .flex_col()
                     .gap_1()
                     .child(div().text_color(p.text_soft).child("分支名称"))
-                    .child(Input::new(&self.branch_input).h(px(CONTROL_H_REGULAR))),
+                    .child(gn_input_regular_p(&self.branch_input, p)),
             )
             .child(
                 Checkbox::new("commit-new-branch-checkout")
@@ -1326,7 +1326,7 @@ impl Render for RenameHistoryBranchModalView {
                     .flex_col()
                     .gap_1()
                     .child(div().text_color(p.text).child("新分支名称"))
-                    .child(Input::new(&self.name_input).h(px(CONTROL_H_REGULAR))),
+                    .child(gn_input_regular_p(&self.name_input, p)),
             )
             .when_some(self.error.clone(), |el, err| {
                 el.child(div().text_color(p.red).child(err))
@@ -1652,9 +1652,9 @@ impl GitNestApp {
                         .gap_2p5()
                         .text_xs()
                         .child("标签名称")
-                        .child(Input::new(&ni).h(px(CONTROL_H_REGULAR)))
+                        .child(gn_input_regular(&ni, cx))
                         .child("附注说明（可选）")
-                        .child(Input::new(&mi).h(px(CONTROL_H_REGULAR)))
+                        .child(gn_input_regular(&mi, cx))
                         .child(
                             Checkbox::new("tag-push-origin")
                                 .checked(pf.get())

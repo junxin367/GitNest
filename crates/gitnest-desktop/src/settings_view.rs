@@ -1,3 +1,4 @@
+use crate::ui_primitives::gn_input_small_p;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,7 +26,7 @@ use gpui_kit::component::{
     Sizable as _, StyledExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{InputEvent, InputState, Textarea, TextareaState},
     scroll::ScrollableElement as _,
     switch::Switch,
 };
@@ -1386,7 +1387,7 @@ impl GitNestApp {
                                 .flex_col()
                                 .gap_1()
                                 .child(div().text_xs().text_color(p.muted).child("API URL"))
-                                .child(Input::new(&self.settings_ai_url_input).small()),
+                                .child(gn_input_small_p(&self.settings_ai_url_input, p)),
                         )
                         .child(
                             div()
@@ -1398,7 +1399,7 @@ impl GitNestApp {
                                 .flex_col()
                                 .gap_1()
                                 .child(div().text_xs().text_color(p.muted).child("模型"))
-                                .child(Input::new(&self.settings_ai_model_input).small()),
+                                .child(gn_input_small_p(&self.settings_ai_model_input, p)),
                         ),
                 )
                 .child(
@@ -1443,8 +1444,7 @@ impl GitNestApp {
                                                 })
                                                 .into_any_element()
                                         } else {
-                                            Input::new(&self.settings_ai_key_input)
-                                                .small()
+                                            gn_input_small_p(&self.settings_ai_key_input, p)
                                                 .into_any_element()
                                         }),
                                 )

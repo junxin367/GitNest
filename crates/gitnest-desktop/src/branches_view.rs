@@ -11,6 +11,7 @@ use crate::ui_primitives::{
     flat_bordered_button, flat_icon_button, primary_button_variant, push_app_toast,
     style_rect_button,
 };
+use crate::ui_primitives::{gn_input_regular_p, gn_input_small_p};
 use chrono::{DateTime, Local};
 use gitnest_core::{BranchInfo, GitNestCommand, RepositoryStatusSnapshot, RepositoryTarget};
 use gitnest_runtime::{
@@ -23,7 +24,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     dialog::DialogFooter,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     popover::PopoverState,
     scroll::ScrollableElement as _,
     tooltip::Tooltip,
@@ -476,9 +477,13 @@ impl GitNestApp {
                             .items_center()
                             .gap_2()
                             .min_w_0()
-                            .child(div().flex_1().min_w_0().font_family("Cascadia Code").child(
-                                Input::new(&self.br_ui.create_name_input).h(px(CONTROL_H_COMPACT)),
-                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family("Cascadia Code")
+                                    .child(gn_input_small_p(&self.br_ui.create_name_input, p)),
+                            )
                             .child(
                                 style_rect_button(
                                     Button::new("br-submit-create-btn")
@@ -713,7 +718,7 @@ impl GitNestApp {
                     div()
                         .w(px(116.))
                         .font_family("Cascadia Code")
-                        .child(Input::new(&self.br_ui.rename_input).h(px(CONTROL_H_COMPACT))),
+                        .child(gn_input_small_p(&self.br_ui.rename_input, p)),
                 )
                 .child(
                     flat_bordered_button(
@@ -1764,11 +1769,7 @@ impl Render for RepoCreationDialogPanel {
                                 .text_color(p.text_soft)
                                 .child("仓库 URL"),
                         )
-                        .child(
-                            Input::new(&self.url_input)
-                                .h(px(CONTROL_H_REGULAR))
-                                .disabled(running),
-                        )
+                        .child(gn_input_regular_p(&self.url_input, p).disabled(running))
                         .child(
                             div().text_xs().text_color(p.muted).child(
                                 "认证使用系统 Git 凭据助手或 SSH 配置。请勿将令牌放入 URL。",
@@ -1789,11 +1790,7 @@ impl Render for RepoCreationDialogPanel {
                                 .text_color(p.text_soft)
                                 .child("初始分支"),
                         )
-                        .child(
-                            Input::new(&self.branch_input)
-                                .h(px(CONTROL_H_REGULAR))
-                                .disabled(running),
-                        ),
+                        .child(gn_input_regular_p(&self.branch_input, p).disabled(running)),
                 )
             })
             .child(
@@ -1815,9 +1812,7 @@ impl Render for RepoCreationDialogPanel {
                             .gap_2()
                             .child(
                                 div().flex_1().child(
-                                    Input::new(&self.dest_input)
-                                        .h(px(CONTROL_H_REGULAR))
-                                        .disabled(running),
+                                    gn_input_regular_p(&self.dest_input, p).disabled(running),
                                 ),
                             )
                             .child(

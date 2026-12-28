@@ -9,6 +9,7 @@ use crate::icons::{
 };
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::GnButtonCursorExt as _;
+use crate::ui_primitives::gn_input_small_p;
 use crate::ui_primitives::{
     CONTROL_H_COMPACT, flat_bordered_button, flat_icon_button, win_display_path,
 };
@@ -17,7 +18,6 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
     IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
-    input::Input,
     scroll::ScrollableElement as _,
     tooltip::Tooltip,
 };
@@ -898,9 +898,11 @@ impl GitNestApp {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .child(div().flex_1().child(
-                                Input::new(&self.inspector_ws_name_input).h(px(CONTROL_H_COMPACT)),
-                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(gn_input_small_p(&self.inspector_ws_name_input, p)),
+                            )
                             .child(
                                 Button::new("insp-ws-rename-save")
                                     .h(px(CONTROL_H_COMPACT))

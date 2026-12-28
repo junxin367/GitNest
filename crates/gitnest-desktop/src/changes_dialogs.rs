@@ -2,6 +2,7 @@ use crate::app::GitNestApp;
 use crate::icons::{icon_files, icon_history, icon_operations, icon_undo, icon_warning};
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::GnButtonCursorExt as _;
+use crate::ui_primitives::gn_input_regular_p;
 use crate::ui_primitives::{
     AppToastTone, CONTROL_H_COMPACT, CONTROL_H_REGULAR, configure_busy_dialog,
     configure_container_dialog, danger_strong_button_variant, empty_state_block,
@@ -15,7 +16,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     diff::{Diff, DiffChangeIndicator, DiffFile, DiffMode, DiffState},
-    input::{Input, InputState},
+    input::InputState,
     scroll::ScrollableElement as _,
 };
 
@@ -517,7 +518,7 @@ impl Render for CreateStashModalView {
                     .flex_col()
                     .gap_1()
                     .child(div().text_color(p.text).child("储藏备注（可选）"))
-                    .child(Input::new(&self.msg_input).h(px(CONTROL_H_REGULAR))),
+                    .child(gn_input_regular_p(&self.msg_input, p)),
             )
             .child(
                 Checkbox::new("stash-include-untracked")

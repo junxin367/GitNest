@@ -7,6 +7,7 @@ use crate::icons::{
 use crate::menu_popover::{gitnest_menu_popover, menu_item};
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::GnButtonCursorExt as _;
+use crate::ui_primitives::gn_input_small_p;
 use crate::ui_primitives::{
     AppToastTone, CONTROL_H_COMPACT, CONTROL_H_LARGE, CONTROL_H_REGULAR, RADIUS_LG, RADIUS_MD,
     RADIUS_SM, configure_busy_dialog, danger_soft_button_variant, danger_strong_button_variant,
@@ -27,7 +28,7 @@ use gpui_kit::component::{
     Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     dialog::DialogFooter,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     scroll::ScrollableElement as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -1607,9 +1608,11 @@ impl GitNestApp {
                                                     .min_w_0()
                                                     .font_family("Cascadia Code")
                                                     .child(
-                                                        Input::new(&self.wt_ui.create_path_input)
-                                                            .h(px(CONTROL_H_COMPACT))
-                                                            .disabled(busy),
+                                                        gn_input_small_p(
+                                                            &self.wt_ui.create_path_input,
+                                                            p,
+                                                        )
+                                                        .disabled(busy),
                                                     ),
                                             )
                                             .child(
@@ -1655,9 +1658,11 @@ impl GitNestApp {
                                                     .test_support()
                                                     .font_family("Cascadia Code")
                                                     .child(
-                                                        Input::new(&self.wt_ui.create_branch_input)
-                                                            .h(px(CONTROL_H_COMPACT))
-                                                            .disabled(busy),
+                                                        gn_input_small_p(
+                                                            &self.wt_ui.create_branch_input,
+                                                            p,
+                                                        )
+                                                        .disabled(busy),
                                                     ),
                                             ),
                                     )
@@ -1680,10 +1685,10 @@ impl GitNestApp {
                                                     .test_support()
                                                     .font_family("Cascadia Code")
                                                     .child(
-                                                        Input::new(
+                                                        gn_input_small_p(
                                                             &self.wt_ui.create_start_point_input,
+                                                            p,
                                                         )
-                                                        .h(px(CONTROL_H_COMPACT))
                                                         .disabled(busy),
                                                     ),
                                             ),
@@ -2285,13 +2290,9 @@ impl GitNestApp {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(filter_input)
-                                    .h(px(CONTROL_H_COMPACT))
-                                    .prefix(icon_search().xsmall()),
-                            ),
-                        )
+                        .child(div().flex_1().min_w_0().child(
+                            gn_input_small_p(filter_input, p).prefix(icon_search().xsmall()),
+                        ))
                         .when(has_query, |wrap| {
                             wrap.child(
                                 div()

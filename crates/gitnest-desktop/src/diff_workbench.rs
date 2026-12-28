@@ -9,9 +9,9 @@ use crate::menu_popover::{
     render_external_tool_badge,
 };
 use crate::theme::GitNestPalette;
-use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
-    CONTROL_H_COMPACT, empty_state_block, flat_bordered_button, flat_icon_button, style_rect_button,
+    CONTROL_H_COMPACT, GnButtonCursorExt as _, empty_state_block, flat_bordered_button,
+    flat_icon_button, gn_input_small, style_rect_button,
 };
 use gitnest_core::{
     ChangedPath, CommitFileStat, DiffDisplayPreference, DiffFileView, DiffMediaPreview,
@@ -28,7 +28,7 @@ use gpui_kit::component::{
     diff::{
         Diff, DiffChangeIndicator, DiffFile, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
     },
-    input::{Input, Textarea},
+    input::Textarea,
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     notification::NotificationType,
     resizable::{h_resizable, resizable_panel},
@@ -535,17 +535,22 @@ impl GitNestApp {
         let repo_id_collapse = target.repository_id.clone();
         let entity = cx.entity().clone();
 
+        // 1:1 对齐旧版 `DiffFileNavigator.tsx:847-878` + `diff-workspace.css:16, 36-75`：48px 单行水平头部
         div()
+            .h(px(48.))
+            .flex_shrink_0()
             .flex()
-            .flex_col()
-            .gap_1p5()
-            .px_3()
-            .py_2()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .pl_3()
+            .pr_2()
             .border_b_1()
-            .border_color(p.border_soft)
+            .border_color(p.border)
             .bg(p.surface)
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_xs()
                     .font_semibold()
                     .text_color(p.text)
@@ -553,15 +558,17 @@ impl GitNestApp {
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .w_full()
+                    .gap_1()
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&self.changes_file_filter_input)
-                                .small()
-                                .prefix(Icon::new(IconName::Search).xsmall())
+                            gn_input_small(&self.changes_file_filter_input, cx)
+                                .border_color(p.border_soft)
+                                .text_xs()
+                                .prefix(Icon::new(IconName::Search).with_size(px(14.)))
                                 .cleanable(true),
                         ),
                     )
@@ -579,7 +586,7 @@ impl GitNestApp {
                                 false,
                                 cx,
                             )
-                            .icon(icon_more().small())
+                            .icon(icon_more().with_size(px(14.)))
                             .tooltip("变更文件视图"),
                         )
                         .content(move |_, _, cx| {
@@ -1797,10 +1804,11 @@ impl GitNestApp {
                             .child("文件"),
                     )
                     .child(
-                        div().flex_1().child(
-                            Input::new(&self.stash_file_filter_input)
-                                .small()
-                                .prefix(Icon::new(IconName::Search).xsmall())
+                        div().flex_1().min_w_0().child(
+                            gn_input_small(&self.stash_file_filter_input, cx)
+                                .border_color(p.border_soft)
+                                .text_xs()
+                                .prefix(Icon::new(IconName::Search).with_size(px(14.)))
                                 .cleanable(true),
                         ),
                     ),

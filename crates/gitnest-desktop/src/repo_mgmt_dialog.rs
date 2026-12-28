@@ -7,6 +7,7 @@ use crate::ui_primitives::{
     danger_strong_button_variant, empty_state_block, flat_bordered_button, no_results_state_block,
     primary_button_variant, style_rect_button, win_display_path,
 };
+use crate::ui_primitives::{gn_input_regular_p, gn_input_small_p};
 use gitnest_core::{BranchInfo, FileHistoryEntry, GitNestCommand, ManagedTag, RepositoryTarget};
 use gitnest_git::{InspectedManagementState, InspectedRemote};
 use gitnest_runtime::{RepoManagementAction, RepoManagementPreflight, WorkspaceRuntime};
@@ -16,7 +17,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     dialog::DialogFooter,
     diff::{Diff, DiffChangeIndicator, DiffFile, DiffState},
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     resizable::{h_resizable, resizable_panel},
     scroll::ScrollableElement as _,
     tag::Tag,
@@ -54,8 +55,7 @@ impl Render for BranchSwitchPanel {
             .flex_col()
             .gap_2()
             .child(
-                Input::new(&self.search)
-                    .h(px(CONTROL_H_REGULAR))
+                gn_input_regular_p(&self.search, p)
                     .cleanable(true)
                     .prefix(IconName::Search),
             )
@@ -997,11 +997,7 @@ fn labeled_dialog_input(
                 .text_color(p.text_soft)
                 .child(label),
         )
-        .child(
-            Input::new(input)
-                .h(px(CONTROL_H_COMPACT))
-                .disabled(disabled),
-        )
+        .child(gn_input_small_p(input, p).disabled(disabled))
 }
 
 impl Render for RepoManagementPanel {

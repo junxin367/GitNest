@@ -1,4 +1,5 @@
 use crate::ui_primitives::GnButtonCursorExt as _;
+use crate::ui_primitives::gn_input_regular_p;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,9 +19,9 @@ use crate::menu_popover::{
 };
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::{
-    AppToastTone, CONTROL_H_COMPACT, CONTROL_H_REGULAR, RADIUS_MD, configure_container_dialog,
+    AppToastTone, CONTROL_H_COMPACT, RADIUS_MD, configure_container_dialog,
     danger_strong_button_variant, flat_bordered_button, flat_ghost_variant, flat_icon_button,
-    primary_button_variant, push_app_toast, style_rect_button, viewport_width_px,
+    gn_input_small, primary_button_variant, push_app_toast, style_rect_button, viewport_width_px,
 };
 use gitnest_core::{
     RepositoryGroup, RepositoryStatusSnapshot, RepositoryTarget, Workspace, WorkspaceFacetFilter,
@@ -28,10 +29,10 @@ use gitnest_core::{
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    FocusableExt as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     dialog::DialogFooter,
-    input::{Input, InputState},
+    input::InputState,
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
     tooltip::Tooltip,
@@ -413,7 +414,7 @@ impl GitNestApp {
         let sidebar_w = if viewport_width_px(window) <= 1240.0 {
             244.0
         } else {
-            268.0
+            286.0
         };
         div()
             .id("workspace-sidebar-panel")
@@ -450,7 +451,7 @@ impl GitNestApp {
                     cx.notify();
                 }),
             )
-            .child(self.render_sidebar_workspace_switcher(p, cx))
+            .child(self.render_sidebar_workspace_switcher(sidebar_w, p, cx))
             .child(self.render_sidebar_search_and_filter(p, cx))
             .child(self.render_sidebar_repository_tree(p, cx))
             .child(self.render_sidebar_footer_bar(p, cx))
@@ -480,6 +481,7 @@ impl GitNestApp {
 
     fn render_sidebar_workspace_switcher(
         &self,
+        sidebar_w: f32,
         p: GitNestPalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -495,6 +497,7 @@ impl GitNestApp {
         let entity = cx.entity().clone();
 
         let trigger = Button::new("sidebar-ws-switcher")
+            .focus_ring(false)
             .cursor_pointer()
             .custom(flat_ghost_variant(cx, p.text))
             .min_h(px(58.))
@@ -573,7 +576,7 @@ impl GitNestApp {
                     ),
             );
 
-        gitnest_menu_popover("sidebar-ws-popover", 244.0, Anchor::TopLeft, p)
+        gitnest_menu_popover("sidebar-ws-popover", sidebar_w, Anchor::TopLeft, p)
             .trigger(trigger)
             .content(move |_, _, cx| {
                 let pop = cx.entity().downgrade();
@@ -694,21 +697,27 @@ impl GitNestApp {
         let all_groups_have_expanded = visible_groups.iter().any(|vg| !vg.group.collapsed);
         let entity = cx.entity().clone();
 
-        let filter_trigger = flat_icon_button(
-            "sidebar-filter-more-btn",
-            CONTROL_H_COMPACT,
-            show_changed_only,
-            cx,
-        )
-        .bg(p.surface)
-        .border_1()
-        .border_color(if show_changed_only {
-            p.accent
-        } else {
-            p.border_soft
-        })
-        .icon(icon_more())
-        .tooltip("仓库筛选菜单");
+        // 1:1 对齐旧版 `shell.css:688-714` `.sidebar-repository-menu-trigger`：静止态恒为 `--surface` + `1px --border-soft`，不随 `show_changed_only` 常亮边框
+        let filter_trigger = Button::new("sidebar-filter-more-btn")
+            .w(px(CONTROL_H_COMPACT))
+            .h(px(CONTROL_H_COMPACT))
+            .p(px(0.))
+            .rounded(px(RADIUS_MD))
+            .focus_ring(false)
+            .cursor_pointer()
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border_soft)
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .color(p.surface)
+                    .foreground(p.muted)
+                    .hover_foreground(p.text)
+                    .hover(p.surface_hover)
+                    .active(p.surface_3),
+            )
+            .icon(icon_more().with_size(px(15.)))
+            .tooltip("仓库筛选菜单");
 
         div()
             .px_3()
@@ -723,10 +732,11 @@ impl GitNestApp {
                     .flex_1()
                     .min_w_0()
                     .child(
-                        Input::new(&self.sidebar_search_input)
-                            .h(px(CONTROL_H_COMPACT))
+                        gn_input_small(&self.sidebar_search_input, cx)
+                            .bg(p.surface)
+                            .border_color(p.border_soft)
                             .cleanable(true)
-                            .prefix(Icon::new(IconName::Search).small()),
+                            .prefix(Icon::new(IconName::Search).with_size(px(14.))),
                     ),
             )
             .child(
@@ -1814,7 +1824,7 @@ impl GitNestApp {
                                 .text_color(p.text_soft)
                                 .child("分组名称"),
                         )
-                        .child(Input::new(&inp).h(px(CONTROL_H_REGULAR))),
+                        .child(gn_input_regular_p(&inp, p)),
                 )
                 .footer(
                     DialogFooter::new()
@@ -1900,7 +1910,7 @@ impl GitNestApp {
                                         .text_color(p.text_soft)
                                         .child("Workspace 名称"),
                                 )
-                                .child(Input::new(&inp).h(px(CONTROL_H_REGULAR)))
+                                .child(gn_input_regular_p(&inp, p))
                                 .child(
                                     div()
                                         .text_color(p.muted)
@@ -2009,7 +2019,7 @@ impl GitNestApp {
                                 .text_color(p.text_soft)
                                 .child("TAPD 关键字"),
                         )
-                        .child(Input::new(&inp).h(px(CONTROL_H_REGULAR)))
+                        .child(gn_input_regular_p(&inp, p))
                         .child(div().text_color(p.muted).child(help_copy)),
                 )
                 .footer(

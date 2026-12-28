@@ -7,12 +7,13 @@ use crate::icons::{
 };
 use crate::theme::{GitNestPalette, resolve_effective_is_light};
 use crate::ui_primitives::{
-    CONTROL_H_COMPACT, CONTROL_H_REGULAR, RADIUS_MD, RADIUS_SM, viewport_width_px,
+    CONTROL_H_COMPACT, CONTROL_H_REGULAR, RADIUS_MD, RADIUS_SM, toggle_window_maximize,
+    viewport_width_px,
 };
 use gitnest_core::MonitorMode;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    Disableable as _, Icon, Sizable as _, StyledExt as _,
+    Disableable as _, FocusableExt as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenuItem},
     tooltip::Tooltip,
@@ -554,6 +555,7 @@ fn render_titlebar_menus(
                 .px_2()
                 .rounded(px(RADIUS_SM))
                 .text_sm()
+                .focus_ring(false)
                 .cursor_pointer()
                 .custom(menu_btn_variant())
                 .label("文件")
@@ -576,6 +578,7 @@ fn render_titlebar_menus(
                 .px_2()
                 .rounded(px(RADIUS_SM))
                 .text_sm()
+                .focus_ring(false)
                 .cursor_pointer()
                 .custom(menu_btn_variant())
                 .label("帮助")
@@ -743,7 +746,7 @@ fn render_titlebar_window_controls(
                     window.prevent_default();
                     cx.stop_propagation();
                 })
-                .on_click(|_, window, _| window.zoom_window())
+                .on_click(|_, window, _| toggle_window_maximize(window))
                 .child(
                     if is_maximized {
                         icon_restore()
@@ -807,6 +810,7 @@ fn rail_icon_slot(
         .h(px(CONTROL_H_REGULAR))
         .p(px(0.))
         .rounded(px(RADIUS_MD))
+        .focus_ring(false)
         .custom(
             ButtonCustomVariant::new(cx)
                 .color(bg)

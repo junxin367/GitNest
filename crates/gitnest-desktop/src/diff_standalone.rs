@@ -9,10 +9,10 @@ use crate::icons::{
 };
 use crate::menu_popover::{MENU_SURFACE_WIDTH_PX, render_external_tool_badge};
 use crate::theme::GitNestPalette;
-use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
-    CONTROL_H_COMPACT, CONTROL_H_REGULAR, RADIUS_MD, empty_state_block, flat_bordered_button,
-    flat_icon_button, style_rect_button,
+    CONTROL_H_COMPACT, CONTROL_H_REGULAR, GnButtonCursorExt as _, RADIUS_MD, empty_state_block,
+    flat_bordered_button, flat_icon_button, gn_input_small, style_rect_button,
+    toggle_window_maximize,
 };
 use gitnest_core::{
     ChangedPath, DiffDisplayPreference, DiffFileView, DiffMediaPreview, GitIgnoreScope,
@@ -669,7 +669,7 @@ impl StandaloneDiffWindow {
                                         win.prevent_default();
                                         cx.stop_propagation();
                                     })
-                                    .on_click(|_, win, _| win.zoom_window())
+                                    .on_click(|_, win, _| toggle_window_maximize(win))
                                     .child(
                                         if is_max {
                                             icon_restore()
@@ -753,20 +753,30 @@ impl StandaloneDiffWindow {
             .border_color(p.border_soft)
             .child(
                 div()
-                    .h(px(42.))
-                    .px_2p5()
-                    .gap_1p5()
+                    .h(px(48.))
+                    .pl_3()
+                    .pr_2()
+                    .gap_2()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .border_b_1()
-                    .border_color(p.border_soft)
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(p.text)
+                            .child("变更文件"),
+                    )
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&self.file_filter_input)
-                                .h(px(CONTROL_H_COMPACT))
+                            gn_input_small(&self.file_filter_input, cx)
+                                .border_color(p.border_soft)
+                                .text_xs()
                                 .cleanable(true)
-                                .prefix(IconName::Search),
+                                .prefix(Icon::new(IconName::Search).with_size(px(14.))),
                         ),
                     )
                     .child(

@@ -5,9 +5,10 @@ use crate::theme::GitNestPalette;
 use gitnest_core::WorkspaceTabPreference;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    Icon, StyledExt as _, WindowExt as _,
+    FocusableExt as _, Icon, StyledExt as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     dialog::{Dialog, DialogEntrance},
+    input::{Input, InputState},
     notification::{Notification, NotificationType},
     skeleton::Skeleton,
 };
@@ -73,6 +74,56 @@ pub fn rect_button_min_w(height: f32) -> f32 {
 
 pub fn viewport_width_px(window: &Window) -> f32 {
     f32::from(window.viewport_size().width)
+}
+
+/// 修复 `gpui_platform_windows-0.3.0` 中 `window.zoom_window()` 仅单向调用 `SW_MAXIMIZE` 无法还原的问题：
+/// 通过 Win32 `IsZoomed(hwnd)` 动态在 `SW_RESTORE` 与 `SW_MAXIMIZE` 间双向切换（同时支持主窗口与独立 Diff 窗口）。
+pub fn toggle_window_maximize(window: &mut Window) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+            IsZoomed, SW_MAXIMIZE, SW_RESTORE, ShowWindowAsync, WindowFromPoint,
+        };
+
+        let cur_pid = GetCurrentProcessId();
+        let mut target_hwnd = std::ptr::null_mut();
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) != 0 {
+            let hit = WindowFromPoint(pt);
+            if !hit.is_null() {
+                let root = GetAncestor(hit, GA_ROOT);
+                let cand = if !root.is_null() { root } else { hit };
+                let mut pid = 0;
+                GetWindowThreadProcessId(cand, &mut pid);
+                if pid == cur_pid {
+                    target_hwnd = cand;
+                }
+            }
+        }
+        if target_hwnd.is_null() {
+            let fg = GetForegroundWindow();
+            if !fg.is_null() {
+                let mut pid = 0;
+                GetWindowThreadProcessId(fg, &mut pid);
+                if pid == cur_pid {
+                    target_hwnd = fg;
+                }
+            }
+        }
+        if !target_hwnd.is_null() {
+            let cmd = if IsZoomed(target_hwnd) != 0 || window.is_maximized() {
+                SW_RESTORE
+            } else {
+                SW_MAXIMIZE
+            };
+            ShowWindowAsync(target_hwnd, cmd);
+            return;
+        }
+    }
+    window.zoom_window();
 }
 
 /// 旧版 `primitives.css:110-116`：Ghost / Toolbar 按钮悬停向 `--color-interactive-mix` 混合 12% 背景，不改文字色
@@ -152,6 +203,52 @@ impl GnButtonCursorExt for Button {
     }
 }
 
+/// 1:1 对齐旧版 `primitives.css:661-686` `<Input size="small">`：
+/// 高度 `32px`（而非 `gpui-component` `.small()` 的 `24px`）、圆角 `8px`、底色 `--surface-2`、`1px` `--border`、聚焦仅单层 `--color-focus`。
+pub fn gn_input_small_p(state: &Entity<InputState>, p: GitNestPalette) -> Input {
+    Input::new(state)
+        .h(px(CONTROL_H_COMPACT))
+        .px(px(8.))
+        .py(px(0.))
+        .rounded(px(RADIUS_MD))
+        .bg(p.surface_2)
+        .border_1()
+        .border_color(p.border)
+}
+
+pub fn gn_input_small(state: &Entity<InputState>, cx: &App) -> Input {
+    gn_input_small_p(state, GitNestPalette::from_cx(cx))
+}
+
+/// 1:1 对齐旧版 `primitives.css:661-680` `<Input>` 默认 `regular` 档位：高度 `35px`、内边距 `12px`、圆角 `8px`、底色 `--surface-2`。
+pub fn gn_input_regular_p(state: &Entity<InputState>, p: GitNestPalette) -> Input {
+    Input::new(state)
+        .h(px(CONTROL_H_REGULAR))
+        .px(px(12.))
+        .py(px(0.))
+        .rounded(px(RADIUS_MD))
+        .bg(p.surface_2)
+        .border_1()
+        .border_color(p.border)
+}
+
+pub fn gn_input_regular(state: &Entity<InputState>, cx: &App) -> Input {
+    gn_input_regular_p(state, GitNestPalette::from_cx(cx))
+}
+
+/// 1:1 对齐旧版 `primitives.css:688-693` `<Input size="large">` 档位：高度 `40px`、内边距 `16px`、圆角 `8px`、底色 `--surface-2`。
+pub fn gn_input_large(state: &Entity<InputState>, cx: &App) -> Input {
+    let p = GitNestPalette::from_cx(cx);
+    Input::new(state)
+        .h(px(CONTROL_H_LARGE))
+        .px(px(16.))
+        .py(px(0.))
+        .rounded(px(RADIUS_MD))
+        .bg(p.surface_2)
+        .border_1()
+        .border_color(p.border)
+}
+
 pub fn style_rect_button(btn: Button, height: f32, compact: bool, viewport_w: f32) -> Button {
     let h_pad = if compact {
         CONTROL_PX_COMPACT
@@ -162,6 +259,7 @@ pub fn style_rect_button(btn: Button, height: f32, compact: bool, viewport_w: f3
         .px(px(h_pad))
         .gap(px(BUTTON_ICON_GAP))
         .rounded(px(RADIUS_MD))
+        .focus_ring(false)
         .cursor_pointer()
 }
 
@@ -207,6 +305,7 @@ pub fn flat_icon_button(id: impl Into<ElementId>, size_px: f32, active: bool, cx
         .h(px(hit))
         .p(px(0.))
         .rounded(px(RADIUS_MD))
+        .focus_ring(false)
         .cursor_pointer()
         .custom(
             ButtonCustomVariant::new(cx)

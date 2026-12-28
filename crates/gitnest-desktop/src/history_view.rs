@@ -5,6 +5,7 @@ use crate::icons::{
     icon_history, icon_layers, icon_tag, icon_undo, icon_warning,
 };
 use crate::theme::{GitNestPalette, dag_lane_color, stash_node_color};
+use crate::ui_primitives::gn_input_small_p;
 use crate::ui_primitives::{
     AppToastTone, CONTROL_H_COMPACT, GnButtonCursorExt as _, empty_state_block,
     flat_bordered_button, push_app_toast, skeleton_list_rows, style_rect_button,
@@ -20,7 +21,6 @@ use gpui_kit::component::{
     Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     diff::DiffFile,
-    input::Input,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
 };
@@ -1039,39 +1039,30 @@ impl GitNestApp {
                     .gap_1p5()
                     .child(
                         div().w(px(210.)).child(
-                            Input::new(&self.history_keyword_input)
-                                .h(px(CONTROL_H_COMPACT))
+                            gn_input_small_p(&self.history_keyword_input, p)
                                 .cleanable(true)
                                 .prefix(IconName::Search),
                         ),
                     )
                     .child(
-                        div().w(px(118.)).child(
-                            Input::new(&self.history_author_input)
-                                .h(px(CONTROL_H_COMPACT))
-                                .cleanable(true),
-                        ),
+                        div()
+                            .w(px(118.))
+                            .child(gn_input_small_p(&self.history_author_input, p).cleanable(true)),
                     )
                     .child(
-                        div().w(px(136.)).child(
-                            Input::new(&self.history_since_input)
-                                .h(px(CONTROL_H_COMPACT))
-                                .cleanable(true),
-                        ),
+                        div()
+                            .w(px(136.))
+                            .child(gn_input_small_p(&self.history_since_input, p).cleanable(true)),
                     )
                     .child(
-                        div().w(px(136.)).child(
-                            Input::new(&self.history_until_input)
-                                .h(px(CONTROL_H_COMPACT))
-                                .cleanable(true),
-                        ),
+                        div()
+                            .w(px(136.))
+                            .child(gn_input_small_p(&self.history_until_input, p).cleanable(true)),
                     )
                     .child(
-                        div().w(px(132.)).child(
-                            Input::new(&self.history_path_input)
-                                .h(px(CONTROL_H_COMPACT))
-                                .cleanable(true),
-                        ),
+                        div()
+                            .w(px(132.))
+                            .child(gn_input_small_p(&self.history_path_input, p).cleanable(true)),
                     )
                     .child(
                         style_rect_button(
@@ -1172,8 +1163,7 @@ impl GitNestApp {
                     .flex_col()
                     .gap_1p5()
                     .child(
-                        Input::new(&self.history_ref_search_input)
-                            .h(px(CONTROL_H_COMPACT))
+                        gn_input_small_p(&self.history_ref_search_input, p)
                             .cleanable(true)
                             .prefix(IconName::Search),
                     )

@@ -1,4 +1,5 @@
 use crate::ui_primitives::GnButtonCursorExt as _;
+use crate::ui_primitives::gn_input_small_p;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
     Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     scroll::ScrollableElement as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -1415,8 +1416,7 @@ impl GitNestApp {
                                         .test_support()
                                         .w(px(220.))
                                         .child(
-                                            Input::new(&self.ws_ui.activity_filter_input)
-                                                .h(px(CONTROL_H_COMPACT))
+                                            gn_input_small_p(&self.ws_ui.activity_filter_input, p)
                                                 .cleanable(true)
                                                 .prefix(Icon::new(IconName::Search).xsmall()),
                                         ),
