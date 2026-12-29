@@ -1,10 +1,14 @@
 use crate::app::{ActiveMainSurface, GitNestApp, RepoWorkbenchTab};
+use crate::app_icons::{OpenInEntry, build_open_in_entries};
 use crate::icons::{
-    icon_activity, icon_branch, icon_check, icon_chevron, icon_close, icon_commit, icon_external,
-    icon_filter, icon_folder, icon_plus, icon_refresh, icon_repository, icon_search, icon_trash,
-    icon_warning, icon_worktree,
+    icon_activity, icon_branch, icon_check, icon_chevron, icon_close, icon_commit, icon_copy,
+    icon_external, icon_filter, icon_folder, icon_plus, icon_refresh, icon_repository, icon_search,
+    icon_trash, icon_warning, icon_worktree,
 };
-use crate::menu_popover::{gitnest_menu_popover, menu_item};
+use crate::menu_popover::{
+    GnContextMenuExt as _, GnMenu as PopupMenu, GnMenuItem as PopupMenuItem, MENU_SURFACE_WIDTH_PX,
+    attach_open_in_app_dir_submenu, gitnest_menu_popover, menu_item,
+};
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::gn_input_small_p;
@@ -12,7 +16,7 @@ use crate::ui_primitives::{
     AppToastTone, CONTROL_H_COMPACT, CONTROL_H_LARGE, CONTROL_H_REGULAR, DIALOG_W_COMPLEX,
     RADIUS_LG, RADIUS_MD, RADIUS_SM, configure_busy_dialog, danger_soft_button_variant,
     danger_strong_button_variant, dialog_body_max_h, empty_state_block, flat_bordered_button,
-    metric_card, primary_button_variant, push_app_toast, style_rect_button,
+    metric_card, primary_button_variant, push_app_toast, style_rect_button, win_display_path,
 };
 use chrono::{DateTime, Local};
 use gitnest_core::{
@@ -2708,7 +2712,16 @@ impl GitNestApp {
 
         let wt_path = wt.path.clone();
         let wt_path_open = wt.path.clone();
+        let wt_path_menu = wt.path.clone();
         let wt_target = RepositoryTarget::new(&wt.repository_id, &wt.id);
+        let wt_target_menu = wt_target.clone();
+        let branch_or_head = wt
+            .branch
+            .clone()
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| wt.head.clone());
+        let open_in_tools = build_open_in_entries(&self.discovered_tools);
+        let app_ent = cx.entity();
         let repo_tag_name = repository_name.to_string();
         let card_id = if is_cross_repo {
             SharedString::from(format!("ws-wt-card-{ix}"))
@@ -2742,6 +2755,19 @@ impl GitNestApp {
                             this.open_worktree_card_directory(wt_path_open.clone(), win, cx);
                         }
                     }))
+            })
+            .context_menu(move |menu, window, cx| {
+                build_worktree_card_context_menu(
+                    menu,
+                    app_ent.clone(),
+                    wt_target_menu.clone(),
+                    wt_path_menu.clone(),
+                    branch_or_head.clone(),
+                    interactive,
+                    open_in_tools.clone(),
+                    window,
+                    cx,
+                )
             })
             .child(
                 div()
@@ -2877,6 +2903,74 @@ impl GitNestApp {
                     }),
             )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_worktree_card_context_menu(
+    mut menu: PopupMenu,
+    app_ent: Entity<GitNestApp>,
+    wt_target: RepositoryTarget,
+    wt_path: String,
+    branch_or_head: String,
+    interactive: bool,
+    open_in_tools: Vec<OpenInEntry>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    menu = menu
+        .min_w(px(MENU_SURFACE_WIDTH_PX))
+        .max_w(px(MENU_SURFACE_WIDTH_PX));
+    if interactive {
+        let e_act = app_ent.clone();
+        let t_act = wt_target;
+        menu = menu.item(
+            PopupMenuItem::new("切换到此 Worktree")
+                .icon(icon_worktree().small())
+                .on_click(move |_, window, cx| {
+                    e_act.update(cx, |app, cx| {
+                        app.activate_repository_target(t_act.clone(), window, cx);
+                    });
+                }),
+        );
+        menu = attach_open_in_app_dir_submenu(
+            menu,
+            app_ent,
+            wt_path.clone(),
+            open_in_tools,
+            window,
+            cx,
+        );
+        menu = menu.separator();
+    }
+    let copy_path = win_display_path(&wt_path);
+    menu.item(
+        PopupMenuItem::new("复制 Worktree 路径")
+            .icon(icon_copy().small())
+            .on_click(move |_, win, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                push_app_toast(
+                    win,
+                    cx,
+                    "Worktree 路径已复制",
+                    copy_path.clone(),
+                    AppToastTone::Success,
+                );
+            }),
+    )
+    .item(
+        PopupMenuItem::new("复制分支或 HEAD")
+            .icon(icon_branch().small())
+            .on_click(move |_, win, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(branch_or_head.clone()));
+                push_app_toast(
+                    win,
+                    cx,
+                    "分支或 HEAD 已复制",
+                    branch_or_head.clone(),
+                    AppToastTone::Success,
+                );
+            }),
+    )
 }
 
 #[cfg(test)]

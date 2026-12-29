@@ -3,11 +3,27 @@ use gitnest_core::{
     CommitFileStat, DiffMediaPreview, FileHistoryEntry, GitIgnoreScope, IgnoreTargetFile,
     RepositoryTarget, Result, StashAction,
 };
-use gitnest_git::IgnorePreflightPreview;
+use gitnest_git::{ConflictWholeFileSide, IgnorePreflightPreview};
 
 use std::sync::Arc;
 
 impl WorkspaceRuntime {
+    pub async fn resolve_conflict_whole_file(
+        self: &Arc<Self>,
+        target: &RepositoryTarget,
+        relative_path: &str,
+        side: ConflictWholeFileSide,
+    ) -> Result<()> {
+        let path = self.require_worktree_path(&target.worktree_id)?;
+        self.yield_background_fetch(&target.repository_id);
+        let lock = self.repo_mutex(&target.repository_id).lock_owned().await;
+        self.git
+            .resolve_conflict_whole_file(&path, relative_path, side)
+            .await?;
+        drop(lock);
+        self.refresh_single_target(target).await
+    }
+
     pub async fn stage_files(
         self: &Arc<Self>,
         target: &RepositoryTarget,
@@ -211,6 +227,21 @@ impl WorkspaceRuntime {
             .await
     }
 
+    pub async fn search_working_diff_content(
+        &self,
+        target: &RepositoryTarget,
+        has_staged: bool,
+        has_unstaged: bool,
+        untracked_paths: &[String],
+        query: &str,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let path = self.require_worktree_path(&target.worktree_id)?;
+        Ok(self
+            .git
+            .search_working_diff_content(&path, has_staged, has_unstaged, untracked_paths, query)
+            .await)
+    }
+
     pub async fn inspect_media_preview(
         &self,
         target: &RepositoryTarget,
@@ -313,6 +344,16 @@ impl WorkspaceRuntime {
     }
 
     pub async fn generate_ai_commit_draft(&self, target: &RepositoryTarget) -> Result<String> {
+        self.generate_ai_commit_draft_streaming(target, None, |_| {})
+            .await
+    }
+
+    pub async fn generate_ai_commit_draft_streaming(
+        &self,
+        target: &RepositoryTarget,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        on_progress: impl FnMut(&str) + Send,
+    ) -> Result<String> {
         let (ai_cfg, api_key, untracked_paths) = {
             let guard = self.read_state();
             let cfg = guard.settings.ai.clone();
@@ -357,6 +398,8 @@ impl WorkspaceRuntime {
                 }
             }
         }
-        self.ai.generate_draft(&ai_cfg, &api_key, &patch).await
+        self.ai
+            .generate_draft_streaming(&ai_cfg, &api_key, &patch, cancel, on_progress)
+            .await
     }
 }

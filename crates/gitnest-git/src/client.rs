@@ -7,7 +7,19 @@ use gitnest_core::{
     CommitSummary, GitNestError, RepositoryStatusSnapshot, Result, WorkspaceRepository,
     WorkspaceWorktree, deterministic_id, normalize_path_identity,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+const MAX_UNTRACKED_STAT_CACHE_ENTRIES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CachedUntrackedLineStat {
+    pub len: u64,
+    pub mtime_ns: u64,
+    pub lines: Option<u32>,
+    pub is_binary: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredWorktreeSet {
@@ -18,11 +30,15 @@ pub struct DiscoveredWorktreeSet {
 #[derive(Debug, Clone, Default)]
 pub struct GitCliAdapter {
     pub(crate) runner: GitProcessRunner,
+    pub(crate) untracked_stat_cache: Arc<Mutex<HashMap<PathBuf, CachedUntrackedLineStat>>>,
 }
 
 impl GitCliAdapter {
     pub fn new(runner: GitProcessRunner) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            untracked_stat_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     pub fn runner(&self) -> &GitProcessRunner {
@@ -202,24 +218,13 @@ impl GitCliAdapter {
             if item.is_untracked() && untracked_budget > 0 {
                 untracked_budget -= 1;
                 let full = to_verbatim_disk_path(&worktree_path.join(&item.path));
-                if let Ok(meta) = std::fs::symlink_metadata(&full)
-                    && meta.is_file()
-                    && meta.len() <= 1_048_576
-                    && let Ok(bytes) = std::fs::read(&full)
+                if let Some((lines_opt, is_bin)) =
+                    read_or_cached_untracked_line_stat(&self.untracked_stat_cache, &full)
                 {
-                    let probe_len = bytes.len().min(8192);
-                    if bytes[..probe_len].contains(&0) {
+                    if is_bin {
                         item.is_binary = true;
-                    } else {
-                        let nl = bytes.iter().filter(|&&b| b == b'\n').count();
-                        let lines = if bytes.is_empty() {
-                            0
-                        } else if bytes.ends_with(b"\n") {
-                            nl
-                        } else {
-                            nl + 1
-                        };
-                        item.unstaged_additions = Some(lines as u32);
+                    } else if let Some(lines) = lines_opt {
+                        item.unstaged_additions = Some(lines);
                         item.unstaged_deletions = Some(0);
                     }
                 }
@@ -500,4 +505,100 @@ fn compute_changes_revision(worktree_path: &Path, snap: &RepositoryStatusSnapsho
         h.write_file_stamp(&worktree_path.join(&item.path));
     }
     h.finish_hex()
+}
+
+fn read_or_cached_untracked_line_stat(
+    cache: &Mutex<HashMap<PathBuf, CachedUntrackedLineStat>>,
+    verbatim_path: &Path,
+) -> Option<(Option<u32>, bool)> {
+    let meta = std::fs::symlink_metadata(verbatim_path).ok()?;
+    if !meta.is_file() || meta.len() > 1_048_576 {
+        return None;
+    }
+    let len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(verbatim_path)
+        && hit.len == len
+        && hit.mtime_ns == mtime_ns
+    {
+        return Some((hit.lines, hit.is_binary));
+    }
+    let bytes = std::fs::read(verbatim_path).ok()?;
+    let (lines, is_binary) = if crate::encoding::is_probably_binary_bytes(&bytes) {
+        (None, true)
+    } else if crate::encoding::has_utf16_bom(&bytes) {
+        let decoded = crate::encoding::decode_raw_file_bytes_lossless(&bytes);
+        (Some(decoded.lines().count() as u32), false)
+    } else {
+        let nl = bytes.iter().filter(|&&b| b == b'\n').count();
+        let count = if bytes.is_empty() {
+            0
+        } else if bytes.ends_with(b"\n") {
+            nl
+        } else {
+            nl + 1
+        };
+        (Some(count as u32), false)
+    };
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_UNTRACKED_STAT_CACHE_ENTRIES && !guard.contains_key(verbatim_path) {
+            guard.clear();
+        }
+        guard.insert(
+            verbatim_path.to_path_buf(),
+            CachedUntrackedLineStat {
+                len,
+                mtime_ns,
+                lines,
+                is_binary,
+            },
+        );
+    }
+    Some((lines, is_binary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untracked_line_stat_cache_hits_and_invalidates_on_change() {
+        let cache: Mutex<HashMap<PathBuf, CachedUntrackedLineStat>> = Mutex::new(HashMap::new());
+        let dir = std::env::temp_dir().join(format!(
+            "gitnest-untracked-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let file_a = to_verbatim_disk_path(&dir.join("sample.rs"));
+        std::fs::write(&file_a, "fn a() {}\nfn b() {}\n").unwrap();
+
+        let first = read_or_cached_untracked_line_stat(&cache, &file_a);
+        assert_eq!(first, Some((Some(2), false)));
+        assert_eq!(cache.lock().unwrap().len(), 1);
+
+        // Same metadata hits cache cleanly
+        let second = read_or_cached_untracked_line_stat(&cache, &file_a);
+        assert_eq!(second, Some((Some(2), false)));
+
+        // Modifying content changes file length/mtime and invalidates cached count
+        std::fs::write(&file_a, "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+        let updated = read_or_cached_untracked_line_stat(&cache, &file_a);
+        assert_eq!(updated, Some((Some(3), false)));
+
+        // Binary NUL byte detection
+        let bin_file = to_verbatim_disk_path(&dir.join("logo.bin"));
+        std::fs::write(&bin_file, [0x89, b'P', b'N', b'G', 0x00, 0x01]).unwrap();
+        assert_eq!(
+            read_or_cached_untracked_line_stat(&cache, &bin_file),
+            Some((None, true))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -426,11 +426,16 @@ pub struct AiCommitService {
     http: reqwest::Client,
 }
 
+const DEFAULT_AI_DIFF_CHAR_BUDGET: usize = 20_000;
+const MAX_AI_SINGLE_LINE_CHARS: usize = 360;
+
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<ChatMessage<'a>>,
     temperature: f32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stream: bool,
 }
 
 #[derive(Serialize)]
@@ -446,12 +451,193 @@ struct ChatResponse {
 
 #[derive(Deserialize)]
 struct ChatChoice {
-    message: ChatChoiceMessage,
+    #[serde(default)]
+    message: Option<ChatChoiceMessage>,
+    #[serde(default)]
+    delta: Option<ChatDeltaMessage>,
 }
 
 #[derive(Deserialize)]
 struct ChatChoiceMessage {
+    #[serde(default)]
     content: String,
+}
+
+#[derive(Deserialize)]
+struct ChatDeltaMessage {
+    #[serde(default)]
+    content: Option<String>,
+}
+
+pub fn is_low_priority_ai_diff_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    matches!(
+        base,
+        "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "poetry.lock"
+            | "uv.lock"
+            | "go.sum"
+    ) || lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".js.map")
+        || lower.ends_with(".css.map")
+        || lower.ends_with(".snap")
+        || lower.ends_with(".pb.rs")
+        || lower.ends_with(".pb.go")
+        || lower.contains(".generated.")
+}
+
+/// 智能 Diff Token 预算裁剪器：
+/// 1. 顶部始终保留全部变更文件的路径与 `+add / -del` 概览清单；
+/// 2. 自动将锁文件、sourcemap、压缩包与快照产物降级为单行摘要，防止 `Cargo.lock` 等吞占核心源码预算；
+/// 3. 将剩余字符预算按核心源码文件均摊并裁剪超长单行。
+pub fn compress_diff_for_ai_budget(diff_patch: &str, max_chars: usize) -> String {
+    let trimmed = diff_patch.trim();
+    if trimmed.is_empty() || trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+
+    let mut sections: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    for (idx, _) in trimmed.match_indices("\ndiff --git ") {
+        sections.push(&trimmed[start..idx]);
+        start = idx + 1;
+    }
+    sections.push(&trimmed[start..]);
+
+    struct FileBlock<'a> {
+        path: String,
+        adds: usize,
+        dels: usize,
+        low_prio: bool,
+        raw: &'a str,
+    }
+
+    let mut blocks = Vec::with_capacity(sections.len());
+    for sec in sections {
+        let first_line = sec.lines().next().unwrap_or("");
+        let path = first_line
+            .rsplit(" b/")
+            .next()
+            .or_else(|| first_line.strip_prefix("diff --git a/"))
+            .unwrap_or("unknown")
+            .trim()
+            .to_string();
+        let mut adds = 0usize;
+        let mut dels = 0usize;
+        let mut is_bin = false;
+        for line in sec.lines().skip(1) {
+            if line.starts_with("Binary files ") {
+                is_bin = true;
+            } else if line.starts_with('+') && !line.starts_with("+++") {
+                adds += 1;
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                dels += 1;
+            }
+        }
+        let low_prio = is_bin || is_low_priority_ai_diff_file(&path);
+        blocks.push(FileBlock {
+            path,
+            adds,
+            dels,
+            low_prio,
+            raw: sec,
+        });
+    }
+
+    let mut out = String::with_capacity(max_chars.min(32_768));
+    out.push_str(&format!(
+        "Changed files summary ({} files):\n",
+        blocks.len()
+    ));
+    for b in &blocks {
+        let tag = if b.low_prio { " [summary-only]" } else { "" };
+        let line = format!("- {} (+{} -{}){tag}\n", b.path, b.adds, b.dels);
+        if out.chars().count() + line.chars().count() > max_chars / 3 {
+            out.push_str("- ... (remaining file headers omitted)\n");
+            break;
+        }
+        out.push_str(&line);
+    }
+    out.push('\n');
+
+    let used_chars = out.chars().count();
+    let remaining = max_chars.saturating_sub(used_chars);
+    let high_count = blocks.iter().filter(|b| !b.low_prio).count();
+    if high_count == 0 || remaining < 128 {
+        return out;
+    }
+
+    let per_file_cap = (remaining / high_count).clamp(800, 6_500);
+    let mut budget_left = remaining;
+    for b in blocks.into_iter().filter(|b| !b.low_prio) {
+        if budget_left < 120 {
+            break;
+        }
+        let cap = per_file_cap.min(budget_left);
+        let mut chunk = String::new();
+        let mut truncated_file = false;
+        for line in b.raw.lines() {
+            let clean_line: String = if line.chars().count() > MAX_AI_SINGLE_LINE_CHARS {
+                let mut s: String = line.chars().take(MAX_AI_SINGLE_LINE_CHARS).collect();
+                s.push_str(" ...[line truncated]");
+                s
+            } else {
+                line.to_string()
+            };
+            let need = clean_line.chars().count() + 1;
+            if chunk.chars().count() + need > cap {
+                truncated_file = true;
+                break;
+            }
+            chunk.push_str(&clean_line);
+            chunk.push('\n');
+        }
+        if truncated_file {
+            chunk.push_str("... [hunk truncated for token budget]\n");
+        }
+        let added = chunk.chars().count();
+        out.push_str(&chunk);
+        budget_left = budget_left.saturating_sub(added);
+    }
+    out
+}
+
+fn sanitize_ai_commit_draft(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let body = rest
+            .find('\n')
+            .map(|ix| &rest[ix + 1..])
+            .unwrap_or(rest)
+            .trim_end();
+        return body.strip_suffix("```").unwrap_or(body).trim().to_string();
+    }
+    trimmed.trim_matches('`').trim().to_string()
+}
+
+fn parse_sse_line_delta(line: &str) -> Option<String> {
+    let data = line.trim().strip_prefix("data:")?.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return None;
+    }
+    let parsed: ChatResponse = serde_json::from_str(data).ok()?;
+    let choice = parsed.choices.into_iter().next()?;
+    if let Some(delta) = choice.delta
+        && let Some(c) = delta.content
+        && !c.is_empty()
+    {
+        return Some(c);
+    }
+    choice.message.map(|m| m.content).filter(|s| !s.is_empty())
 }
 
 impl Default for AiCommitService {
@@ -463,7 +649,7 @@ impl Default for AiCommitService {
 impl AiCommitService {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(35))
+            .timeout(std::time::Duration::from_secs(45))
             .build()
             .unwrap_or_default();
         Self { http }
@@ -474,6 +660,18 @@ impl AiCommitService {
         config: &AiCommitSettings,
         api_key: &str,
         diff_patch: &str,
+    ) -> Result<String> {
+        self.generate_draft_streaming(config, api_key, diff_patch, None, |_| {})
+            .await
+    }
+
+    pub async fn generate_draft_streaming(
+        &self,
+        config: &AiCommitSettings,
+        api_key: &str,
+        diff_patch: &str,
+        mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        mut on_progress: impl FnMut(&str) + Send,
     ) -> Result<String> {
         if !config.enabled {
             return Err(GitNestError::Workspace(
@@ -491,7 +689,7 @@ impl AiCommitService {
             ));
         }
 
-        let truncated: String = diff_patch.chars().take(18_000).collect();
+        let budgeted = compress_diff_for_ai_budget(diff_patch, DEFAULT_AI_DIFF_CHAR_BUDGET);
         let req_body = ChatRequest {
             model: config.model.trim(),
             messages: vec![
@@ -501,20 +699,33 @@ impl AiCommitService {
                 },
                 ChatMessage {
                     role: "user",
-                    content: &truncated,
+                    content: &budgeted,
                 },
             ],
             temperature: 0.2,
+            stream: true,
         };
 
-        let resp = self
+        let send_fut = self
             .http
             .post(config.api_url.trim())
             .bearer_auth(api_key.trim())
             .json(&req_body)
-            .send()
-            .await
-            .map_err(|e| GitNestError::Io(format!("AI 接口请求失败: {e}")))?;
+            .send();
+
+        let mut resp = if let Some(ref mut rx) = cancel {
+            if *rx.borrow() {
+                return Err(GitNestError::Cancelled);
+            }
+            tokio::select! {
+                r = send_fut => r.map_err(|e| GitNestError::Io(format!("AI 接口请求失败: {e}")))?,
+                _ = rx.changed() => return Err(GitNestError::Cancelled),
+            }
+        } else {
+            send_fut
+                .await
+                .map_err(|e| GitNestError::Io(format!("AI 接口请求失败: {e}")))?
+        };
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -522,24 +733,89 @@ impl AiCommitService {
             return Err(GitNestError::Io(format!("AI 服务返回 {status}: {text}")));
         }
 
-        let parsed: ChatResponse = resp
-            .json()
-            .await
-            .map_err(|e| GitNestError::Io(format!("AI 响应解析失败: {e}")))?;
-        let draft = parsed
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| {
-                c.message
-                    .content
-                    .trim()
-                    .trim_matches('`')
-                    .trim()
-                    .to_string()
-            })
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| GitNestError::Io("AI 服务返回内容为空".into()))?;
+        let is_event_stream = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+        if !is_event_stream {
+            let raw_body = resp
+                .text()
+                .await
+                .map_err(|e| GitNestError::Io(format!("AI 响应读取失败: {e}")))?;
+            if raw_body.contains("\ndata:") || raw_body.trim_start().starts_with("data:") {
+                let mut acc = String::new();
+                for line in raw_body.lines() {
+                    if let Some(delta) = parse_sse_line_delta(line) {
+                        acc.push_str(&delta);
+                    }
+                }
+                let draft = sanitize_ai_commit_draft(&acc);
+                if !draft.is_empty() {
+                    on_progress(&draft);
+                    return Ok(draft);
+                }
+            }
+            let parsed: ChatResponse = serde_json::from_str(&raw_body)
+                .map_err(|e| GitNestError::Io(format!("AI 响应解析失败: {e}")))?;
+            let draft = parsed
+                .choices
+                .into_iter()
+                .next()
+                .and_then(|c| c.message.map(|m| sanitize_ai_commit_draft(&m.content)))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| GitNestError::Io("AI 服务返回内容为空".into()))?;
+            on_progress(&draft);
+            return Ok(draft);
+        }
+
+        let mut raw_buf = Vec::new();
+        let mut assembled = String::new();
+        loop {
+            let next_chunk = if let Some(ref mut rx) = cancel {
+                tokio::select! {
+                    c = resp.chunk() => c.map_err(|e| GitNestError::Io(format!("AI 流读取中断: {e}")))?,
+                    _ = rx.changed() => return Err(GitNestError::Cancelled),
+                }
+            } else {
+                resp.chunk()
+                    .await
+                    .map_err(|e| GitNestError::Io(format!("AI 流读取中断: {e}")))?
+            };
+
+            let Some(bytes) = next_chunk else {
+                break;
+            };
+            raw_buf.extend_from_slice(&bytes);
+            let mut updated = false;
+            while let Some(nl_pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = raw_buf.drain(..=nl_pos).collect();
+                let line = String::from_utf8_lossy(&line_bytes);
+                if let Some(delta) = parse_sse_line_delta(&line) {
+                    assembled.push_str(&delta);
+                    updated = true;
+                }
+            }
+            if updated {
+                let clean = sanitize_ai_commit_draft(&assembled);
+                if !clean.is_empty() {
+                    on_progress(&clean);
+                }
+            }
+        }
+        if !raw_buf.is_empty() {
+            let tail = String::from_utf8_lossy(&raw_buf);
+            if let Some(delta) = parse_sse_line_delta(&tail) {
+                assembled.push_str(&delta);
+            }
+        }
+
+        let draft = sanitize_ai_commit_draft(&assembled);
+        if draft.is_empty() {
+            return Err(GitNestError::Io("AI 服务返回内容为空".into()));
+        }
+        on_progress(&draft);
         Ok(draft)
     }
 
@@ -563,6 +839,7 @@ impl AiCommitService {
                 content: "Reply with OK.",
             }],
             temperature: 0.0,
+            stream: false,
         };
         let resp = self
             .http
@@ -1058,5 +1335,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(verbatim_check_path(&tmp_root));
+    }
+
+    #[test]
+    fn compresses_lockfiles_to_summary_preserving_core_source_diff_and_parses_sse() {
+        let mut big_lock =
+            String::from("diff --git a/Cargo.lock b/Cargo.lock\n@@ -1,3 +1,500 @@\n");
+        for i in 0..450 {
+            big_lock.push_str(&format!(
+                "+checksum = \"deadbeef_{i:04}_long_lock_entry\"\n"
+            ));
+        }
+        let real_src = "diff --git a/src/auth.rs b/src/auth.rs\n@@ -10,2 +10,3 @@\n+pub fn verify_jwt_signature() -> bool { true }\n";
+        let combined = format!("{big_lock}\n{real_src}");
+        assert!(combined.chars().count() > 15_000);
+
+        let budgeted = super::compress_diff_for_ai_budget(&combined, 3_000);
+        assert!(budgeted.chars().count() <= 3_000);
+        assert!(budgeted.contains("Cargo.lock (+450 -0) [summary-only]"));
+        assert!(!budgeted.contains("deadbeef_0200_long_lock_entry"));
+        assert!(budgeted.contains("pub fn verify_jwt_signature() -> bool { true }"));
+
+        assert_eq!(
+            super::parse_sse_line_delta(
+                r#"data: {"choices":[{"delta":{"content":"feat(auth): "}}]}"#
+            )
+            .as_deref(),
+            Some("feat(auth): ")
+        );
+        assert_eq!(super::parse_sse_line_delta("data: [DONE]"), None);
     }
 }

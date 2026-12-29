@@ -2,27 +2,35 @@ use crate::app::{
     APP_UI_VERSION, ActiveMainSurface, CommitInspectorView, GitNestApp, RepoWorkbenchTab,
     SettingsSection,
 };
+use crate::app_icons::{OpenInEntry, build_open_in_entries};
 use crate::history_dialogs::HistoryOpDialogKind;
 use crate::icons::{
     icon_activity, icon_branch, icon_check, icon_commit, icon_copy, icon_external, icon_file_code,
-    icon_panel_right, icon_repository, icon_terminal, icon_undo, icon_warning,
+    icon_history, icon_panel_right, icon_repository, icon_terminal, icon_undo, icon_warning,
+};
+use crate::menu_popover::{
+    GnContextMenuExt as _, GnMenuItem as PopupMenuItem, MENU_SURFACE_WIDTH_PX,
+    attach_open_in_file_submenu,
 };
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::gn_input_small_p;
 use crate::ui_primitives::{
-    CONTROL_H_COMPACT, flat_bordered_button, flat_icon_button, win_display_path,
+    AppToastTone, CONTROL_H_COMPACT, SCROLLBAR_SAFE_GUTTER_PX, flat_bordered_button,
+    flat_icon_button, push_app_toast, start_ellipsis_path, win_display_path,
 };
 use gitnest_core::{CommitDetail, CommitFileStat, MonitorMode, OperationState, RepositoryTarget};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
     IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
+    label::Label,
     scroll::ScrollableElement as _,
     tooltip::Tooltip,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::path::PathBuf;
 
 fn format_commit_ref(raw: &str) -> String {
     raw.replacen("HEAD -> ", "HEAD → ", 1)
@@ -214,29 +222,25 @@ impl GitNestApp {
                             ),
                     ),
             )
-            .child(
+            .child(if view == CommitInspectorView::Details {
                 div()
                     .id("insp-commit-scroll")
                     .flex_1()
                     .w_full()
                     .overflow_y_scrollbar()
-                    .p_3()
+                    .pt_3()
+                    .pb_3()
+                    .pl_3()
+                    .pr(px(SCROLLBAR_SAFE_GUTTER_PX))
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(if view == CommitInspectorView::Details {
-                        self.render_commit_inspector_details(&detail, p, cx)
-                            .into_any_element()
-                    } else {
-                        self.render_commit_inspector_files(
-                            &detail.summary.hash,
-                            detail.files,
-                            p,
-                            cx,
-                        )
-                        .into_any_element()
-                    }),
-            )
+                    .child(self.render_commit_inspector_details(&detail, p, cx))
+                    .into_any_element()
+            } else {
+                self.render_commit_inspector_files(&detail.summary.hash, detail.files, p, cx)
+                    .into_any_element()
+            })
     }
 
     fn render_commit_inspector_details(
@@ -322,11 +326,11 @@ impl GitNestApp {
                     .border_b_1()
                     .border_color(p.border_soft)
                     .child(
-                        div()
+                        Label::new(detail.summary.subject.clone())
+                            .selectable(true)
                             .text_sm()
                             .font_semibold()
-                            .text_color(p.text)
-                            .child(detail.summary.subject.clone()),
+                            .text_color(p.text),
                     )
                     .child(
                         div()
@@ -336,12 +340,18 @@ impl GitNestApp {
                             .gap_1p5()
                             .text_xs()
                             .text_color(p.muted)
-                            .child(detail.summary.author_name.clone())
                             .child(
-                                div()
+                                Label::new(detail.summary.author_name.clone())
+                                    .selectable(true)
+                                    .text_xs()
+                                    .text_color(p.muted),
+                            )
+                            .child(
+                                Label::new(detail.summary.short_hash.clone())
+                                    .selectable(true)
                                     .font_family("Cascadia Code")
-                                    .text_color(p.text_soft)
-                                    .child(detail.summary.short_hash.clone()),
+                                    .text_xs()
+                                    .text_color(p.text_soft),
                             )
                             .child(
                                 div()
@@ -364,11 +374,12 @@ impl GitNestApp {
                     })
                     .when(!detail.body.trim().is_empty(), |box_el| {
                         box_el.child(
-                            div()
-                                .pt_1()
-                                .text_xs()
-                                .text_color(p.text_soft)
-                                .child(detail.body.trim().to_string()),
+                            div().pt_1().child(
+                                Label::new(detail.body.trim().to_string())
+                                    .selectable(true)
+                                    .text_xs()
+                                    .text_color(p.text_soft),
+                            ),
                         )
                     }),
             )
@@ -622,7 +633,10 @@ impl GitNestApp {
                     .flex_1()
                     .w_full()
                     .overflow_y_scrollbar()
-                    .p_3()
+                    .pt_3()
+                    .pb_3()
+                    .pl_3()
+                    .pr(px(SCROLLBAR_SAFE_GUTTER_PX))
                     .flex()
                     .flex_col()
                     .gap_4()
@@ -1160,10 +1174,17 @@ fn inspector_kv_row(label: &'static str, value: String, p: GitNestPalette) -> im
             div()
                 .flex_1()
                 .min_w_0()
-                .text_right()
-                .truncate()
-                .text_color(p.text)
-                .child(value),
+                .flex()
+                .justify_end()
+                .overflow_hidden()
+                .child(
+                    Label::new(value)
+                        .selectable(true)
+                        .text_xs()
+                        .text_right()
+                        .truncate()
+                        .text_color(p.text),
+                ),
         )
 }
 
@@ -1174,120 +1195,247 @@ impl GitNestApp {
         files: Vec<CommitFileStat>,
         p: GitNestPalette,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> impl IntoElement + use<> {
         if files.is_empty() {
             return div()
+                .id("insp-commit-scroll")
+                .flex_1()
+                .w_full()
+                .pt_3()
+                .px_3()
                 .py_6()
                 .text_xs()
                 .text_color(p.muted)
-                .child("没有变更文件。");
+                .child("没有变更文件。")
+                .into_any_element();
         }
+        let total_files = files.len();
+        let files_arc = std::sync::Arc::new(files);
+        let scroll_handle = self.inspector_files_scroll_handle.clone();
         let target_opt: Option<RepositoryTarget> = self.current_target();
+        let wt_root = target_opt
+            .as_ref()
+            .and_then(|t| self.runtime_snap.workspace.find_worktree(&t.worktree_id))
+            .map(|w| PathBuf::from(&w.path));
+        let open_in_entries = std::sync::Arc::new(build_open_in_entries(&self.discovered_tools));
+        let entity = cx.entity().clone();
         let chash = commit_hash.to_string();
+
         div()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .children(files.into_iter().enumerate().map(|(ix, file)| {
-                let (dir_part, name_part) = match file.path.rsplit_once('/') {
-                    Some((d, n)) => (Some(format!("{d}/")), n.to_string()),
-                    None => (None, file.path.clone()),
-                };
-                let t_click = target_opt.clone();
-                let h_click = chash.clone();
-                let fp_click = file.path.clone();
-                let active = self
-                    .commit_drawer_file
-                    .as_ref()
-                    .is_some_and(|(h, fp)| h == &chash && fp == &file.path);
-                div()
-                    .id(("insp-file", ix))
-                    .test_support()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .bg(if active { p.accent_soft } else { p.surface })
-                    .border_l_2()
-                    .border_color(if active {
-                        p.accent
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .when(!active, |el| el.hover(|s| s.bg(p.surface_hover)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(t) = &t_click {
-                            this.open_commit_diff_drawer(
-                                t.clone(),
-                                h_click.clone(),
-                                fp_click.clone(),
-                                window,
-                                cx,
-                            );
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(div().text_color(p.muted).child(icon_file_code().xsmall()))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_medium()
-                                            .truncate()
-                                            .text_color(p.text)
-                                            .child(name_part),
+            .id("insp-commit-scroll")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .pt_2()
+            .child(
+                uniform_list(
+                    "insp-commit-files-uniform-list",
+                    total_files,
+                    move |range: std::ops::Range<usize>, _window, cx| {
+                        range
+                            .filter_map(|ix| {
+                                let file = files_arc.get(ix)?.clone();
+                                let active = entity
+                                    .read(cx)
+                                    .commit_drawer_file
+                                    .as_ref()
+                                    .is_some_and(|(h, fp)| h == &chash && fp == &file.path);
+                                Some(
+                                    render_single_inspector_commit_file_row(
+                                        ix,
+                                        &file,
+                                        &chash,
+                                        active,
+                                        target_opt.clone(),
+                                        wt_root.as_deref(),
+                                        &open_in_entries,
+                                        entity.clone(),
+                                        p,
                                     )
-                                    .when_some(dir_part, |d_el, dir| {
-                                        d_el.child(
-                                            div()
-                                                .text_xs()
-                                                .truncate()
-                                                .text_color(p.muted)
-                                                .child(dir),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(if file.binary {
-                        inspector_pill("二进制".into(), p.surface_2, p.muted).into_any_element()
-                    } else {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .text_color(p.green)
-                                    .child(format!("+{}", file.additions.unwrap_or(0))),
-                            )
-                            .child(
-                                div()
-                                    .text_color(p.red)
-                                    .child(format!("-{}", file.deletions.unwrap_or(0))),
-                            )
-                            .into_any_element()
-                    })
-            }))
+                                    .into_any_element(),
+                                )
+                            })
+                            .collect()
+                    },
+                )
+                .size_full()
+                .track_scroll(&scroll_handle),
+            )
+            .vertical_scrollbar(&scroll_handle)
+            .into_any_element()
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_single_inspector_commit_file_row(
+    ix: usize,
+    file: &CommitFileStat,
+    chash: &str,
+    active: bool,
+    target_opt: Option<RepositoryTarget>,
+    wt_root: Option<&std::path::Path>,
+    open_in_entries: &std::sync::Arc<Vec<OpenInEntry>>,
+    entity: Entity<GitNestApp>,
+    p: GitNestPalette,
+) -> impl IntoElement {
+    let norm_path = file.path.replace('\\', "/");
+    let (dir_part, name_part) = match norm_path.rsplit_once('/') {
+        Some((d, n)) => (Some(format!("{d}/")), n.to_string()),
+        None => (None, norm_path.clone()),
+    };
+    let t_click = target_opt.clone();
+    let t_menu = target_opt;
+    let h_click = chash.to_string();
+    let fp_click = file.path.clone();
+    let fp_tip = norm_path;
+    let fp_menu = file.path.clone();
+    let abs_path = wt_root.map(|root| root.join(file.path.replace('/', "\\")));
+    let entries_menu = (**open_in_entries).clone();
+    let ent_click = entity.clone();
+    let ent_menu = entity;
+
+    div()
+        .h(px(46.))
+        .w_full()
+        .pl_3()
+        .pr(px(SCROLLBAR_SAFE_GUTTER_PX))
+        .pb_1()
+        .child(
+            div()
+                .id(("insp-file", ix))
+                .test_support()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .bg(if active { p.accent_soft } else { p.surface })
+                .border_l_2()
+                .border_color(if active {
+                    p.accent
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .when(!active, |el| el.hover(|s| s.bg(p.surface_hover)))
+                .tooltip(move |win, cx| Tooltip::new(fp_tip.clone()).build(win, cx))
+                .on_click(move |_, window, cx| {
+                    if let Some(t) = &t_click {
+                        let tgt = t.clone();
+                        let h = h_click.clone();
+                        let fp = fp_click.clone();
+                        ent_click.update(cx, |app, cx| {
+                            app.open_commit_diff_drawer(tgt, h, fp, window, cx);
+                        });
+                    }
+                })
+                .context_menu(move |mut menu, window, cx| {
+                    let cp_rel = fp_menu.clone();
+                    let hist_rel = fp_menu.clone();
+                    let t_hist = t_menu.clone();
+                    let ent_hist = ent_menu.clone();
+                    menu = menu
+                        .min_w(px(MENU_SURFACE_WIDTH_PX))
+                        .max_w(px(MENU_SURFACE_WIDTH_PX));
+                    if let Some(tgt) = t_hist {
+                        menu = menu.item(
+                            PopupMenuItem::new("文件历史")
+                                .icon(icon_history().small())
+                                .on_click(move |_, win, cx| {
+                                    ent_hist.update(cx, |app, cx| {
+                                        app.open_file_history_dialog(
+                                            tgt.clone(),
+                                            hist_rel.clone(),
+                                            win,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new("复制相对路径")
+                                .icon(icon_copy().small())
+                                .on_click(move |_, win, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        cp_rel.clone(),
+                                    ));
+                                    push_app_toast(
+                                        win,
+                                        cx,
+                                        "文件路径已复制",
+                                        cp_rel.clone(),
+                                        AppToastTone::Success,
+                                    );
+                                }),
+                        )
+                        .separator();
+                    attach_open_in_file_submenu(
+                        menu,
+                        abs_path.clone(),
+                        entries_menu.clone(),
+                        window,
+                        cx,
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(div().text_color(p.muted).child(icon_file_code().xsmall()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .truncate()
+                                        .text_color(p.text)
+                                        .child(name_part),
+                                )
+                                .when_some(dir_part, |d_el, dir| {
+                                    d_el.child(
+                                        start_ellipsis_path(dir).text_xs().text_color(p.muted),
+                                    )
+                                }),
+                        ),
+                )
+                .child(if file.binary {
+                    inspector_pill("二进制".into(), p.surface_2, p.muted).into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .text_color(p.green)
+                                .child(format!("+{}", file.additions.unwrap_or(0))),
+                        )
+                        .child(
+                            div()
+                                .text_color(p.red)
+                                .child(format!("-{}", file.deletions.unwrap_or(0))),
+                        )
+                        .into_any_element()
+                }),
+        )
 }
 
 pub(crate) fn short_timestamp(raw: &str) -> String {

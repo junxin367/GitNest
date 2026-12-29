@@ -32,7 +32,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub const APP_UI_VERSION: &str = "0.0.3";
 
@@ -172,7 +174,6 @@ pub struct SelectedChangeEntry {
 
 pub struct GitNestApp {
     pub root_focus: FocusHandle,
-    pub main_window_handle: AnyWindowHandle,
     pub runtime: Arc<WorkspaceRuntime>,
     pub runtime_snap: RuntimeSnapshot,
     pub runtime_ready: bool,
@@ -225,6 +226,7 @@ pub struct GitNestApp {
     pub push_after_commit: bool,
     pub commit_busy: bool,
     pub ai_generating: bool,
+    pub ai_cancel_tx: Option<tokio::sync::watch::Sender<bool>>,
 
     pub selected_change: Option<SelectedChangeEntry>,
     pub selected_media_preview: Option<DiffMediaPreview>,
@@ -236,6 +238,12 @@ pub struct GitNestApp {
     pub diff_state: Entity<DiffState>,
     pub standalone_diff_state: Entity<DiffState>,
     pub last_diff_patch: Option<(bool, String, String)>,
+    pub diff_truncated_meta: Option<(usize, usize)>,
+    pub commit_drawer_truncated_meta: Option<(usize, usize)>,
+    pub full_diff_unlocked_keys: HashSet<String>,
+    pub changes_list_scroll_handle: UniformListScrollHandle,
+    pub inspector_files_scroll_handle: UniformListScrollHandle,
+    pub workspace_matrix_scroll_handle: UniformListScrollHandle,
     pub diff_search_open: bool,
     pub diff_search_focused: bool,
     pub diff_search_hits: Vec<(String, DiffSide, u32)>,
@@ -243,6 +251,7 @@ pub struct GitNestApp {
     pub diff_collapsed_sections: HashSet<StagingSection>,
     pub file_content_matches: HashMap<String, String>,
     pub last_synced_changes_revision: Option<(String, Option<String>)>,
+    pub last_synced_content_signature: Option<(String, String, Option<String>, u32, u32, String)>,
 
     pub history_all_branches: bool,
     pub history_ref_filter: Option<String>,
@@ -296,8 +305,6 @@ pub struct GitNestApp {
     pub ai_test_busy: bool,
     pub ai_test_result: Option<(bool, String)>,
 
-    pub dialog_primary_input: Entity<InputState>,
-    pub dialog_secondary_input: Entity<InputState>,
     pub quick_jump_input: Entity<InputState>,
 
     pub update_state: ApplicationUpdateState,
@@ -308,11 +315,14 @@ pub struct GitNestApp {
     pub quitting: bool,
     pub system_shell: Option<Arc<SystemShellBridge>>,
 
+    pub last_persisted_window_bounds: Option<(i32, i32, u32, u32, bool)>,
     pub debug_bridge: Option<Arc<DebugBridgeHandle>>,
     pub(crate) _shell_task: Option<Task<()>>,
     pub(crate) _debug_task: Option<Task<()>>,
     pub(crate) _watcher_task: Option<Task<()>>,
     pub(crate) _active_query_task: Option<Task<()>>,
+    pub(crate) _diff_content_search_task: Option<Task<()>>,
+    pub(crate) _window_bounds_save_task: Option<Task<()>>,
     pub(crate) _history_query_task: Option<Task<()>>,
     pub(crate) _commit_detail_task: Option<Task<()>>,
     pub _commit_drawer_task: Option<Task<()>>,
@@ -386,8 +396,6 @@ impl GitNestApp {
             settings_ai_prompt_input,
         ) = Self::build_ai_inputs(&runtime, &runtime_snap, window, cx);
 
-        let dialog_primary_input = cx.new(|cx| InputState::new(window, cx));
-        let dialog_secondary_input = cx.new(|cx| InputState::new(window, cx));
         let quick_jump_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(GLOBAL_SEARCH_PLACEHOLDER));
 
@@ -413,6 +421,16 @@ impl GitNestApp {
             &settings_ai_key_input,
             &diff_state,
         );
+        subs.extend(Self::build_history_input_subscriptions(
+            window,
+            cx,
+            &history_ref_search_input,
+            &history_keyword_input,
+            &history_author_input,
+            &history_since_input,
+            &history_until_input,
+            &history_path_input,
+        ));
         let (wt_ui, wt_subs) = WorktreeUiState::new(window, cx);
         subs.extend(wt_subs);
         let (br_ui, br_subs) = BranchesUiState::new(window, cx);
@@ -447,7 +465,6 @@ impl GitNestApp {
 
         let mut app = Self {
             root_focus: root_focus.clone(),
-            main_window_handle,
             runtime,
             runtime_snap,
             runtime_ready: true,
@@ -496,6 +513,7 @@ impl GitNestApp {
             push_after_commit: false,
             commit_busy: false,
             ai_generating: false,
+            ai_cancel_tx: None,
             selected_change: None,
             selected_media_preview: None,
             diff_loading: false,
@@ -506,6 +524,12 @@ impl GitNestApp {
             diff_state,
             standalone_diff_state,
             last_diff_patch: None,
+            diff_truncated_meta: None,
+            commit_drawer_truncated_meta: None,
+            full_diff_unlocked_keys: HashSet::new(),
+            changes_list_scroll_handle: UniformListScrollHandle::new(),
+            inspector_files_scroll_handle: UniformListScrollHandle::new(),
+            workspace_matrix_scroll_handle: UniformListScrollHandle::new(),
             diff_search_open: false,
             diff_search_focused: false,
             diff_search_hits: Vec::new(),
@@ -513,6 +537,7 @@ impl GitNestApp {
             diff_collapsed_sections: HashSet::new(),
             file_content_matches: HashMap::new(),
             last_synced_changes_revision: None,
+            last_synced_content_signature: None,
             history_all_branches: false,
             history_ref_filter: None,
             history_selected_refs: Vec::new(),
@@ -565,8 +590,6 @@ impl GitNestApp {
             settings_bg_color_input,
             ai_test_busy: false,
             ai_test_result: None,
-            dialog_primary_input,
-            dialog_secondary_input,
             quick_jump_input,
             update_state,
             latest_update_manifest: None,
@@ -575,11 +598,14 @@ impl GitNestApp {
             hidden_to_tray: false,
             quitting: false,
             system_shell: None,
+            last_persisted_window_bounds: None,
             debug_bridge: None,
             _shell_task: None,
             _debug_task: None,
             _watcher_task: None,
             _active_query_task: None,
+            _diff_content_search_task: None,
+            _window_bounds_save_task: None,
             _history_query_task: None,
             _commit_detail_task: None,
             _commit_drawer_task: None,
@@ -748,6 +774,8 @@ impl GitNestApp {
         diff_state: &Entity<DiffState>,
     ) -> Vec<Subscription> {
         let diff_input_for_keys = changes_diff_filter_input.clone();
+        let subject_for_keys = commit_subject_input.clone();
+        let body_for_keys = commit_body_input.clone();
         let mut subs = Vec::new();
         subs.push(cx.on_focus_lost(window, |this, window, cx| {
             if !window.has_active_dialog(cx) && !window.has_active_sheet(cx) {
@@ -791,12 +819,38 @@ impl GitNestApp {
                 && !alt
                 && key.eq_ignore_ascii_case("f")
                 && this.surface == ActiveMainSurface::RepositoryWorkbench
-                && matches!(
-                    this.repo_tab,
-                    RepoWorkbenchTab::Changes | RepoWorkbenchTab::History
-                )
             {
-                this.open_diff_search(window, cx);
+                if this.repo_tab == RepoWorkbenchTab::Changes
+                    || (this.repo_tab == RepoWorkbenchTab::History
+                        && this.commit_drawer_file.is_some())
+                {
+                    this.open_diff_search(window, cx);
+                } else if this.repo_tab == RepoWorkbenchTab::History {
+                    this.history_filter_open = true;
+                    this.history_keyword_input
+                        .update(cx, |s, cx| s.focus(window, cx));
+                    cx.notify();
+                }
+            } else if ctrl
+                && !alt
+                && key.eq_ignore_ascii_case("enter")
+                && this.surface == ActiveMainSurface::RepositoryWorkbench
+                && this.repo_tab == RepoWorkbenchTab::Changes
+                && (subject_for_keys
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                    || body_for_keys.read(cx).focus_handle(cx).is_focused(window))
+            {
+                if let Some(target) = this.current_target() {
+                    this.submit_commit(target, window, cx);
+                }
+            } else if (!ctrl && !alt && !shift && key.eq_ignore_ascii_case("f5"))
+                || (ctrl && !alt && !shift && key.eq_ignore_ascii_case("r"))
+            {
+                if !this.header_refreshing {
+                    this.trigger_manual_refresh(window, cx);
+                }
             } else if key.eq_ignore_ascii_case("f3") && this.diff_search_open {
                 this.move_diff_search_hit(if shift { -1 } else { 1 }, cx);
             } else if key.eq_ignore_ascii_case("enter")
@@ -820,8 +874,8 @@ impl GitNestApp {
                 this.handle_non_modal_escape(window, cx);
             }
         }));
-        subs.push(cx.observe_window_bounds(window, |this, window, _cx| {
-            this.persist_current_window_bounds(window);
+        subs.push(cx.observe_window_bounds(window, |this, window, cx| {
+            this.schedule_window_bounds_save(window, cx);
         }));
         subs.push(cx.observe_window_activation(window, |this, window, _cx| {
             let force_fg = std::env::var("GITNEST_FORCE_AUTO_FETCH_FOREGROUND")
@@ -884,6 +938,61 @@ impl GitNestApp {
         subs
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_history_input_subscriptions(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        history_ref_search_input: &Entity<InputState>,
+        history_keyword_input: &Entity<InputState>,
+        history_author_input: &Entity<InputState>,
+        history_since_input: &Entity<InputState>,
+        history_until_input: &Entity<InputState>,
+        history_path_input: &Entity<InputState>,
+    ) -> Vec<Subscription> {
+        let mut subs = Vec::with_capacity(6);
+        subs.push(
+            cx.subscribe(history_ref_search_input, |_, _, _: &InputEvent, cx| {
+                cx.notify();
+            }),
+        );
+        for filter_input in [
+            history_keyword_input,
+            history_author_input,
+            history_since_input,
+            history_until_input,
+            history_path_input,
+        ] {
+            subs.push(cx.subscribe_in(
+                filter_input,
+                window,
+                |this, inp, ev: &InputEvent, win, cx| {
+                    match ev {
+                        InputEvent::PressEnter { .. } => {
+                            if let Some(target) = this.current_target() {
+                                this.history_limit = 300;
+                                this.reload_commit_history(target, win, cx);
+                            }
+                        }
+                        InputEvent::Change => {
+                            if inp.read(cx).value().is_empty()
+                                && this.surface == ActiveMainSurface::RepositoryWorkbench
+                                && this.repo_tab == RepoWorkbenchTab::History
+                                && !this.history_loading
+                                && let Some(target) = this.current_target()
+                            {
+                                this.history_limit = 300;
+                                this.reload_commit_history(target, win, cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                },
+            ));
+        }
+        subs
+    }
+
     fn handle_non_modal_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.handle_branches_escape(window, cx) {
             return;
@@ -922,7 +1031,7 @@ impl GitNestApp {
         APP_UI_VERSION
     }
 
-    pub fn persist_current_window_bounds(&self, window: &Window) {
+    fn extract_valid_window_bounds(window: &Window) -> Option<(i32, i32, u32, u32, bool)> {
         let wb = window.window_bounds();
         let (bounds, maximized) = match wb {
             WindowBounds::Windowed(b) => (b, false),
@@ -932,7 +1041,13 @@ impl GitNestApp {
         let h = f32::from(bounds.size.height).round().max(0.0) as u32;
         let x = f32::from(bounds.origin.x).round() as i32;
         let y = f32::from(bounds.origin.y).round() as i32;
-        if w >= 400 && h >= 300 {
+        (w >= 400 && h >= 300).then_some((x, y, w, h, maximized))
+    }
+
+    pub fn persist_current_window_bounds(&mut self, window: &Window) {
+        self._window_bounds_save_task = None;
+        if let Some((x, y, w, h, maximized)) = Self::extract_valid_window_bounds(window) {
+            self.last_persisted_window_bounds = Some((x, y, w, h, maximized));
             let state = WindowState {
                 schema_version: gitnest_core::WINDOW_STATE_SCHEMA_VERSION,
                 bounds: PersistedWindowBounds {
@@ -946,6 +1061,38 @@ impl GitNestApp {
             };
             let _ = self.runtime.storage().save_window_state(&state);
         }
+    }
+
+    fn schedule_window_bounds_save(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(tuple) = Self::extract_valid_window_bounds(window) else {
+            return;
+        };
+        if self.last_persisted_window_bounds == Some(tuple) {
+            return;
+        }
+        self.last_persisted_window_bounds = Some(tuple);
+        let (x, y, w, h, maximized) = tuple;
+        let rt = Arc::clone(&self.runtime);
+        self._window_bounds_save_task = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            cx.background_spawn(async move {
+                let state = WindowState {
+                    schema_version: gitnest_core::WINDOW_STATE_SCHEMA_VERSION,
+                    bounds: PersistedWindowBounds {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    },
+                    maximized,
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                };
+                let _ = rt.storage().save_window_state(&state);
+            })
+            .await;
+        }));
     }
 
     pub fn attach_system_shell_bridge(
@@ -1187,6 +1334,7 @@ impl GitNestApp {
                     .update_in(cx, |app, window, cx| {
                         app.sync_from_runtime(cx);
                         app.sync_active_changes_hot_refresh(false, window, cx);
+                        app.sync_active_repo_content_hot_refresh(window, cx);
                     })
                     .is_err()
                 {
@@ -1194,6 +1342,48 @@ impl GitNestApp {
                 }
             }
         }));
+    }
+
+    /// 1:1 对齐基线 `RepositoryPage.tsx`：当外部终端/IDE 提交、切分支、拉取或变基使 `HEAD / branch / ahead / behind / workflow` 改变时，自动热刷新概览、历史及分支储藏视图
+    fn sync_active_repo_content_hot_refresh(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.surface != ActiveMainSurface::RepositoryWorkbench {
+            return;
+        }
+        let Some(target) = self.current_target() else {
+            return;
+        };
+        let Some(snap) = self.runtime_snap.snapshots.get(&target.key()) else {
+            return;
+        };
+        let next_sig = (
+            target.key(),
+            snap.head.clone(),
+            snap.branch.clone(),
+            snap.ahead,
+            snap.behind,
+            format!("{:?}", snap.workflow),
+        );
+        let should_reload = self
+            .last_synced_content_signature
+            .as_ref()
+            .is_some_and(|prev| prev.0 == next_sig.0 && prev != &next_sig);
+        self.last_synced_content_signature = Some(next_sig);
+        if should_reload {
+            if !self.branches_loading {
+                self.load_branches_and_stashes_async(target.clone(), window, cx);
+            }
+            if matches!(
+                self.repo_tab,
+                RepoWorkbenchTab::Overview | RepoWorkbenchTab::History
+            ) && !self.history_loading
+            {
+                self.reload_commit_history(target, window, cx);
+            }
+        }
     }
 
     fn trigger_initial_scan_and_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1449,6 +1639,17 @@ impl Render for GitNestApp {
             .test_support()
             .relative()
             .track_focus(&self.root_focus)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                let dirs: Vec<PathBuf> = paths
+                    .paths()
+                    .iter()
+                    .filter(|p| p.is_dir())
+                    .cloned()
+                    .collect();
+                if !dirs.is_empty() {
+                    this.add_dropped_directories(dirs, window, cx);
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.surface == ActiveMainSurface::RepositoryWorkbench
                     && this.repo_tab == RepoWorkbenchTab::History

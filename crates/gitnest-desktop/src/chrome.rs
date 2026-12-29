@@ -5,6 +5,7 @@ use crate::icons::{
     icon_restore, icon_search, icon_settings, icon_sidebar_collapse, icon_sidebar_expand,
     icon_sparkles, icon_sun, icon_terminal, icon_warning,
 };
+use crate::menu_popover::{MENU_SURFACE_WIDTH_PX, gn_dropdown_popover, menu_item, menu_separator};
 use crate::theme::{GitNestPalette, resolve_effective_is_light};
 use crate::ui_primitives::{
     CONTROL_H_COMPACT, CONTROL_H_REGULAR, RADIUS_MD, RADIUS_SM, toggle_window_maximize,
@@ -15,7 +16,6 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
     Disableable as _, FocusableExt as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    menu::{DropdownMenu as _, PopupMenuItem},
     tooltip::Tooltip,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -549,7 +549,10 @@ fn render_titlebar_menus(
         .flex_shrink_0()
         .items_center()
         .gap_1()
-        .child(
+        .child(gn_dropdown_popover(
+            "titlebar-menu-file-popover",
+            MENU_SURFACE_WIDTH_PX,
+            Anchor::TopLeft,
             Button::new("titlebar-menu-file")
                 .h(px(CONTROL_H_COMPACT))
                 .px_2()
@@ -558,21 +561,32 @@ fn render_titlebar_menus(
                 .focus_ring(false)
                 .cursor_pointer()
                 .custom(menu_btn_variant())
-                .label("文件")
-                .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
-                    let e1 = entity_file.clone();
-                    menu.min_w(px(222.)).max_w(px(222.)).item(
-                        PopupMenuItem::new("新建 Workspace")
-                            .icon(icon_plus().with_size(px(14.)))
-                            .on_click(move |_, window, cx| {
-                                e1.update(cx, |app, cx| {
-                                    app.open_create_workspace_dialog(window, cx);
-                                });
-                            }),
-                    )
-                }),
-        )
-        .child(
+                .label("文件"),
+            p,
+            move |pop, pal, _, _| {
+                let e1 = entity_file.clone();
+                div().flex().flex_col().gap_0p5().child(menu_item(
+                    "tb-file-new-ws",
+                    pop,
+                    Some(icon_plus().with_size(px(14.)).into_any_element()),
+                    "新建 Workspace",
+                    None,
+                    false,
+                    false,
+                    false,
+                    pal,
+                    move |window, cx| {
+                        e1.update(cx, |app, cx| {
+                            app.open_create_workspace_dialog(window, cx);
+                        });
+                    },
+                ))
+            },
+        ))
+        .child(gn_dropdown_popover(
+            "titlebar-menu-help-popover",
+            MENU_SURFACE_WIDTH_PX,
+            Anchor::TopLeft,
             Button::new("titlebar-menu-help")
                 .h(px(CONTROL_H_COMPACT))
                 .px_2()
@@ -581,40 +595,64 @@ fn render_titlebar_menus(
                 .focus_ring(false)
                 .cursor_pointer()
                 .custom(menu_btn_variant())
-                .label("帮助")
-                .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
-                    let e1 = entity_help.clone();
-                    let e2 = entity_help.clone();
-                    menu.min_w(px(222.))
-                        .max_w(px(222.))
-                        .item(
-                            PopupMenuItem::new("快捷键与命令面板")
-                                .icon(icon_search().with_size(px(14.)))
-                                .on_click(move |_, window, cx| {
-                                    e1.update(cx, |app, cx| {
-                                        app.open_global_search(window, cx);
-                                    });
-                                }),
-                        )
-                        .item(
-                            PopupMenuItem::new("反馈问题")
-                                .icon(icon_external().with_size(px(14.)))
-                                .on_click(|_, _, cx| {
-                                    cx.open_url(GITNEST_ISSUES_NEW_URL);
-                                }),
-                        )
-                        .separator()
-                        .item(
-                            PopupMenuItem::new(version_menu_label.clone())
-                                .icon(icon_sparkles().with_size(px(14.)))
-                                .on_click(move |_, window, cx| {
-                                    e2.update(cx, |app, cx| {
-                                        app.open_version_dialog_from_titlebar(window, cx);
-                                    });
-                                }),
-                        )
-                }),
-        )
+                .label("帮助"),
+            p,
+            move |pop, pal, _, _| {
+                let e1 = entity_help.clone();
+                let e2 = entity_help.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(menu_item(
+                        "tb-help-shortcuts",
+                        pop.clone(),
+                        Some(icon_search().with_size(px(14.)).into_any_element()),
+                        "快捷键与命令面板",
+                        None,
+                        false,
+                        false,
+                        false,
+                        pal,
+                        move |window, cx| {
+                            e1.update(cx, |app, cx| {
+                                app.open_global_search(window, cx);
+                            });
+                        },
+                    ))
+                    .child(menu_item(
+                        "tb-help-feedback",
+                        pop.clone(),
+                        Some(icon_external().with_size(px(14.)).into_any_element()),
+                        "反馈问题",
+                        None,
+                        false,
+                        false,
+                        false,
+                        pal,
+                        move |_, cx| {
+                            cx.open_url(GITNEST_ISSUES_NEW_URL);
+                        },
+                    ))
+                    .child(menu_separator(pal))
+                    .child(menu_item(
+                        "tb-help-version",
+                        pop,
+                        Some(icon_sparkles().with_size(px(14.)).into_any_element()),
+                        version_menu_label.clone(),
+                        None,
+                        false,
+                        false,
+                        false,
+                        pal,
+                        move |window, cx| {
+                            e2.update(cx, |app, cx| {
+                                app.open_version_dialog_from_titlebar(window, cx);
+                            });
+                        },
+                    ))
+            },
+        ))
 }
 
 fn render_titlebar_search_trigger(

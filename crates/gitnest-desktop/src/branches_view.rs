@@ -1,15 +1,18 @@
 use crate::app::{ActiveMainSurface, GitNestApp, RepoWorkbenchTab};
 use crate::icons::{
-    icon_branch, icon_close, icon_folder, icon_more, icon_plus, icon_refresh, icon_settings,
-    icon_warning,
+    icon_branch, icon_close, icon_copy, icon_folder, icon_history, icon_more, icon_plus,
+    icon_refresh, icon_settings, icon_warning,
 };
-use crate::menu_popover::{gitnest_menu_popover, menu_item};
+use crate::menu_popover::{
+    GnContextMenuExt as _, GnMenu as PopupMenu, GnMenuItem as PopupMenuItem, MENU_SURFACE_WIDTH_PX,
+    gitnest_menu_popover, menu_item,
+};
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
-    AppToastTone, CONTROL_H_COMPACT, CONTROL_H_REGULAR, DIALOG_W_TARGET, configure_busy_dialog,
-    dialog_body_max_h, empty_state_block, flat_bordered_button, flat_icon_button,
-    primary_button_variant, push_app_toast, style_rect_button,
+    AppToastTone, CONTROL_H_COMPACT, CONTROL_H_REGULAR, DIALOG_W_TARGET, SCROLLBAR_SAFE_GUTTER_PX,
+    configure_busy_dialog, dialog_body_max_h, empty_state_block, flat_bordered_button,
+    flat_icon_button, primary_button_variant, push_app_toast, style_rect_button,
 };
 use crate::ui_primitives::{gn_input_regular_p, gn_input_small_p};
 use chrono::{DateTime, Local};
@@ -45,6 +48,7 @@ pub struct BranchesUiState {
     pub rename_draft_rev: u64,
     pub create_name_input: Entity<InputState>,
     pub rename_input: Entity<InputState>,
+    pub scroll_handle: UniformListScrollHandle,
     pub last_opened_commit_url: Option<String>,
     pub last_open_commit_error: Option<String>,
     pub last_branch_cmd_error: Option<String>,
@@ -102,6 +106,7 @@ impl BranchesUiState {
                 rename_draft_rev: 0,
                 create_name_input,
                 rename_input,
+                scroll_handle: UniformListScrollHandle::new(),
                 last_opened_commit_url: None,
                 last_open_commit_error: None,
                 last_branch_cmd_error: None,
@@ -307,7 +312,6 @@ impl GitNestApp {
             .value()
             .trim()
             .to_string();
-        let snap = self.runtime_snap.snapshots.get(&target.key());
         let cur_wt_path = self
             .runtime_snap
             .workspace
@@ -396,28 +400,54 @@ impl GitNestApp {
                 ))
             })
             .child(render_branches_table_head(p))
-            .child(
+            .child({
+                let total_rows = self.branches.len();
+                let scroll_handle = self.br_ui.scroll_handle.clone();
+                let entity = cx.entity();
+                let t_list = target.clone();
+                let t_key = target.key();
+                let cur_wt_list = cur_wt_path.clone();
                 div()
                     .id("branches-list-scroll")
+                    .relative()
                     .flex_1()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scrollbar()
-                    .when(self.branches.is_empty(), |el| {
-                        el.child(render_branches_empty_row(p))
-                    })
-                    .children(self.branches.iter().enumerate().map(|(ix, br)| {
-                        self.render_single_branch_row(
-                            target,
-                            ix,
-                            br,
-                            snap,
-                            cur_wt_path.as_deref(),
-                            p,
-                            cx,
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .when(total_rows == 0, |el| el.child(render_branches_empty_row(p)))
+                    .when(total_rows > 0, |el| {
+                        el.child(
+                            uniform_list(
+                                "branches-uniform-list",
+                                total_rows,
+                                move |range: std::ops::Range<usize>, _window, cx| {
+                                    range
+                                        .filter_map(|ix| {
+                                            let br = entity.read(cx).branches.get(ix).cloned()?;
+                                            Some(entity.update(cx, |app, cx| {
+                                                let snap_ref =
+                                                    app.runtime_snap.snapshots.get(&t_key);
+                                                app.render_single_branch_row(
+                                                    &t_list,
+                                                    ix,
+                                                    &br,
+                                                    snap_ref,
+                                                    cur_wt_list.as_deref(),
+                                                    p,
+                                                    cx,
+                                                )
+                                                .into_any_element()
+                                            }))
+                                        })
+                                        .collect()
+                                },
+                            )
+                            .size_full()
+                            .track_scroll(&scroll_handle),
                         )
-                    })),
-            )
+                        .vertical_scrollbar(&scroll_handle)
+                    })
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -562,12 +592,17 @@ impl GitNestApp {
             String::new()
         };
 
+        let ent_ctx = cx.entity().clone();
+        let t_ctx = target.clone();
+        let br_ctx = br.clone();
+
         div()
             .id(("br-row-item", ix))
             .test_support()
             .relative()
-            .min_h(px(40.))
-            .px_3()
+            .h(px(40.))
+            .pl_3()
+            .pr(px(12.0 + SCROLLBAR_SAFE_GUTTER_PX))
             .flex()
             .items_center()
             .border_b_1()
@@ -585,6 +620,16 @@ impl GitNestApp {
             })
             .when(!is_cur, |el| {
                 el.bg(p.surface).hover(|s| s.bg(p.surface_hover))
+            })
+            .context_menu(move |menu, _, _| {
+                build_branch_table_row_context_menu(
+                    menu,
+                    ent_ctx.clone(),
+                    t_ctx.clone(),
+                    &br_ctx,
+                    occupied_elsewhere,
+                    busy,
+                )
             })
             .child(
                 div()
@@ -905,12 +950,131 @@ fn render_branch_row_menu_items(
         )
 }
 
+fn build_branch_table_row_context_menu(
+    mut menu: PopupMenu,
+    app_ent: Entity<GitNestApp>,
+    target: RepositoryTarget,
+    br: &BranchInfo,
+    occupied_elsewhere: bool,
+    busy: bool,
+) -> PopupMenu {
+    menu = menu
+        .min_w(px(MENU_SURFACE_WIDTH_PX))
+        .max_w(px(MENU_SURFACE_WIDTH_PX));
+    if !br.is_remote {
+        let sw_disabled = busy || br.is_current || occupied_elsewhere;
+        let ren_disabled = busy || occupied_elsewhere;
+        let del_disabled = busy || br.is_current || occupied_elsewhere;
+        let (e_sw, e_ren, e_del) = (app_ent.clone(), app_ent.clone(), app_ent.clone());
+        let (t_sw, t_del) = (target.clone(), target.clone());
+        let (n_sw, n_ren, n_del) = (br.name.clone(), br.name.clone(), br.name.clone());
+        let is_merged = br.is_merged;
+        menu = menu
+            .item(
+                PopupMenuItem::new("切换分支")
+                    .icon(icon_branch().small())
+                    .disabled(sw_disabled)
+                    .on_click(move |_, window, cx| {
+                        e_sw.update(cx, |app, cx| {
+                            app.request_clean_switch_branch(t_sw.clone(), n_sw.clone(), window, cx);
+                        });
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("重命名分支")
+                    .icon(icon_settings().small())
+                    .disabled(ren_disabled)
+                    .on_click(move |_, window, cx| {
+                        e_ren.update(cx, |app, cx| {
+                            app.begin_inline_branch_rename(n_ren.clone(), window, cx);
+                        });
+                    }),
+            );
+        let (e_hist, t_hist, n_hist) = (app_ent, target, br.name.clone());
+        let n_copy = br.name.clone();
+        menu.item(
+            PopupMenuItem::new("查看分支历史")
+                .icon(icon_history().small())
+                .on_click(move |_, window, cx| {
+                    e_hist.update(cx, |app, cx| {
+                        app.history_all_branches = false;
+                        app.history_ref_filter = Some(n_hist.clone());
+                        app.history_selected_refs = vec![n_hist.clone()];
+                        app.switch_repo_tab(RepoWorkbenchTab::History, t_hist.clone(), window, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new("复制分支名称")
+                .icon(icon_copy().small())
+                .on_click(move |_, win, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(n_copy.clone()));
+                    push_app_toast(
+                        win,
+                        cx,
+                        "分支名称已复制",
+                        n_copy.clone(),
+                        AppToastTone::Success,
+                    );
+                }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new("删除分支")
+                .danger()
+                .icon(icon_warning().small())
+                .disabled(del_disabled)
+                .on_click(move |_, window, cx| {
+                    e_del.update(cx, |app, cx| {
+                        app.request_safe_delete_branch(
+                            t_del.clone(),
+                            n_del.clone(),
+                            is_merged,
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        )
+    } else {
+        let (e_hist, t_hist, n_hist) = (app_ent, target, br.name.clone());
+        let n_copy = br.name.clone();
+        menu.item(
+            PopupMenuItem::new("查看分支历史")
+                .icon(icon_history().small())
+                .on_click(move |_, window, cx| {
+                    e_hist.update(cx, |app, cx| {
+                        app.history_all_branches = false;
+                        app.history_ref_filter = Some(n_hist.clone());
+                        app.history_selected_refs = vec![n_hist.clone()];
+                        app.switch_repo_tab(RepoWorkbenchTab::History, t_hist.clone(), window, cx);
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new("复制分支名称")
+                .icon(icon_copy().small())
+                .on_click(move |_, win, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(n_copy.clone()));
+                    push_app_toast(
+                        win,
+                        cx,
+                        "分支名称已复制",
+                        n_copy.clone(),
+                        AppToastTone::Success,
+                    );
+                }),
+        )
+    }
+}
+
 fn render_branches_table_head(p: GitNestPalette) -> impl IntoElement {
     div()
         .id("branches-table-head")
         .test_support()
         .min_h(px(35.))
-        .px_3()
+        .pl_3()
+        .pr(px(12.0 + SCROLLBAR_SAFE_GUTTER_PX))
         .flex()
         .items_center()
         .bg(p.surface_2)

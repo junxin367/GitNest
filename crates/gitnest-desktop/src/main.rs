@@ -7,6 +7,7 @@ mod branches_view;
 mod changes_dialogs;
 mod chrome;
 mod commit_diff_drawer;
+mod context_menu;
 mod debug_bridge;
 mod diff_standalone;
 mod diff_workbench;

@@ -1,14 +1,150 @@
+use crate::encoding::decode_git_slice_lossless;
 use gitnest_core::{GitNestError, Result};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::process::Command;
+use std::time::Duration;
+use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+#[cfg(windows)]
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+pub const READONLY_GIT_TIMEOUT: Duration = Duration::from_secs(45);
+pub const BACKGROUND_NETWORK_TIMEOUT: Duration = Duration::from_secs(60);
+pub const WRITABLE_GIT_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub type CancelReceiver = watch::Receiver<bool>;
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateJobObjectW(
+        lp_job_attributes: *const std::ffi::c_void,
+        lp_name: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn SetInformationJobObject(
+        h_job: *mut std::ffi::c_void,
+        job_object_information_class: i32,
+        lp_job_object_information: *const std::ffi::c_void,
+        cb_job_object_information_length: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(
+        h_job: *mut std::ffi::c_void,
+        h_process: *mut std::ffi::c_void,
+    ) -> i32;
+    fn TerminateJobObject(h_job: *mut std::ffi::c_void, u_exit_code: u32) -> i32;
+    fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+}
+
+/// Win32 Job Object 进程树守卫：取消、超时或句柄释放时原子回收整棵 `git.exe` 子进程树
+///（包括 `git-remote-https.exe`、`ssh.exe`、`git-lfs.exe`），防止残留孤儿进程锁死 `.git/index.lock`。
+struct JobTreeGuard {
+    #[cfg(windows)]
+    job_handle: usize,
+}
+
+impl JobTreeGuard {
+    #[cfg(windows)]
+    fn attach(child: &Child) -> Self {
+        let Some(proc_handle) = child.raw_handle() else {
+            return Self { job_handle: 0 };
+        };
+        // SAFETY: 创建匿名本地 Job Object 并设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，失败时安全降级。
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Self { job_handle: 0 };
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok_info = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw const info).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok_info == 0 || AssignProcessToJobObject(job, proc_handle) == 0 {
+                let _ = CloseHandle(job);
+                return Self { job_handle: 0 };
+            }
+            Self {
+                job_handle: job as usize,
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn attach(_child: &Child) -> Self {
+        Self {}
+    }
+
+    fn terminate_tree(&self) {
+        #[cfg(windows)]
+        if self.job_handle != 0 {
+            // SAFETY: `self.job_handle` 为有效 Job Object 句柄，立即终止树内所有子孙进程。
+            unsafe {
+                let _ = TerminateJobObject(self.job_handle as *mut std::ffi::c_void, 1);
+            }
+        }
+    }
+}
+
+impl Drop for JobTreeGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.job_handle != 0 {
+            // SAFETY: 关闭唯一持有的 Job Object 句柄，触发内核级 `KILL_ON_JOB_CLOSE`。
+            unsafe {
+                let _ = CloseHandle(self.job_handle as *mut std::ffi::c_void);
+            }
+            self.job_handle = 0;
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct GitEnvironmentInfo {
@@ -53,7 +189,7 @@ impl GitProcessRunner {
         let out = self
             .run_readonly(Path::new("."), &["--version"], None)
             .await?;
-        let version = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let version = decode_git_slice_lossless(&out.stdout).trim().to_string();
         Ok(GitEnvironmentInfo {
             executable_path: self.git_executable.clone(),
             version,
@@ -68,7 +204,8 @@ impl GitProcessRunner {
         cancel: Option<CancelReceiver>,
     ) -> Result<ProcessOutput> {
         let cmd = self.build_readonly_command(cwd, args);
-        self.spawn_and_collect(cmd, cancel).await
+        self.spawn_and_collect_with_timeout(cmd, cancel, READONLY_GIT_TIMEOUT)
+            .await
     }
 
     pub(crate) fn build_readonly_command<S: AsRef<OsStr>>(
@@ -80,6 +217,34 @@ impl GitProcessRunner {
         cmd.env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "auto");
+        cmd
+    }
+
+    /// 后台静默网络探测 / 自动 Fetch：严格禁用 GCM 系统登录弹窗与 SSH 阻塞口令交互
+    pub async fn run_background_network<S: AsRef<OsStr>>(
+        &self,
+        cwd: &Path,
+        args: &[S],
+        cancel: Option<CancelReceiver>,
+    ) -> Result<ProcessOutput> {
+        let cmd = self.build_background_network_command(cwd, args);
+        self.spawn_and_collect_with_timeout(cmd, cancel, BACKGROUND_NETWORK_TIMEOUT)
+            .await
+    }
+
+    pub(crate) fn build_background_network_command<S: AsRef<OsStr>>(
+        &self,
+        cwd: &Path,
+        args: &[S],
+    ) -> Command {
+        let mut cmd = self.base_command(cwd, args);
+        cmd.env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_ASKPASS", "")
+            .env("SSH_ASKPASS", "")
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("DISPLAY", "gitnest:0")
+            .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
         cmd
     }
 
@@ -104,6 +269,18 @@ impl GitProcessRunner {
         extra_env: &[(&str, &str)],
         cancel: Option<CancelReceiver>,
     ) -> Result<ProcessOutput> {
+        let cmd = self.build_writable_command(cwd, args, askpass_script, extra_env);
+        self.spawn_and_collect_with_timeout(cmd, cancel, WRITABLE_GIT_TIMEOUT)
+            .await
+    }
+
+    pub(crate) fn build_writable_command<S: AsRef<OsStr>>(
+        &self,
+        cwd: &Path,
+        args: &[S],
+        askpass_script: Option<&Path>,
+        extra_env: &[(&str, &str)],
+    ) -> Command {
         let mut cmd = self.base_command(cwd, args);
         cmd.env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "auto");
@@ -112,9 +289,11 @@ impl GitProcessRunner {
         }
         if let Some(script) = askpass_script {
             cmd.env("GIT_ASKPASS", script)
-                .env("SSH_ASKPASS_REQUIRE", "force");
+                .env("SSH_ASKPASS", script)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env("DISPLAY", "gitnest:0");
         }
-        self.spawn_and_collect(cmd, cancel).await
+        cmd
     }
 
     fn base_command<S: AsRef<OsStr>>(&self, cwd: &Path, args: &[S]) -> Command {
@@ -142,11 +321,17 @@ impl GitProcessRunner {
         cmd
     }
 
-    async fn spawn_and_collect(
+    pub(crate) async fn spawn_and_collect_with_timeout(
         &self,
         mut cmd: Command,
         cancel: Option<CancelReceiver>,
+        timeout_limit: Duration,
     ) -> Result<ProcessOutput> {
+        if let Some(ref rx) = cancel
+            && *rx.borrow()
+        {
+            return Err(GitNestError::Cancelled);
+        }
         let child = cmd.spawn().map_err(|err| GitNestError::Git {
             code: "GIT_SPAWN_FAILED".to_string(),
             message: format!(
@@ -155,26 +340,40 @@ impl GitProcessRunner {
             ),
             stderr: None,
         })?;
+        let job_guard = JobTreeGuard::attach(&child);
 
-        let output = if let Some(mut rx) = cancel {
-            if *rx.borrow() {
-                return Err(GitNestError::Cancelled);
-            }
-            tokio::select! {
-                res = child.wait_with_output() => res?,
-                changed = rx.changed() => {
-                    if changed.is_ok() && *rx.borrow() {
-                        return Err(GitNestError::Cancelled);
+        let wait_fut = async {
+            if let Some(mut rx) = cancel {
+                tokio::select! {
+                    res = child.wait_with_output() => res.map_err(GitNestError::from),
+                    _ = rx.changed() => {
+                        job_guard.terminate_tree();
+                        Err(GitNestError::Cancelled)
                     }
-                    return Err(GitNestError::Cancelled);
                 }
+            } else {
+                child.wait_with_output().await.map_err(GitNestError::from)
             }
-        } else {
-            child.wait_with_output().await?
+        };
+
+        let output = match tokio::time::timeout(timeout_limit, wait_fut).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(err)) => {
+                job_guard.terminate_tree();
+                return Err(err);
+            }
+            Err(_) => {
+                job_guard.terminate_tree();
+                return Err(GitNestError::Git {
+                    code: "GIT_TIMEOUT".to_string(),
+                    message: format!("Git 命令执行超时（超过 {} 秒）", timeout_limit.as_secs()),
+                    stderr: None,
+                });
+            }
         };
 
         let status_code = output.status.code().unwrap_or(-1);
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stderr = decode_git_slice_lossless(&output.stderr).trim().to_string();
         if !output.status.success() {
             return Err(GitNestError::Git {
                 code: format!("EXIT_{status_code}"),
@@ -253,6 +452,58 @@ mod tests {
         assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
     }
 
+    #[test]
+    fn background_network_and_askpass_commands_isolate_credentials_properly() {
+        let runner = GitProcessRunner::new();
+        let bg_cmd = runner.build_background_network_command(Path::new("."), &["fetch"]);
+        let bg_envs: Vec<(String, Option<String>)> = bg_cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(bg_envs.contains(&("GCM_INTERACTIVE".to_string(), Some("never".to_string()))));
+        assert!(bg_envs.contains(&("GIT_ASKPASS".to_string(), Some(String::new()))));
+        assert!(bg_envs.contains(&("SSH_ASKPASS".to_string(), Some(String::new()))));
+
+        let askpass = Path::new("C:\\temp\\askpass.cmd");
+        let wr_cmd = runner.build_writable_command(Path::new("."), &["push"], Some(askpass), &[]);
+        let wr_envs: Vec<(String, Option<String>)> = wr_cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(wr_envs.contains(&(
+            "GIT_ASKPASS".to_string(),
+            Some("C:\\temp\\askpass.cmd".to_string())
+        )));
+        assert!(wr_envs.contains(&(
+            "SSH_ASKPASS".to_string(),
+            Some("C:\\temp\\askpass.cmd".to_string())
+        )));
+        assert!(wr_envs.contains(&("SSH_ASKPASS_REQUIRE".to_string(), Some("force".to_string()))));
+        assert!(wr_envs.contains(&("DISPLAY".to_string(), Some("gitnest:0".to_string()))));
+
+        #[cfg(all(windows, target_pointer_width = "64"))]
+        {
+            assert_eq!(std::mem::size_of::<JobObjectBasicLimitInformation>(), 64);
+            assert_eq!(std::mem::size_of::<IoCounters>(), 48);
+            assert_eq!(
+                std::mem::size_of::<JobObjectExtendedLimitInformation>(),
+                144
+            );
+        }
+    }
+
     #[tokio::test]
     async fn inspect_environment_runs_readonly_without_error() {
         let runner = GitProcessRunner::new();
@@ -261,5 +512,31 @@ mod tests {
             .await
             .expect("git --version should succeed");
         assert!(info.version.to_ascii_lowercase().contains("git version"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn timeout_kills_process_tree_via_job_object_cleanly() {
+        let runner = GitProcessRunner::with_executable(PathBuf::from("powershell.exe"));
+        let mut std_cmd = std::process::Command::new("powershell.exe");
+        std_cmd
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 10"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        {
+            use std::os::windows::process::CommandExt;
+            std_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut cmd = Command::from(std_cmd);
+        cmd.kill_on_drop(true);
+        let err = runner
+            .spawn_and_collect_with_timeout(cmd, None, Duration::from_millis(120))
+            .await
+            .expect_err("long command should hit GIT_TIMEOUT");
+        match err {
+            GitNestError::Git { code, .. } => assert_eq!(code, "GIT_TIMEOUT"),
+            other => panic!("unexpected error variant: {other:?}"),
+        }
     }
 }

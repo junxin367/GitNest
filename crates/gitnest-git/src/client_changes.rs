@@ -1,6 +1,9 @@
 use crate::client::{
     GitCliAdapter, is_windows_reserved_device_path, resolve_contained_path, to_verbatim_disk_path,
 };
+use crate::encoding::{
+    decode_git_stream_lossless, decode_raw_file_bytes_lossless, is_probably_binary_bytes,
+};
 use crate::parsers::{parse_commit_log_z, parse_stash_list_z, resolve_git_dir};
 use gitnest_core::{
     CommitFileStat, CommitSummary, DiffMediaPreview, FileHistoryEntry, GitIgnoreScope,
@@ -10,6 +13,13 @@ use std::path::Path;
 
 const PATH_BATCH_CHUNK_SIZE: usize = 150;
 pub const MAX_MEDIA_PREVIEW_BYTES: u64 = 50 * 1024 * 1024;
+pub const MAX_UNTRACKED_TEXT_DIFF_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictWholeFileSide {
+    Ours,
+    Theirs,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IgnorePreflightPreview {
@@ -132,6 +142,8 @@ impl GitCliAdapter {
         }
         let ctx_arg = format!("-U{context_lines}");
         let mut args: Vec<String> = vec![
+            "-c".into(),
+            "core.quotepath=false".into(),
             "diff".into(),
             "--no-ext-diff".into(),
             "--src-prefix=a/".into(),
@@ -146,7 +158,78 @@ impl GitCliAdapter {
             args.push(rel.into());
         }
         let out = self.runner.run_readonly(worktree_path, &args, None).await?;
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(decode_git_stream_lossless(out.stdout))
+    }
+
+    /// 单次全仓批量检索已暂存 / 未暂存 Unified Diff 与未跟踪文本内容，避免按文件循环派生上百个 `git.exe` 子进程
+    pub async fn search_working_diff_content(
+        &self,
+        worktree_path: &Path,
+        has_staged: bool,
+        has_unstaged: bool,
+        untracked_paths: &[String],
+        query: &str,
+    ) -> std::collections::HashMap<String, String> {
+        let kw = query.trim().to_lowercase();
+        let mut out = std::collections::HashMap::new();
+        if kw.is_empty() {
+            return out;
+        }
+        let staged_fut = async {
+            if has_staged {
+                self.read_working_diff_patch(worktree_path, None, true, false, 1)
+                    .await
+                    .ok()
+            } else {
+                None
+            }
+        };
+        let unstaged_fut = async {
+            if has_unstaged {
+                self.read_working_diff_patch(worktree_path, None, false, false, 1)
+                    .await
+                    .ok()
+            } else {
+                None
+            }
+        };
+        let (staged_patch, unstaged_patch) = tokio::join!(staged_fut, unstaged_fut);
+        if let Some(ref patch) = staged_patch {
+            collect_unified_diff_search_matches("Staged", patch, &kw, &mut out);
+        }
+        if let Some(ref patch) = unstaged_patch {
+            collect_unified_diff_search_matches("Unstaged", patch, &kw, &mut out);
+        }
+        for rel in untracked_paths.iter().take(150) {
+            if classify_media_extension(rel).is_some() {
+                continue;
+            }
+            let Ok(full) = resolve_contained_path(worktree_path, rel) else {
+                continue;
+            };
+            let verbatim = to_verbatim_disk_path(&full);
+            let Ok(meta) = tokio::fs::symlink_metadata(&verbatim).await else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > 1_048_576 {
+                continue;
+            }
+            let Ok(bytes) = tokio::fs::read(&verbatim).await else {
+                continue;
+            };
+            if is_probably_binary_bytes(&bytes) {
+                continue;
+            }
+            let text = decode_raw_file_bytes_lossless(&bytes);
+            for line in text.lines() {
+                if line.to_lowercase().contains(&kw) {
+                    let snippet: String = line.trim().chars().take(64).collect();
+                    out.insert(format!("Untracked:{rel}"), snippet);
+                    break;
+                }
+            }
+        }
+        out
     }
 
     pub async fn inspect_change_media_preview(
@@ -204,13 +287,19 @@ impl GitCliAdapter {
     ) -> Result<String> {
         let full = resolve_contained_path(worktree_path, relative_path)?;
         let verbatim = to_verbatim_disk_path(&full);
-        let bytes = tokio::fs::read(&verbatim).await?;
-        if bytes.iter().take(8000).any(|&b| b == 0) {
+        let meta = tokio::fs::symlink_metadata(&verbatim).await?;
+        if meta.len() > MAX_UNTRACKED_TEXT_DIFF_BYTES {
             return Ok(format!(
                 "diff --git a/{relative_path} b/{relative_path}\nnew file mode 100644\nBinary files /dev/null and b/{relative_path} differ\n"
             ));
         }
-        let text = String::from_utf8_lossy(&bytes);
+        let bytes = tokio::fs::read(&verbatim).await?;
+        if is_probably_binary_bytes(&bytes) {
+            return Ok(format!(
+                "diff --git a/{relative_path} b/{relative_path}\nnew file mode 100644\nBinary files /dev/null and b/{relative_path} differ\n"
+            ));
+        }
+        let text = decode_raw_file_bytes_lossless(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         let count = lines.len();
         if count == 0 {
@@ -238,7 +327,7 @@ impl GitCliAdapter {
         let full = resolve_contained_path(worktree_path, relative_path)?;
         let verbatim = to_verbatim_disk_path(&full);
         let bytes = tokio::fs::read(&verbatim).await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(decode_raw_file_bytes_lossless(&bytes))
     }
 
     /// 将冲突解决结果写回磁盘并自动 `git add` 标记已解决
@@ -253,6 +342,48 @@ impl GitCliAdapter {
         tokio::fs::write(&verbatim, resolved_content.as_bytes()).await?;
         self.stage_paths(worktree_path, &[relative_path.to_string()])
             .await
+    }
+
+    /// 整文件级冲突解决（采用当前分支 Ours `:2:` 或采用传入分支 Theirs `:3:`，兼容修改/删除冲突）
+    pub async fn resolve_conflict_whole_file(
+        &self,
+        worktree_path: &Path,
+        relative_path: &str,
+        side: ConflictWholeFileSide,
+    ) -> Result<()> {
+        let _ = resolve_contained_path(worktree_path, relative_path)?;
+        let (stage_num, checkout_flag) = match side {
+            ConflictWholeFileSide::Ours => (2, "--ours"),
+            ConflictWholeFileSide::Theirs => (3, "--theirs"),
+        };
+        let stage_spec = format!(":{stage_num}:{relative_path}");
+        let stage_exists = self
+            .runner
+            .run_readonly(worktree_path, &["cat-file", "-e", &stage_spec], None)
+            .await
+            .is_ok();
+        if stage_exists {
+            self.runner
+                .run_writable(
+                    worktree_path,
+                    &["checkout", checkout_flag, "--", relative_path],
+                    None,
+                    None,
+                )
+                .await?;
+            self.stage_paths(worktree_path, &[relative_path.to_string()])
+                .await
+        } else {
+            self.runner
+                .run_writable(
+                    worktree_path,
+                    &["rm", "--force", "--ignore-unmatch", "--", relative_path],
+                    None,
+                    None,
+                )
+                .await
+                .map(|_| ())
+        }
     }
 
     /// 兼容旧调用签名的单文件历史读取
@@ -363,7 +494,7 @@ impl GitCliAdapter {
             args.push(prev.to_string());
         }
         let out = self.runner.run_readonly(worktree_path, &args, None).await?;
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(decode_git_stream_lossless(out.stdout))
     }
 
     pub async fn read_stashes(&self, worktree_path: &Path) -> Result<Vec<StashEntry>> {
@@ -420,7 +551,7 @@ impl GitCliAdapter {
                     .await?
             }
         };
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(decode_git_stream_lossless(out.stdout))
     }
 
     pub async fn stage_paths(&self, worktree_path: &Path, paths: &[String]) -> Result<()> {
@@ -740,6 +871,93 @@ impl GitCliAdapter {
     }
 }
 
+fn unquote_git_header_path(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches('\r').trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn collect_unified_diff_search_matches(
+    section_prefix: &str,
+    unified_patch: &str,
+    query_lower: &str,
+    out: &mut std::collections::HashMap<String, String>,
+) {
+    if query_lower.is_empty() {
+        return;
+    }
+    let mut current_path: Option<String> = None;
+    let mut old_header_path: Option<String> = None;
+    let mut in_hunk = false;
+    let mut matched_current = false;
+
+    for raw_line in unified_patch.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            in_hunk = false;
+            matched_current = false;
+            old_header_path = None;
+            current_path = rest
+                .rsplit_once(" b/")
+                .map(|(_, b)| unquote_git_header_path(b))
+                .filter(|p| !p.is_empty());
+            continue;
+        }
+        if !in_hunk {
+            if let Some(rest) = line.strip_prefix("--- ") {
+                let clean = unquote_git_header_path(rest);
+                if clean != "/dev/null" {
+                    old_header_path = Some(
+                        clean
+                            .strip_prefix("a/")
+                            .unwrap_or(clean.as_str())
+                            .to_string(),
+                    );
+                }
+            } else if let Some(rest) = line.strip_prefix("+++ ") {
+                let clean = unquote_git_header_path(rest);
+                if clean == "/dev/null" {
+                    if old_header_path.is_some() {
+                        current_path = old_header_path.clone();
+                    }
+                } else {
+                    current_path = Some(
+                        clean
+                            .strip_prefix("b/")
+                            .unwrap_or(clean.as_str())
+                            .to_string(),
+                    );
+                }
+            } else if line.starts_with("@@ ") {
+                in_hunk = true;
+            }
+            continue;
+        }
+        if matched_current {
+            continue;
+        }
+        if (line.starts_with('+') || line.starts_with('-') || line.starts_with(' '))
+            && let Some(ref rel) = current_path
+        {
+            if classify_media_extension(rel).is_some() {
+                matched_current = true;
+                continue;
+            }
+            let content = &line[1..];
+            if content.to_lowercase().contains(query_lower) {
+                let snippet: String = content.trim().chars().take(64).collect();
+                out.insert(format!("{section_prefix}:{rel}"), snippet);
+                matched_current = true;
+            }
+        }
+    }
+}
+
 fn parse_numstat_z(raw: &[u8]) -> Vec<CommitFileStat> {
     let text = String::from_utf8_lossy(raw);
     let mut tokens = text.split('\0').peekable();
@@ -950,6 +1168,35 @@ mod tests {
         assert!(std::fs::symlink_metadata(&con_verbatim).is_err());
 
         let _ = std::fs::remove_dir_all(&to_verbatim_disk_path(&tmp_dir));
+    }
+
+    #[test]
+    fn collect_unified_diff_search_matches_handles_multi_file_deleted_and_utf8_paths() {
+        let patch = concat!(
+            "diff --git a/src/main.rs b/src/main.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/main.rs\n",
+            "+++ b/src/main.rs\n",
+            "@@ -1,2 +1,3 @@\n",
+            " fn init() {}\n",
+            "+    let token_secret = compute_token();\n",
+            "diff --git a/docs/旧说明.md b/docs/旧说明.md\n",
+            "deleted file mode 100644\n",
+            "--- a/docs/旧说明.md\n",
+            "+++ /dev/null\n",
+            "@@ -1,2 +0,0 @@\n",
+            "-legacy TOKEN_SECRET migration note\n"
+        );
+        let mut map = std::collections::HashMap::new();
+        collect_unified_diff_search_matches("Unstaged", patch, "token_secret", &mut map);
+        assert_eq!(
+            map.get("Unstaged:src/main.rs").map(String::as_str),
+            Some("let token_secret = compute_token();")
+        );
+        assert_eq!(
+            map.get("Unstaged:docs/旧说明.md").map(String::as_str),
+            Some("legacy TOKEN_SECRET migration note")
+        );
     }
 }
 

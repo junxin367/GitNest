@@ -323,7 +323,7 @@ impl WorkspaceRuntime {
             }
             if self
                 .git
-                .fetch(&path, Some(&rem.name), true, Some(rx.clone()))
+                .fetch_background(&path, Some(&rem.name), true, Some(rx.clone()))
                 .await
                 .is_ok()
             {
@@ -388,6 +388,57 @@ impl WorkspaceRuntime {
             .await
             .map(|b| b.to_vec())
             .map_err(|e| format!("读取响应字节流失败：{e}"))
+    }
+
+    /// 异步流式下载更新安装包并落盘到临时文件（避免整包常驻内存或同步 `std::fs::write` 阻塞）
+    pub async fn http_download_to_file_streaming(
+        &self,
+        url: &str,
+        part_path: &Path,
+        timeout_secs: u64,
+        mut on_chunk: impl FnMut(&[u8], u64) + Send,
+    ) -> std::result::Result<u64, String> {
+        use tokio::io::AsyncWriteExt as _;
+        if let Some(parent) = part_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("创建更新下载目录失败：{e}"))?;
+        }
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(timeout_secs))
+            .user_agent("GitNest-Desktop/0.0.3")
+            .build()
+            .map_err(|e| format!("初始化网络请求失败：{e}"))?;
+        let mut resp = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("网络请求失败：{e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("请求失败（HTTP {}）。", resp.status()));
+        }
+        let mut file = tokio::fs::File::create(part_path)
+            .await
+            .map_err(|e| format!("创建临时安装包失败：{e}"))?;
+        let mut written: u64 = 0;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("读取安装包数据块失败：{e}"))?
+        {
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| format!("写入临时安装包失败：{e}"))?;
+            written += chunk.len() as u64;
+            on_chunk(&chunk, written);
+        }
+        file.flush()
+            .await
+            .map_err(|e| format!("刷新临时安装包缓冲失败：{e}"))?;
+        file.sync_all()
+            .await
+            .map_err(|e| format!("同步临时安装包到磁盘失败：{e}"))?;
+        Ok(written)
     }
 }
 

@@ -396,7 +396,7 @@ pub fn parse_commit_log_z(bytes: &[u8]) -> Vec<CommitSummary> {
         if raw.is_empty() {
             continue;
         }
-        let text = String::from_utf8_lossy(raw);
+        let text = crate::encoding::decode_git_slice_lossless(raw);
         let parts: Vec<&str> = text.split('\x1f').collect();
         let Some(hash) = parts.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
             continue;
@@ -471,7 +471,7 @@ pub fn parse_for_each_ref_branches(
     bytes: &[u8],
     worktree_branches: &HashMap<String, String>,
 ) -> Vec<BranchInfo> {
-    let text = String::from_utf8_lossy(bytes);
+    let text = crate::encoding::decode_git_slice_lossless(bytes);
     let mut branches = Vec::new();
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
@@ -536,7 +536,7 @@ pub fn parse_stash_list_z(bytes: &[u8]) -> Vec<StashEntry> {
         if raw.is_empty() {
             continue;
         }
-        let text = String::from_utf8_lossy(raw);
+        let text = crate::encoding::decode_git_slice_lossless(raw);
         let mut parts = text.split('\x1f');
         let Some(stash_ref) = parts.next().filter(|s| !s.is_empty()) else {
             continue;
@@ -557,7 +557,7 @@ pub fn parse_stash_list_z(bytes: &[u8]) -> Vec<StashEntry> {
 
 /// 解析单次提交详情元数据与 `--numstat -z` 文件统计
 pub fn parse_commit_detail(meta_bytes: &[u8], numstat_bytes: &[u8]) -> Option<CommitDetail> {
-    let meta = String::from_utf8_lossy(meta_bytes);
+    let meta = crate::encoding::decode_git_slice_lossless(meta_bytes);
     let mut fields = meta.split('\x1f');
     let hash = fields.next()?.trim().to_string();
     if hash.is_empty() {

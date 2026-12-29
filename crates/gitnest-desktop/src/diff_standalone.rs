@@ -5,10 +5,13 @@ use crate::diff_workbench::{
     preferred_preserved_section,
 };
 use crate::icons::{
-    icon_close, icon_external, icon_file_code, icon_history, icon_maximize, icon_minimize,
-    icon_minus, icon_plus, icon_restore, icon_search, icon_undo,
+    icon_close, icon_copy, icon_file_code, icon_history, icon_maximize, icon_minimize, icon_minus,
+    icon_plus, icon_restore, icon_search, icon_undo,
 };
-use crate::menu_popover::{MENU_SURFACE_WIDTH_PX, render_external_tool_badge};
+use crate::menu_popover::{
+    GnContextMenuExt as _, GnMenu as PopupMenu, GnMenuItem as PopupMenuItem, MENU_SURFACE_WIDTH_PX,
+    attach_open_in_file_submenu,
+};
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::{
     CONTROL_H_COMPACT, CONTROL_H_REGULAR, GnButtonCursorExt as _, RADIUS_MD,
@@ -37,7 +40,6 @@ use gpui_kit::component::{
         DiffState,
     },
     input::{Input, InputEvent, InputState},
-    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     notification::NotificationType,
     resizable::{h_resizable, resizable_panel},
     scroll::ScrollableElement as _,
@@ -412,7 +414,7 @@ impl StandaloneDiffWindow {
         self._diff_task = Some(cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
-                    rt.block_on(async {
+                    let loaded = rt.block_on(async {
                         if section != StagingSection::Conflicted
                             && let Some(m) = rt.inspect_media_preview(&target, &path).await
                         {
@@ -429,7 +431,19 @@ impl StandaloneDiffWindow {
                                 .await?;
                             Ok((None, patch, false))
                         }
-                    })
+                    })?;
+                    let (media, raw, is_conflict) = loaded;
+                    let (files, _) = if media.is_none() {
+                        crate::diff_workbench::parse_guarded_diff_files(
+                            &path,
+                            is_conflict,
+                            &raw,
+                            false,
+                        )
+                    } else {
+                        (Vec::new(), None)
+                    };
+                    Ok::<_, gitnest_core::GitNestError>((media, raw, is_conflict, files))
                 })
                 .await;
 
@@ -439,11 +453,11 @@ impl StandaloneDiffWindow {
                 }
                 view.diff_loading = false;
                 match res {
-                    Ok((Some(media), _, _)) => {
+                    Ok((Some(media), _, _, _)) => {
                         view.selected_media = Some(media);
                         view.last_patch = None;
                     }
-                    Ok((None, raw, is_conflict)) => {
+                    Ok((None, raw, is_conflict, files)) => {
                         view.selected_media = None;
                         let unchanged =
                             view.last_patch
@@ -452,13 +466,6 @@ impl StandaloneDiffWindow {
                                     *old_c == is_conflict && old_p == &entry.path && old_raw == &raw
                                 });
                         if !unchanged {
-                            let files = if is_conflict {
-                                DiffFile::parse_conflicts(entry.path.clone(), &raw)
-                                    .map(|f| vec![f])
-                                    .unwrap_or_default()
-                            } else {
-                                DiffFile::parse(&raw).unwrap_or_default()
-                            };
                             view.diff_state.update(cx, |d, cx| {
                                 let anchor = d
                                     .top_visible_line(DiffSide::Modified)
@@ -507,7 +514,7 @@ impl StandaloneDiffWindow {
         self._diff_task = Some(cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_spawn(async move {
-                    rt.block_on(async {
+                    let loaded = rt.block_on(async {
                         if section != StagingSection::Conflicted
                             && let Some(m) = rt.inspect_media_preview(&target, &path).await
                         {
@@ -524,7 +531,19 @@ impl StandaloneDiffWindow {
                                 .await?;
                             Ok((None, patch, false))
                         }
-                    })
+                    })?;
+                    let (media, raw, is_conflict) = loaded;
+                    let (files, _) = if media.is_none() {
+                        crate::diff_workbench::parse_guarded_diff_files(
+                            &path,
+                            is_conflict,
+                            &raw,
+                            false,
+                        )
+                    } else {
+                        (Vec::new(), None)
+                    };
+                    Ok::<_, gitnest_core::GitNestError>((media, raw, is_conflict, files))
                 })
                 .await;
 
@@ -534,18 +553,11 @@ impl StandaloneDiffWindow {
                 }
                 view.diff_loading = false;
                 match res {
-                    Ok((Some(media), _, _)) => {
+                    Ok((Some(media), _, _, _)) => {
                         view.selected_media = Some(media);
                         view.last_patch = None;
                     }
-                    Ok((None, raw, is_conflict)) => {
-                        let files = if is_conflict {
-                            DiffFile::parse_conflicts(entry.path.clone(), &raw)
-                                .map(|f| vec![f])
-                                .unwrap_or_default()
-                        } else {
-                            DiffFile::parse(&raw).unwrap_or_default()
-                        };
+                    Ok((None, raw, is_conflict, files)) => {
                         view.diff_state.update(cx, |d, cx| {
                             d.set_files(files, cx);
                         });
@@ -870,9 +882,125 @@ impl StandaloneDiffWindow {
             })
             .unwrap_or_default();
         let app_view = self.app_entity.clone();
+        let app_tests = self.app_entity.clone();
         let repo_id_view = self.target.repository_id.clone();
+        let target_tests = self.target.clone();
         let rt_ref = Arc::clone(&self.runtime);
         let t_ref = self.target.clone();
+
+        let sections_meta = [
+            (StagingSection::Conflicted, "冲突"),
+            (StagingSection::Staged, "已暂存"),
+            (StagingSection::Unstaged, "未暂存"),
+            (StagingSection::Untracked, "未跟踪"),
+        ];
+        let mut section_blocks: Vec<AnyElement> = Vec::new();
+        let mut global_ix = 0usize;
+        for (sec, sec_title) in sections_meta {
+            let group_items: Vec<ChangedPath> = changes
+                .iter()
+                .filter(|c| match sec {
+                    StagingSection::Conflicted => c.is_conflicted(),
+                    StagingSection::Staged => c.is_staged(),
+                    StagingSection::Unstaged => c.is_unstaged(),
+                    StagingSection::Untracked => c.is_untracked(),
+                })
+                .cloned()
+                .collect();
+            if group_items.is_empty() {
+                continue;
+            }
+            let collapsed = self.collapsed_sections.contains(&sec);
+            let count = group_items.len();
+            let mut total_add = 0u32;
+            let mut total_del = 0u32;
+            let mut has_text_stat = false;
+            for item in &group_items {
+                if item.is_binary {
+                    continue;
+                }
+                let (a_opt, d_opt) = if sec == StagingSection::Staged {
+                    (item.staged_additions, item.staged_deletions)
+                } else {
+                    (item.unstaged_additions, item.unstaged_deletions)
+                };
+                if let (Some(a), Some(d)) = (a_opt, d_opt) {
+                    total_add += a;
+                    total_del += d;
+                    has_text_stat = true;
+                }
+            }
+            let header = div()
+                .id(SharedString::from(format!("sd-sec-hdr-{sec:?}")))
+                .test_support()
+                .h(px(28.))
+                .px_2()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.surface_hover))
+                .flex()
+                .items_center()
+                .justify_between()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.collapsed_sections.remove(&sec) {
+                        this.collapsed_sections.insert(sec);
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .child(
+                            Icon::new(if collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .with_size(px(12.))
+                            .text_color(p.muted),
+                        )
+                        .child(div().font_semibold().text_color(p.muted).child(sec_title))
+                        .when(sec != StagingSection::Conflicted && has_text_stat, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .font_family("Cascadia Code")
+                                    .child(div().text_color(p.green).child(format!("+{total_add}")))
+                                    .child(div().text_color(p.red).child(format!("-{total_del}"))),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .min_w(px(20.))
+                        .h(px(18.))
+                        .px_1p5()
+                        .rounded(px(999.))
+                        .bg(p.surface_3)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.))
+                        .text_color(p.muted)
+                        .child(count.to_string()),
+                );
+
+            let mut block = div().flex().flex_col().gap_0p5().child(header);
+            if !collapsed {
+                let rows = group_items.into_iter().map(|c| {
+                    let row_ix = global_ix;
+                    global_ix += 1;
+                    self.render_sidebar_file_row(row_ix, c, file_view, p, cx)
+                });
+                block = block.children(rows);
+            }
+            section_blocks.push(block.into_any_element());
+        }
 
         div()
             .id("sd-file-sidebar")
@@ -888,7 +1016,7 @@ impl StandaloneDiffWindow {
                     .h(px(48.))
                     .pl_3()
                     .pr_2()
-                    .gap_2()
+                    .gap_1p5()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -910,6 +1038,28 @@ impl StandaloneDiffWindow {
                                 .cleanable(true)
                                 .prefix(Icon::new(IconName::Search).with_size(px(14.))),
                         ),
+                    )
+                    .child(
+                        flat_icon_button("sd-toggle-hide-tests", CONTROL_H_COMPACT, hide_tests, cx)
+                            .icon(
+                                Icon::new(if hide_tests {
+                                    IconName::Eye
+                                } else {
+                                    IconName::EyeOff
+                                })
+                                .small(),
+                            )
+                            .tooltip(if hide_tests {
+                                "查看 test 文件"
+                            } else {
+                                "不查看 test 文件"
+                            })
+                            .on_click(cx.listener(move |this, _, win, cx| {
+                                let _ = app_tests.update(cx, |app, cx| {
+                                    app.toggle_repo_hide_test_files(&target_tests, win, cx);
+                                });
+                                this.sync_with_runtime(win, cx);
+                            })),
                     )
                     .child(
                         flat_icon_button(
@@ -969,16 +1119,11 @@ impl StandaloneDiffWindow {
                     .pl_1p5()
                     .py_1p5()
                     .pr(px(SCROLLBAR_SAFE_GUTTER_PX))
-                    .gap_0p5()
+                    .gap_1()
                     .flex()
                     .flex_col()
                     .overflow_y_scrollbar()
-                    .children(
-                        changes
-                            .into_iter()
-                            .enumerate()
-                            .map(|(ix, c)| self.render_sidebar_file_row(ix, c, file_view, p, cx)),
-                    ),
+                    .children(section_blocks),
             )
     }
 
@@ -1145,7 +1290,7 @@ impl StandaloneDiffWindow {
     }
 
     fn attach_standalone_file_context_menu<
-        E: InteractiveElement + Styled + gpui_kit::component::menu::ContextMenuExt + Element + 'static,
+        E: InteractiveElement + Styled + crate::menu_popover::GnContextMenuExt + Element + 'static,
     >(
         &self,
         row: E,
@@ -1194,23 +1339,26 @@ impl StandaloneDiffWindow {
                 let t1 = target.clone();
                 let rp1 = rel_path.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("忽略此文件").on_click(move |_, win, cx| {
-                        let _ = ae1.update(cx, |app, cx| {
-                            app.open_ignore_dialog_with_scope(
-                                t1.clone(),
-                                rp1.clone(),
-                                GitIgnoreScope::ExactFile,
-                                win,
-                                cx,
-                            );
-                        });
-                    }),
+                    PopupMenuItem::new("忽略此文件")
+                        .icon(IconName::EyeOff)
+                        .on_click(move |_, win, cx| {
+                            let _ = ae1.update(cx, |app, cx| {
+                                app.open_ignore_dialog_with_scope(
+                                    t1.clone(),
+                                    rp1.clone(),
+                                    GitIgnoreScope::ExactFile,
+                                    win,
+                                    cx,
+                                );
+                            });
+                        }),
                 );
                 let ae2 = app_ent.clone();
                 let t2 = target.clone();
                 let rp2 = rel_path.clone();
                 menu = menu.item(
                     PopupMenuItem::new("忽略所在目录")
+                        .icon(IconName::Folder)
                         .disabled(!has_parent)
                         .on_click(move |_, win, cx| {
                             if has_parent {
@@ -1231,6 +1379,7 @@ impl StandaloneDiffWindow {
                 let rp3 = rel_path.clone();
                 menu = menu.item(
                     PopupMenuItem::new("忽略同扩展名文件")
+                        .icon(icon_file_code().small())
                         .disabled(!has_ext)
                         .on_click(move |_, win, cx| {
                             if has_ext {
@@ -1249,63 +1398,25 @@ impl StandaloneDiffWindow {
             }
             let rp_copy = rel_path.clone();
             menu = menu
-                .separator()
                 .item(
-                    PopupMenuItem::new("复制相对路径").on_click(move |_, win, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(rp_copy.clone()));
-                        win.push_notification(
-                            (
-                                NotificationType::Success,
-                                format!("已复制文件路径：{rp_copy}"),
-                            ),
-                            cx,
-                        );
-                    }),
-                );
+                    PopupMenuItem::new("复制相对路径")
+                        .icon(icon_copy().small())
+                        .on_click(move |_, win, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(rp_copy.clone()));
+                            win.push_notification(
+                                (
+                                    NotificationType::Success,
+                                    format!("已复制文件路径：{rp_copy}"),
+                                ),
+                                cx,
+                            );
+                        }),
+                )
+                .separator();
             let abs_path = wt_root
                 .as_ref()
                 .map(|r| r.join(rel_path.replace('/', "\\")));
-            let entries_sub = open_in_entries.clone();
-            menu.submenu_with_icon(
-                Some(icon_external().with_size(px(14.))),
-                "打开方式",
-                window,
-                cx,
-                move |mut sub, _, _| {
-                    sub = sub
-                        .min_w(px(MENU_SURFACE_WIDTH_PX))
-                        .max_w(px(MENU_SURFACE_WIDTH_PX));
-                    if let Some(full) = abs_path.clone() {
-                        for entry in &entries_sub {
-                            let k = entry.kind;
-                            let exe = entry.executable.clone();
-                            let lbl = entry.label;
-                            let fp = full.clone();
-                            sub = sub.item(
-                                PopupMenuItem::element(move |_, _| {
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(render_external_tool_badge(k, exe.as_deref()))
-                                        .child(lbl)
-                                })
-                                .on_click(move |_, win, cx| {
-                                    if let Err(err) = ExternalToolLauncher::open_file(k, &fp) {
-                                        win.push_notification(
-                                            (NotificationType::Error, err.to_string()),
-                                            cx,
-                                        );
-                                    }
-                                }),
-                            );
-                        }
-                    } else {
-                        sub = sub.item(PopupMenuItem::new("未检测到可用应用").disabled(true));
-                    }
-                    sub
-                },
-            )
+            attach_open_in_file_submenu(menu, abs_path, open_in_entries.clone(), window, cx)
         })
         .into_any_element()
     }

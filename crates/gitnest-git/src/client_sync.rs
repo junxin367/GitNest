@@ -54,6 +54,29 @@ impl GitCliAdapter {
             .map(|_| ())
     }
 
+    /// 后台静默自动 Fetch：禁用 GCM 登录弹窗与 SSH 口令交互，避免打断用户前台操作
+    pub async fn fetch_background(
+        &self,
+        worktree_path: &Path,
+        remote: Option<&str>,
+        prune: bool,
+        cancel: Option<CancelReceiver>,
+    ) -> Result<()> {
+        let mut args = vec!["fetch".to_string()];
+        if prune {
+            args.push("--prune".to_string());
+        }
+        if let Some(r) = remote {
+            args.push(r.to_string());
+        } else {
+            args.push("--all".to_string());
+        }
+        self.runner
+            .run_background_network(worktree_path, &args, cancel)
+            .await
+            .map(|_| ())
+    }
+
     pub async fn pull_ff_only(
         &self,
         worktree_path: &Path,
@@ -118,7 +141,7 @@ impl GitCliAdapter {
         let rem = remote.unwrap_or("origin");
         let out = self
             .runner
-            .run_readonly(
+            .run_background_network(
                 worktree_path,
                 &["ls-remote", "--heads", "--refs", rem],
                 None,

@@ -20,10 +20,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{ActiveMainSurface, GitNestApp};
+use crate::app_icons::{OpenInEntry, build_open_in_entries};
 use crate::icons::{
     icon_branch, icon_check, icon_commit, icon_filter, icon_folder, icon_history, icon_plus,
     icon_repository, icon_warning, icon_worktree,
 };
+use crate::menu_popover::GnContextMenuExt as _;
+use crate::sidebar::{build_sidebar_row_context_menu, is_workspace_root_repository};
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::{
     CONTROL_H_COMPACT, CONTROL_H_LARGE, CONTROL_H_REGULAR, RADIUS_LG, RADIUS_MD,
@@ -41,7 +44,6 @@ pub enum WorkspaceRowTone {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspacePillTone {
-    Neutral,
     Blue,
     Green,
     Yellow,
@@ -411,7 +413,6 @@ fn skeleton_bar(w: f32, h: f32, r: f32, p: GitNestPalette) -> Div {
 
 fn pill_colors(tone: WorkspacePillTone, p: GitNestPalette) -> (Hsla, Hsla) {
     match tone {
-        WorkspacePillTone::Neutral => (p.surface_3, p.muted),
         WorkspacePillTone::Blue => (p.blue_soft, p.blue),
         WorkspacePillTone::Green => (p.green_soft, p.green),
         WorkspacePillTone::Yellow => (p.yellow_soft, p.yellow),
@@ -1055,7 +1056,7 @@ impl GitNestApp {
                         cx,
                     ))
                 } else {
-                    el.child(render_repository_status_table(
+                    el.child(self.render_repository_status_table(
                         "ws-ov-row",
                         rows,
                         selected_target,
@@ -1284,7 +1285,7 @@ impl GitNestApp {
                     .child(if status_rows.is_empty() {
                         render_configured_empty_scan_state(p).into_any_element()
                     } else {
-                        render_repository_status_table("ws-repo-row", status_rows, None, p, cx)
+                        self.render_repository_status_table("ws-repo-row", status_rows, None, p, cx)
                             .into_any_element()
                     }),
             )
@@ -1620,195 +1621,306 @@ fn render_collection_summary_cards(ws: &Workspace, p: GitNestPalette) -> impl In
         ))
 }
 
-fn render_repository_status_table(
+impl GitNestApp {
+    fn render_repository_status_table(
+        &self,
+        id_prefix: &'static str,
+        rows: Vec<OverviewTargetRow>,
+        selected_target: Option<RepositoryTarget>,
+        p: GitNestPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let total = rows.len();
+        let ws = &self.runtime_snap.workspace;
+        let busy = self.workspace_busy_op.is_some();
+        let tools = Arc::new(build_open_in_entries(&self.discovered_tools));
+        let root_wt_ids: HashSet<String> = ws
+            .worktrees
+            .iter()
+            .filter(|wt| is_workspace_root_repository(ws, wt))
+            .map(|wt| wt.id.clone())
+            .collect();
+        let root_wt_ids = Arc::new(root_wt_ids);
+        let entity = cx.entity().clone();
+
+        let header = div()
+            .min_h(px(CONTROL_H_REGULAR))
+            .px_4()
+            .bg(p.surface_2)
+            .border_b_1()
+            .border_color(p.border_soft)
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .font_semibold()
+            .text_color(p.muted)
+            .child(div().flex_1().min_w_0().child("仓库"))
+            .child(div().flex_1().min_w_0().child("分支"))
+            .child(div().w(px(104.)).flex_shrink_0().child("工作区"))
+            .child(div().w(px(104.)).flex_shrink_0().child("远程同步"));
+
+        if total > 24 {
+            let rows_arc = Arc::new(rows);
+            let scroll_handle = self.workspace_matrix_scroll_handle.clone();
+            div().w_full().flex().flex_col().child(header).child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(648.))
+                    .overflow_hidden()
+                    .child(
+                        uniform_list(
+                            SharedString::from(format!("{id_prefix}-uniform-list")),
+                            total,
+                            move |range: std::ops::Range<usize>, _window, _cx| {
+                                range
+                                    .filter_map(|ix| {
+                                        let row = rows_arc.get(ix)?;
+                                        Some(render_single_repository_status_row(
+                                            id_prefix,
+                                            ix,
+                                            total,
+                                            row,
+                                            selected_target.as_ref(),
+                                            root_wt_ids.contains(&row.target.worktree_id),
+                                            busy,
+                                            &tools,
+                                            entity.clone(),
+                                            p,
+                                        ))
+                                    })
+                                    .collect()
+                            },
+                        )
+                        .size_full()
+                        .track_scroll(&scroll_handle),
+                    )
+                    .vertical_scrollbar(&scroll_handle),
+            )
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(header)
+                .children(rows.iter().enumerate().map(|(ix, row)| {
+                    render_single_repository_status_row(
+                        id_prefix,
+                        ix,
+                        total,
+                        row,
+                        selected_target.as_ref(),
+                        root_wt_ids.contains(&row.target.worktree_id),
+                        busy,
+                        &tools,
+                        entity.clone(),
+                        p,
+                    )
+                }))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_single_repository_status_row(
     id_prefix: &'static str,
-    rows: Vec<OverviewTargetRow>,
-    selected_target: Option<RepositoryTarget>,
+    ix: usize,
+    total: usize,
+    row: &OverviewTargetRow,
+    selected_target: Option<&RepositoryTarget>,
+    is_root_repo: bool,
+    busy: bool,
+    tools: &Arc<Vec<OpenInEntry>>,
+    entity: Entity<GitNestApp>,
     p: GitNestPalette,
-    cx: &mut Context<GitNestApp>,
-) -> Div {
-    let total = rows.len();
-    div()
+) -> AnyElement {
+    let is_sel = selected_target == Some(&row.target);
+    let is_last = ix + 1 == total;
+    let state_label = workspace_status_label(row.snapshot.as_ref());
+    let sync_text = workspace_sync_label(row.snapshot.as_ref());
+    let row_tone = snapshot_row_tone(row.snapshot.as_ref());
+    let pill_tone = snapshot_pill_tone(row.snapshot.as_ref());
+    let (pill_bg, pill_fg) = pill_colors(pill_tone, p);
+    let dot_opt = row_dot_color(row_tone, p);
+    let wt_path_opt = row.worktree_path.clone();
+    let path_label = row
+        .worktree_path
+        .clone()
+        .unwrap_or_else(|| "路径不可用".to_string());
+    let target_click = row.target.clone();
+    let target_menu = row.target.clone();
+    let repo_name_menu = row.display_name.clone();
+    let tools_menu = (**tools).clone();
+    let ent_click = entity.clone();
+    let ent_menu = entity;
+    let row_aria = format!(
+        "{}，分支 {}，工作区 {}，同步 {}",
+        row.display_name, row.branch, state_label, sync_text
+    );
+
+    let base_row = div()
+        .id(SharedString::from(format!("{id_prefix}-{ix}")))
+        .test_support()
+        .aria_label(row_aria)
+        .relative()
         .w_full()
+        .h(px(54.))
+        .px_4()
+        .when(!is_last, |el| el.border_b_1().border_color(p.border_soft))
+        .bg(if is_sel {
+            p.accent_soft
+        } else {
+            transparent_black()
+        })
+        .when(!is_sel, |el| el.hover(|s| s.bg(p.surface_hover)))
+        .cursor_pointer()
         .flex()
-        .flex_col()
+        .items_center()
+        .gap_2()
+        .on_click(move |_, window, cx| {
+            let tgt = target_click.clone();
+            ent_click.update(cx, |app, cx| {
+                app.activate_repository_target(tgt, window, cx);
+            });
+        })
+        .when(is_sel, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.))
+                    .bg(p.accent),
+            )
+        })
         .child(
             div()
-                .min_h(px(CONTROL_H_REGULAR))
-                .px_4()
-                .bg(p.surface_2)
-                .border_b_1()
-                .border_color(p.border_soft)
+                .flex_1()
+                .min_w_0()
+                .pr_2()
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_xs()
-                .font_semibold()
-                .text_color(p.muted)
-                .child(div().flex_1().min_w_0().child("仓库"))
-                .child(div().flex_1().min_w_0().child("分支"))
-                .child(div().w(px(104.)).flex_shrink_0().child("工作区"))
-                .child(div().w(px(104.)).flex_shrink_0().child("远程同步")),
-        )
-        .children(rows.into_iter().enumerate().map(|(ix, row)| {
-            let is_sel = selected_target.as_ref() == Some(&row.target);
-            let is_last = ix + 1 == total;
-            let state_label = workspace_status_label(row.snapshot.as_ref());
-            let sync_text = workspace_sync_label(row.snapshot.as_ref());
-            let row_tone = snapshot_row_tone(row.snapshot.as_ref());
-            let pill_tone = snapshot_pill_tone(row.snapshot.as_ref());
-            let (pill_bg, pill_fg) = pill_colors(pill_tone, p);
-            let dot_opt = row_dot_color(row_tone, p);
-            let path_label = row
-                .worktree_path
-                .unwrap_or_else(|| "路径不可用".to_string());
-            let target_click = row.target.clone();
-            let row_aria = format!(
-                "{}，分支 {}，工作区 {}，同步 {}",
-                row.display_name, row.branch, state_label, sync_text
-            );
-
-            div()
-                .id(SharedString::from(format!("{id_prefix}-{ix}")))
-                .test_support()
-                .aria_label(row_aria)
-                .relative()
-                .w_full()
-                .min_h(px(54.))
-                .px_4()
-                .py_1p5()
-                .when(!is_last, |el| el.border_b_1().border_color(p.border_soft))
-                .bg(if is_sel {
-                    p.accent_soft
-                } else {
-                    transparent_black()
-                })
-                .when(!is_sel, |el| el.hover(|s| s.bg(p.surface_hover)))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap_2()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.activate_repository_target(target_click.clone(), window, cx);
-                }))
-                .when(is_sel, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(2.))
-                            .bg(p.accent),
-                    )
-                })
+                .overflow_hidden()
+                .child(
+                    div()
+                        .relative()
+                        .w(px(24.))
+                        .h(px(24.))
+                        .flex_shrink_0()
+                        .rounded(px(RADIUS_MD))
+                        .bg(p.surface_2)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(p.text_soft)
+                        .child(icon_repository().xsmall())
+                        .when_some(dot_opt, |el, dot_bg| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .right(px(-2.))
+                                    .bottom(px(-2.))
+                                    .w(px(7.))
+                                    .h(px(7.))
+                                    .rounded(px(999.))
+                                    .bg(dot_bg)
+                                    .border_2()
+                                    .border_color(p.surface),
+                            )
+                        }),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .pr_2()
                         .flex()
-                        .items_center()
-                        .gap_2()
+                        .flex_col()
                         .overflow_hidden()
                         .child(
                             div()
-                                .relative()
-                                .w(px(24.))
-                                .h(px(24.))
-                                .flex_shrink_0()
-                                .rounded(px(RADIUS_MD))
-                                .bg(p.surface_2)
-                                .border_1()
-                                .border_color(p.border)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(p.text_soft)
-                                .child(icon_repository().xsmall())
-                                .when_some(dot_opt, |el, dot_bg| {
-                                    el.child(
-                                        div()
-                                            .absolute()
-                                            .right(px(-2.))
-                                            .bottom(px(-2.))
-                                            .w(px(7.))
-                                            .h(px(7.))
-                                            .rounded(px(999.))
-                                            .bg(dot_bg)
-                                            .border_2()
-                                            .border_color(p.surface),
-                                    )
-                                }),
+                                .text_xs()
+                                .font_medium()
+                                .truncate()
+                                .text_color(p.text)
+                                .child(row.display_name.clone()),
                         )
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_medium()
-                                        .truncate()
-                                        .text_color(p.text)
-                                        .child(row.display_name),
-                                )
-                                .child(
-                                    div()
-                                        .font_family("Cascadia Code")
-                                        .text_xs()
-                                        .truncate()
-                                        .text_color(p.muted)
-                                        .child(path_label),
-                                ),
+                                .font_family("Cascadia Code")
+                                .text_xs()
+                                .truncate()
+                                .text_color(p.muted)
+                                .child(path_label),
                         ),
-                )
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pr_2()
+                .font_family("Cascadia Code")
+                .text_xs()
+                .truncate()
+                .text_color(p.text_soft)
+                .child(row.branch.clone()),
+        )
+        .child(
+            div()
+                .w(px(104.))
+                .flex_shrink_0()
+                .pr_2()
+                .flex()
+                .items_center()
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .pr_2()
-                        .font_family("Cascadia Code")
-                        .text_xs()
-                        .truncate()
-                        .text_color(p.text_soft)
-                        .child(row.branch),
-                )
-                .child(
-                    div()
-                        .w(px(104.))
-                        .flex_shrink_0()
-                        .pr_2()
+                        .min_h(px(22.))
+                        .px_2()
+                        .rounded(px(999.))
+                        .bg(pill_bg)
                         .flex()
                         .items_center()
-                        .child(
-                            div()
-                                .min_h(px(22.))
-                                .px_2()
-                                .rounded(px(999.))
-                                .bg(pill_bg)
-                                .flex()
-                                .items_center()
-                                .text_xs()
-                                .font_semibold()
-                                .whitespace_nowrap()
-                                .text_color(pill_fg)
-                                .child(state_label),
-                        ),
-                )
-                .child(
-                    div()
-                        .w(px(104.))
-                        .flex_shrink_0()
                         .text_xs()
-                        .truncate()
-                        .text_color(p.text_soft)
-                        .child(sync_text),
+                        .font_semibold()
+                        .whitespace_nowrap()
+                        .text_color(pill_fg)
+                        .child(state_label),
+                ),
+        )
+        .child(
+            div()
+                .w(px(104.))
+                .flex_shrink_0()
+                .text_xs()
+                .truncate()
+                .text_color(p.text_soft)
+                .child(sync_text),
+        );
+    if let Some(wt_path) = wt_path_opt {
+        base_row
+            .context_menu(move |menu, window, cx| {
+                build_sidebar_row_context_menu(
+                    menu,
+                    ent_menu.clone(),
+                    target_menu.clone(),
+                    repo_name_menu.clone(),
+                    wt_path.clone(),
+                    is_root_repo,
+                    busy,
+                    tools_menu.clone(),
+                    window,
+                    cx,
                 )
-        }))
+            })
+            .into_any_element()
+    } else {
+        base_row.into_any_element()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -9,24 +9,24 @@ use std::time::{Duration, Instant};
 use crate::app::{ActiveMainSurface, GitNestApp};
 use crate::app_icons::{OpenInEntry, build_open_in_entries};
 use crate::icons::{
-    icon_branch, icon_check, icon_external, icon_file_code, icon_layers, icon_more, icon_plus,
+    icon_branch, icon_check, icon_copy, icon_file_code, icon_layers, icon_more, icon_plus,
     icon_refresh, icon_repository, icon_settings, icon_sidebar_collapse, icon_sidebar_expand,
     icon_tag, icon_warning,
 };
 use crate::menu_popover::{
-    MENU_SURFACE_WIDTH_PX, gitnest_menu_popover, menu_heading, menu_item, menu_separator,
-    render_external_tool_badge,
+    GnContextMenuExt as _, GnMenu as PopupMenu, GnMenuItem as PopupMenuItem, MENU_SURFACE_WIDTH_PX,
+    attach_open_in_app_dir_submenu, gitnest_menu_popover, menu_heading, menu_item, menu_separator,
 };
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::{
     AppToastTone, CONTROL_H_COMPACT, DIALOG_W_COMPACT, RADIUS_MD, SCROLLBAR_SAFE_GUTTER_PX,
     configure_container_dialog, danger_strong_button_variant, flat_bordered_button,
     flat_ghost_variant, flat_icon_button, gn_input_small, primary_button_variant, push_app_toast,
-    style_rect_button, viewport_width_px,
+    style_rect_button, viewport_width_px, win_display_path,
 };
 use gitnest_core::{
-    RepositoryGroup, RepositoryStatusSnapshot, RepositoryTarget, Workspace, WorkspaceFacetFilter,
-    WorkspaceScanIssueCode, WorkspaceWorktree, normalize_tapd_keyword,
+    RepositoryGroup, RepositoryStatusSnapshot, RepositoryTarget, Workspace, WorkspaceScanIssueCode,
+    WorkspaceWorktree, normalize_tapd_keyword,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
@@ -34,7 +34,6 @@ use gpui_kit::component::{
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     dialog::DialogFooter,
     input::InputState,
-    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
     tooltip::Tooltip,
 };
@@ -236,64 +235,6 @@ fn target_matches_sidebar_query(
         || wt.name.to_lowercase().contains(query_lower)
         || wt.path.to_lowercase().contains(query_lower)
         || branch.to_lowercase().contains(query_lower)
-}
-
-pub fn matches_sidebar_filter(
-    wt: &WorkspaceWorktree,
-    repo_worktree_count: usize,
-    snap: Option<&RepositoryStatusSnapshot>,
-    query_lower: &str,
-    facet: WorkspaceFacetFilter,
-) -> bool {
-    let facet_ok = match facet {
-        WorkspaceFacetFilter::All => true,
-        WorkspaceFacetFilter::Dirty => snap.is_some_and(RepositoryStatusSnapshot::is_dirty),
-        WorkspaceFacetFilter::NeedsSync => snap.is_some_and(RepositoryStatusSnapshot::needs_sync),
-        WorkspaceFacetFilter::Conflicted => snap.is_some_and(|s| s.conflicted > 0),
-        WorkspaceFacetFilter::LinkedWorktrees => repo_worktree_count > 1 || !wt.is_primary,
-    };
-    if !facet_ok {
-        return false;
-    }
-    if query_lower.is_empty() {
-        return true;
-    }
-    let branch = snap
-        .and_then(|s| s.branch.as_deref())
-        .or(wt.branch.as_deref())
-        .unwrap_or("");
-    wt.name.to_lowercase().contains(query_lower)
-        || wt.path.to_lowercase().contains(query_lower)
-        || branch.to_lowercase().contains(query_lower)
-}
-
-pub fn count_facets(
-    targets: &[RepositoryTarget],
-    worktree_counts: &HashMap<String, usize>,
-    snapshots: &HashMap<String, RepositoryStatusSnapshot>,
-) -> (usize, usize, usize, usize, usize) {
-    let total = targets.len();
-    let mut dirty = 0;
-    let mut sync = 0;
-    let mut conflict = 0;
-    let mut multi_wt = 0;
-    for t in targets {
-        if worktree_counts.get(&t.repository_id).copied().unwrap_or(1) > 1 {
-            multi_wt += 1;
-        }
-        if let Some(s) = snapshots.get(&t.key()) {
-            if s.is_dirty() {
-                dirty += 1;
-            }
-            if s.needs_sync() {
-                sync += 1;
-            }
-            if s.conflicted > 0 {
-                conflict += 1;
-            }
-        }
-    }
-    (total, dirty, sync, conflict, multi_wt)
 }
 
 pub fn is_workspace_root_repository(ws: &Workspace, wt: &WorkspaceWorktree) -> bool {
@@ -1154,6 +1095,9 @@ impl GitNestApp {
         let entity = cx.entity().clone();
         let selected_key = self.current_target().map(|t| t.key());
         let ws = &self.runtime_snap.workspace;
+        let grp_pos = ws.groups.iter().position(|g| g.id == gid);
+        let can_move_up = grp_pos.is_some_and(|ix| ix > 0);
+        let can_move_down = grp_pos.is_some_and(|ix| ix + 1 < ws.groups.len());
         let tools: Vec<OpenInEntry> = build_open_in_entries(&self.discovered_tools);
         let busy = self.workspace_busy_op.is_some();
 
@@ -1288,23 +1232,47 @@ impl GitNestApp {
                         this.toggle_group_collapsed(gid_toggle.clone(), !collapsed, cx);
                     }))
                     .context_menu(move |menu, _, _| {
-                        let e_ren = entity.clone();
-                        let gid_c = gid_ctx.clone();
+                        let (e_ren, e_up, e_dn) = (entity.clone(), entity.clone(), entity.clone());
+                        let (gid_c, gid_up, gid_dn) =
+                            (gid_ctx.clone(), gid_ctx.clone(), gid_ctx.clone());
                         let gname_c = gname_ctx.clone();
-                        menu.item(
-                            PopupMenuItem::new("重命名分组")
-                                .icon(icon_tag().small())
-                                .on_click(move |_, window, cx| {
-                                    e_ren.update(cx, |app, cx| {
-                                        app.open_rename_group_dialog(
-                                            gid_c.clone(),
-                                            gname_c.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }),
-                        )
+                        menu.min_w(px(MENU_SURFACE_WIDTH_PX))
+                            .max_w(px(MENU_SURFACE_WIDTH_PX))
+                            .item(
+                                PopupMenuItem::new("重命名分组")
+                                    .icon(icon_tag().small())
+                                    .on_click(move |_, window, cx| {
+                                        e_ren.update(cx, |app, cx| {
+                                            app.open_rename_group_dialog(
+                                                gid_c.clone(),
+                                                gname_c.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("上移分组")
+                                    .disabled(!can_move_up)
+                                    .icon(Icon::new(IconName::ArrowUp).small())
+                                    .on_click(move |_, _, cx| {
+                                        e_up.update(cx, |app, cx| {
+                                            app.move_group_order(gid_up.clone(), -1, cx);
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("下移分组")
+                                    .disabled(!can_move_down)
+                                    .icon(Icon::new(IconName::ArrowDown).small())
+                                    .on_click(move |_, _, cx| {
+                                        e_dn.update(cx, |app, cx| {
+                                            app.move_group_order(gid_dn.clone(), 1, cx);
+                                        });
+                                    }),
+                            )
                     })
                     .child(
                         div()
@@ -1589,50 +1557,6 @@ fn render_sidebar_repository_row(
         })
 }
 
-fn attach_open_in_submenu(
-    menu: PopupMenu,
-    entity: Entity<GitNestApp>,
-    dir_path: String,
-    entries: Vec<OpenInEntry>,
-    window: &mut Window,
-    cx: &mut Context<PopupMenu>,
-) -> PopupMenu {
-    menu.submenu_with_icon(
-        Some(icon_external().with_size(px(14.))),
-        "打开方式",
-        window,
-        cx,
-        move |mut sub, _, _| {
-            sub = sub
-                .min_w(px(MENU_SURFACE_WIDTH_PX))
-                .max_w(px(MENU_SURFACE_WIDTH_PX));
-            for entry in &entries {
-                let k = entry.kind;
-                let exe = entry.executable.clone();
-                let lbl = entry.label;
-                let ent = entity.clone();
-                let target_dir = dir_path.clone();
-                sub = sub.item(
-                    PopupMenuItem::element(move |_, _| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(render_external_tool_badge(k, exe.as_deref()))
-                            .child(lbl)
-                    })
-                    .on_click(move |_, window, cx| {
-                        ent.update(cx, |app, cx| {
-                            app.launch_external_tool(k, &target_dir, window, cx);
-                        });
-                    }),
-                );
-            }
-            sub
-        },
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_workspace_root_context_menu(
     mut menu: PopupMenu,
@@ -1684,7 +1608,7 @@ fn build_workspace_root_context_menu(
                 }),
         );
     if let Some(root_dir) = root_path_opt {
-        menu = attach_open_in_submenu(menu, e_open, root_dir, tools, window, cx);
+        menu = attach_open_in_app_dir_submenu(menu, e_open, root_dir, tools, window, cx);
     }
     menu.separator().item(
         PopupMenuItem::new("删除 Workspace")
@@ -1700,7 +1624,7 @@ fn build_workspace_root_context_menu(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_sidebar_row_context_menu(
+pub(crate) fn build_sidebar_row_context_menu(
     mut menu: PopupMenu,
     entity: Entity<GitNestApp>,
     target: RepositoryTarget,
@@ -1715,10 +1639,25 @@ fn build_sidebar_row_context_menu(
     let e_open = entity.clone();
     let e_rm = entity;
     let rm_path = wt_path.clone();
+    let copy_path = win_display_path(&wt_path);
     menu = menu
         .min_w(px(MENU_SURFACE_WIDTH_PX))
         .max_w(px(MENU_SURFACE_WIDTH_PX));
-    menu = attach_open_in_submenu(menu, e_open, wt_path, tools, window, cx);
+    menu = attach_open_in_app_dir_submenu(menu, e_open, wt_path, tools, window, cx);
+    menu = menu.item(
+        PopupMenuItem::new("复制仓库路径")
+            .icon(icon_copy().small())
+            .on_click(move |_, win, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                push_app_toast(
+                    win,
+                    cx,
+                    "仓库路径已复制",
+                    copy_path.clone(),
+                    AppToastTone::Success,
+                );
+            }),
+    );
     let rm_label = if is_root_repo {
         "Workspace 根仓库"
     } else {
@@ -2152,31 +2091,6 @@ impl GitNestApp {
         });
     }
 
-    pub fn confirm_remove_repository(
-        &mut self,
-        repository_id: String,
-        repo_name: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let wt = self
-            .runtime_snap
-            .workspace
-            .worktrees
-            .iter()
-            .find(|w| w.repository_id == repository_id)
-            .cloned();
-        let wt_id = wt.as_ref().map(|w| w.id.clone()).unwrap_or_default();
-        let wt_path = wt.map(|w| w.path);
-        self.open_remove_repository_dialog(
-            RepositoryTarget::new(repository_id, wt_id),
-            repo_name,
-            wt_path,
-            window,
-            cx,
-        );
-    }
-
     /// 1:1 对齐 `WorkspaceDeleteDialog` (`M6-12`)
     pub fn open_delete_workspace_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.runtime_snap.catalog.workspaces.len() <= 1 {
@@ -2270,10 +2184,6 @@ impl GitNestApp {
                         ),
                 )
         });
-    }
-
-    pub fn confirm_delete_active_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_delete_workspace_dialog(window, cx);
     }
 
     pub fn move_group_order(&mut self, group_id: String, delta: isize, cx: &mut Context<Self>) {

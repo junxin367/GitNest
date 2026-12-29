@@ -25,8 +25,8 @@ use crate::ui_primitives::{
     viewport_width_px, win_display_path,
 };
 use gitnest_core::{
-    BranchInfo, CommandPreflight, ExternalTerminalKind, ExternalToolKind, GitNestCommand,
-    RepositoryStatusSnapshot, RepositoryTarget, WarningSeverity, WorkspaceTabPreference,
+    BranchInfo, CommandPreflight, ExternalToolKind, GitNestCommand, RepositoryStatusSnapshot,
+    RepositoryTarget, WarningSeverity, WorkspaceTabPreference,
 };
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
@@ -2620,82 +2620,6 @@ impl GitNestApp {
             });
         })
         .detach();
-    }
-
-    pub fn launch_preferred_terminal(
-        &self,
-        worktree_path: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mut candidates = Vec::new();
-        if let Some(pref) = self.runtime_snap.settings.general.default_terminal_kind {
-            let mapped = match pref {
-                ExternalTerminalKind::WindowsTerminal => ExternalToolKind::WindowsTerminal,
-                ExternalTerminalKind::PowerShell => ExternalToolKind::PowerShell,
-                ExternalTerminalKind::Cmd => ExternalToolKind::Cmd,
-                ExternalTerminalKind::GitBash => ExternalToolKind::GitBash,
-            };
-            candidates.push(mapped);
-        }
-        for c in [
-            ExternalToolKind::WindowsTerminal,
-            ExternalToolKind::PowerShell7,
-            ExternalToolKind::PowerShell,
-            ExternalToolKind::GitBash,
-            ExternalToolKind::Cmd,
-        ] {
-            if !candidates.contains(&c) {
-                candidates.push(c);
-            }
-        }
-
-        if let Some(target) = self.current_target() {
-            for kind in candidates {
-                match ExternalToolLauncher::open_terminal_for_worktree(
-                    kind,
-                    &self.runtime_snap.workspace,
-                    &target,
-                ) {
-                    Ok(msg) => {
-                        push_app_toast(window, cx, "外部终端已打开", msg, AppToastTone::Success);
-                        return;
-                    }
-                    Err(gitnest_core::GitNestError::Workspace(msg))
-                        if !msg.contains("未在本机检测到") =>
-                    {
-                        push_app_toast(window, cx, "外部终端未打开", msg, AppToastTone::Error);
-                        return;
-                    }
-                    Err(gitnest_core::GitNestError::Io(msg)) => {
-                        push_app_toast(window, cx, "外部终端未打开", msg, AppToastTone::Error);
-                        return;
-                    }
-                    Err(_) => continue,
-                }
-            }
-        } else {
-            let dir = Path::new(worktree_path);
-            for kind in candidates {
-                if ExternalToolLauncher::open_directory(kind, dir).is_ok() {
-                    push_app_toast(
-                        window,
-                        cx,
-                        "外部终端已打开",
-                        format!("{} 已在当前目录打开。", kind.label()),
-                        AppToastTone::Success,
-                    );
-                    return;
-                }
-            }
-        }
-        push_app_toast(
-            window,
-            cx,
-            "外部终端未打开",
-            "未检测到可用的本地终端配置。",
-            AppToastTone::Error,
-        );
     }
 }
 

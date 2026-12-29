@@ -4,6 +4,10 @@ use crate::icons::{
     icon_branch, icon_check, icon_commit, icon_copy, icon_external, icon_filter, icon_graph,
     icon_history, icon_layers, icon_tag, icon_undo, icon_warning,
 };
+use crate::menu_popover::{
+    GnContextMenuExt as _, GnMenu as PopupMenu, GnMenuItem as PopupMenuItem, gn_dropdown_popover,
+    menu_heading, menu_item,
+};
 use crate::theme::{GitNestPalette, dag_lane_color, stash_node_color};
 use crate::ui_primitives::gn_input_small_p;
 use crate::ui_primitives::{
@@ -21,7 +25,6 @@ use gpui_kit::component::{
     Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     diff::DiffFile,
-    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -868,8 +871,8 @@ impl GitNestApp {
                             .items_center()
                             .gap_1p5()
                             .flex_shrink_0()
-                            .child(
-                                flat_bordered_button(
+                            .child({
+                                let ops_trigger = flat_bordered_button(
                                     "hist-commit-ops",
                                     CONTROL_H_COMPACT,
                                     true,
@@ -879,20 +882,43 @@ impl GitNestApp {
                                 .label("提交操作")
                                 .tooltip("操作当前工作区的最近提交（HEAD）")
                                 .dropdown_caret(true)
-                                .gn_disabled(head_hash.is_none())
-                                .dropdown_menu_with_anchor(
-                                    Anchor::TopRight,
-                                    move |menu, _, _| {
-                                        let (e_am, e_un) = (entity.clone(), entity.clone());
-                                        let (t_am, t_un) = (t_ops.clone(), t_ops.clone());
-                                        let (h_am, h_un) = (hh_ops.clone(), hh_ops.clone());
-                                        menu.min_w(px(252.))
-                                            .max_w(px(400.))
-                                            .label("当前工作区 · 最近提交 HEAD")
-                                            .item(
-                                                PopupMenuItem::new("修改最近一次提交（Amend）…")
-                                                    .icon(icon_commit().small())
-                                                    .on_click(move |_, window, cx| {
+                                .gn_disabled(head_hash.is_none());
+                                if head_hash.is_none() {
+                                    ops_trigger.into_any_element()
+                                } else {
+                                    gn_dropdown_popover(
+                                        "hist-commit-ops-popover",
+                                        264.0,
+                                        Anchor::TopRight,
+                                        ops_trigger,
+                                        p,
+                                        move |pop, pal, _, _| {
+                                            let (e_am, e_un) = (entity.clone(), entity.clone());
+                                            let (t_am, t_un) = (t_ops.clone(), t_ops.clone());
+                                            let (h_am, h_un) = (hh_ops.clone(), hh_ops.clone());
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(menu_heading(
+                                                    "当前工作区 · 最近提交 HEAD",
+                                                    pal,
+                                                ))
+                                                .child(menu_item(
+                                                    "hist-ops-amend",
+                                                    pop.clone(),
+                                                    Some(
+                                                        icon_commit()
+                                                            .with_size(px(14.))
+                                                            .into_any_element(),
+                                                    ),
+                                                    "修改最近一次提交（Amend）…",
+                                                    None,
+                                                    false,
+                                                    false,
+                                                    false,
+                                                    pal,
+                                                    move |window, cx| {
                                                         e_am.update(cx, |app, cx| {
                                                             app.open_history_amend_dialog(
                                                                 t_am.clone(),
@@ -901,13 +927,23 @@ impl GitNestApp {
                                                                 cx,
                                                             );
                                                         });
-                                                    }),
-                                            )
-                                            .item(
-                                                PopupMenuItem::new("撤销最近提交（保留修改）…")
-                                                    .icon(icon_undo().small())
-                                                    .disabled(head_is_root)
-                                                    .on_click(move |_, window, cx| {
+                                                    },
+                                                ))
+                                                .child(menu_item(
+                                                    "hist-ops-undo",
+                                                    pop,
+                                                    Some(
+                                                        icon_undo()
+                                                            .with_size(px(14.))
+                                                            .into_any_element(),
+                                                    ),
+                                                    "撤销最近提交（保留修改）…",
+                                                    None,
+                                                    false,
+                                                    false,
+                                                    head_is_root,
+                                                    pal,
+                                                    move |window, cx| {
                                                         e_un.update(cx, |app, cx| {
                                                             app.open_history_undo_commit_dialog(
                                                                 t_un.clone(),
@@ -916,11 +952,13 @@ impl GitNestApp {
                                                                 cx,
                                                             );
                                                         });
-                                                    }),
-                                            )
-                                    },
-                                ),
-                            )
+                                                    },
+                                                ))
+                                        },
+                                    )
+                                    .into_any_element()
+                                }
+                            })
                             .child(div().text_xs().text_color(p.muted).child("查看"))
                             .child(
                                 flat_bordered_button(
@@ -1858,6 +1896,7 @@ impl GitNestApp {
                     .font_family("Cascadia Code")
                     .text_xs()
                     .text_color(p.muted)
+                    .cursor_pointer()
                     .hover(|s| s.text_color(p.accent))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();

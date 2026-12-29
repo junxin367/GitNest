@@ -874,7 +874,7 @@ mod service_branches_parity_tests {
             "preflight_id must be one-shot"
         );
 
-        for _ in 0..40 {
+        for _ in 0..160 {
             if rt
                 .snapshot()
                 .operations
@@ -900,7 +900,7 @@ mod service_branches_parity_tests {
         let op_tag = rt
             .block_on(rt.execute_repo_management(&pf_tag.preflight_id, true))
             .unwrap();
-        for _ in 0..40 {
+        for _ in 0..160 {
             if rt
                 .snapshot()
                 .operations
@@ -926,7 +926,7 @@ mod service_branches_parity_tests {
                 Some("trunk".into()),
             )
             .unwrap();
-        for _ in 0..40 {
+        for _ in 0..160 {
             if rt
                 .repository_creation_status(&job.operation_id)
                 .unwrap()

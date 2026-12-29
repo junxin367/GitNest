@@ -1,5 +1,8 @@
 use crate::app::GitNestApp;
 use crate::icons::{icon_file_code, icon_files, icon_history, icon_warning};
+use crate::menu_popover::{
+    GnContextMenuExt as _, GnMenu as PopupMenu, GnMenuItem as PopupMenuItem,
+};
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::{
     AppToastTone, CONTROL_H_COMPACT, empty_state_block, flat_bordered_button, flat_icon_button,
@@ -13,8 +16,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
     Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
-    diff::{Diff, DiffChangeIndicator, DiffFile, DiffMode},
-    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
+    diff::{Diff, DiffChangeIndicator, DiffMode},
     resizable::{HandleEdge, resize_handle},
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -47,7 +49,7 @@ impl GitNestApp {
         self.commit_drawer_loading = true;
         self.commit_drawer_error = None;
         self.commit_drawer_media = None;
-        self.diff_search_open = false;
+        self.commit_drawer_truncated_meta = None;
         self.diff_search_hits.clear();
         self.diff_search_active_ix = 0;
         let pref_mode = match self.runtime_snap.settings.diff.layout {
@@ -56,6 +58,7 @@ impl GitNestApp {
         };
         let ctx_lines = self.runtime_snap.settings.diff.context_lines;
         self.commit_drawer_diff_state.update(cx, |d, cx| {
+            d.set_selected_lines(None, cx);
             d.set_mode(pref_mode, cx);
             d.set_context_lines(Some(ctx_lines), cx);
         });
@@ -64,18 +67,30 @@ impl GitNestApp {
         let rt = Arc::clone(&self.runtime);
         let expect_hash = commit_hash.clone();
         let expect_file = file_path.clone();
+        let unlock_key = format!("commit:{commit_hash}:{file_path}");
+        let force_full = self.full_diff_unlocked_keys.contains(&unlock_key);
         self._commit_drawer_task = Some(cx.spawn_in(window, async move |this, cx| {
             let t_media = target.clone();
             let fp_media = file_path.clone();
             let (media_opt, patch_res) = cx
                 .background_spawn(async move {
-                    rt.block_on(async {
-                        let media = rt.inspect_media_preview(&t_media, &fp_media).await;
-                        let patch: gitnest_core::Result<String> = rt
-                            .load_commit_file_patch(&target, &commit_hash, &file_path, ctx_lines)
-                            .await;
-                        (media, patch)
-                    })
+                    let (media, patch_out) = rt.block_on(async {
+                        let media_fut = rt.inspect_media_preview(&t_media, &fp_media);
+                        let patch_fut =
+                            rt.load_commit_file_patch(&target, &commit_hash, &file_path, ctx_lines);
+                        tokio::join!(media_fut, patch_fut)
+                    });
+                    let parsed_res = patch_out.map(|patch| {
+                        let (parsed, trunc_meta) = if media.is_none() {
+                            crate::diff_workbench::parse_guarded_diff_files(
+                                &file_path, false, &patch, force_full,
+                            )
+                        } else {
+                            (Vec::new(), None)
+                        };
+                        (patch, parsed, trunc_meta)
+                    });
+                    (media, parsed_res)
                 })
                 .await;
             let _ = this.update_in(cx, |app, _win, cx| {
@@ -85,13 +100,17 @@ impl GitNestApp {
                 app.commit_drawer_loading = false;
                 app.commit_drawer_media = media_opt;
                 match patch_res {
-                    Ok(patch) => {
-                        let parsed = DiffFile::parse(&patch).unwrap_or_default();
+                    Ok((patch, parsed, trunc_meta)) => {
+                        app.commit_drawer_truncated_meta = trunc_meta;
                         app.commit_drawer_last_patch = Some((expect_file, patch));
                         app.commit_drawer_diff_state
                             .update(cx, |d, cx| d.set_files(parsed, cx));
+                        if app.diff_search_open {
+                            app.recompute_diff_search_hits(cx);
+                        }
                     }
                     Err(err) => {
+                        app.commit_drawer_truncated_meta = None;
                         app.commit_drawer_error = Some(err.to_string());
                     }
                 }
@@ -388,6 +407,8 @@ impl GitNestApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.commit_drawer_file = None;
                                         this.diff_search_open = false;
+                                        this.commit_drawer_diff_state
+                                            .update(cx, |d, cx| d.set_selected_lines(None, cx));
                                         cx.notify();
                                     })),
                             ),
@@ -523,34 +544,92 @@ impl GitNestApp {
             } else {
                 "展开全部上下文"
             };
+            let trunc_meta = self.commit_drawer_truncated_meta;
+            let t_unlock = target_opt;
+            let h_unlock = commit_hash;
+            let fp_unlock = file_path;
             div()
+                .flex()
+                .flex_col()
                 .size_full()
-                .context_menu(move |menu: PopupMenu, _, _| {
-                    let ent = entity_ctx.clone();
-                    menu.min_w(px(222.)).max_w(px(222.)).item(
-                        PopupMenuItem::new(menu_label).on_click(move |_, _, cx| {
-                            ent.update(cx, |app, cx| {
-                                let def_ctx = app.runtime_snap.settings.diff.context_lines;
-                                app.commit_drawer_diff_state.update(cx, |d, cx| {
-                                    let next = if d.context_lines().is_some() {
-                                        None
-                                    } else {
-                                        Some(def_ctx)
-                                    };
-                                    d.set_context_lines(next, cx);
-                                });
-                            });
-                        }),
+                .when_some(trunc_meta, |el, (tot_lines, tot_bytes)| {
+                    let kb = (tot_bytes + 1023) / 1024;
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .bg(p.yellow_soft)
+                            .border_b_1()
+                            .border_color(p.yellow.opacity(0.35))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(p.yellow)
+                            .child(format!(
+                                "提交 Diff 较大（共 {tot_lines} 行 · {kb} KB），已按安全上限截断展示。"
+                            ))
+                            .when_some(t_unlock, |b_el, tgt| {
+                                b_el.child(
+                                    flat_bordered_button(
+                                        "btn-drawer-unlock-full-diff",
+                                        CONTROL_H_COMPACT,
+                                        true,
+                                        1200.0,
+                                        cx,
+                                    )
+                                    .label("加载完整 Diff")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let key = format!("commit:{h_unlock}:{fp_unlock}");
+                                        this.full_diff_unlocked_keys.insert(key);
+                                        this.open_commit_diff_drawer(
+                                            tgt.clone(),
+                                            h_unlock.clone(),
+                                            fp_unlock.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                            }),
                     )
                 })
                 .child(
-                    Diff::new(&self.commit_drawer_diff_state)
+                    div()
+                        .flex_1()
                         .size_full()
-                        .line_number(true)
-                        .syntax_highlight(true)
-                        .header_visible(false)
-                        .soft_wrap(self.commit_drawer_wrap)
-                        .change_indicator(DiffChangeIndicator::Signs),
+                        .overflow_hidden()
+                        .context_menu(move |menu: PopupMenu, _, _| {
+                            let ent = entity_ctx.clone();
+                            menu.min_w(px(222.)).max_w(px(222.)).item(
+                                PopupMenuItem::new(menu_label)
+                                    .icon(icon_files().small())
+                                    .on_click(move |_, _, cx| {
+                                        ent.update(cx, |app, cx| {
+                                            let def_ctx =
+                                                app.runtime_snap.settings.diff.context_lines;
+                                            app.commit_drawer_diff_state.update(cx, |d, cx| {
+                                                let next = if d.context_lines().is_some() {
+                                                    None
+                                                } else {
+                                                    Some(def_ctx)
+                                                };
+                                                d.set_context_lines(next, cx);
+                                            });
+                                        });
+                                    }),
+                            )
+                        })
+                        .child(
+                            Diff::new(&self.commit_drawer_diff_state)
+                                .size_full()
+                                .line_number(true)
+                                .syntax_highlight(true)
+                                .header_visible(false)
+                                .soft_wrap(self.commit_drawer_wrap)
+                                .change_indicator(DiffChangeIndicator::Signs),
+                        ),
                 )
                 .into_any_element()
         };

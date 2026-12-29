@@ -17,6 +17,7 @@ pub mod watcher;
 pub use external::{
     AiCommitService, DiscoveredExternalTool, ExternalToolLauncher, GitEnvironmentDetails,
 };
+pub use gitnest_git::ConflictWholeFileSide;
 pub use preflight::PreflightEngine;
 pub use scanner::WorkspaceScanner;
 pub use service::{RuntimeSnapshot, WorkspaceRuntime};

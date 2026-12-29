@@ -543,37 +543,77 @@ impl GitNestApp {
             .update_downloads_dir
             .clone();
         let rt = Arc::clone(&self.runtime);
+        let progress_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let dl_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let prog_ui = Arc::clone(&progress_bytes);
+        let done_ui = Arc::clone(&dl_done);
+        let expected_total = manifest.asset.size_bytes;
+        cx.spawn_in(window, async move |this, cx| {
+            while !done_ui.load(std::sync::atomic::Ordering::Acquire) {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(80))
+                    .await;
+                let cur = prog_ui.load(std::sync::atomic::Ordering::Relaxed);
+                let _ = this.update_in(cx, |app, _, cx| {
+                    if app.update_state.phase == UpdatePhase::Downloading
+                        && app.update_state.downloaded_bytes != cur
+                    {
+                        app.update_state.downloaded_bytes = cur;
+                        let pct = if expected_total > 0 {
+                            ((cur.saturating_mul(100)) / expected_total).min(99) as u8
+                        } else {
+                            0
+                        };
+                        app.update_state.download_progress_pct = Some(pct);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+
         cx.spawn_in(window, async move |this, cx| {
             let dl_res = cx
                 .background_spawn(async move {
                     rt.block_on(async {
-                        std::fs::create_dir_all(&downloads_dir)
-                            .map_err(|e| format!("创建更新下载目录失败：{e}"))?;
                         let final_path = downloads_dir.join(&manifest.asset.name);
                         let part_path = downloads_dir.join(format!("{}.part", manifest.asset.name));
-                        let bytes = rt.http_get_bytes(&manifest.asset.download_url, 600).await?;
-                        std::fs::write(&part_path, &bytes)
-                            .map_err(|e| format!("写入临时安装包失败：{e}"))?;
-                        if (bytes.len() as u64) != manifest.asset.size_bytes {
-                            let _ = std::fs::remove_file(&part_path);
+                        let prog_cb = Arc::clone(&progress_bytes);
+                        let written = rt
+                            .http_download_to_file_streaming(
+                                &manifest.asset.download_url,
+                                &part_path,
+                                600,
+                                move |_, total_written| {
+                                    prog_cb
+                                        .store(total_written, std::sync::atomic::Ordering::Relaxed);
+                                },
+                            )
+                            .await?;
+                        if written != manifest.asset.size_bytes {
+                            let _ = tokio::fs::remove_file(&part_path).await;
                             return Err(format!(
                                 "安装包大小校验未通过（期望 {} B，实际 {} B）。",
-                                manifest.asset.size_bytes,
-                                bytes.len()
+                                manifest.asset.size_bytes, written
                             ));
                         }
-                        let digest = sha256_hex(&bytes);
+                        let verify_bytes = tokio::fs::read(&part_path)
+                            .await
+                            .map_err(|e| format!("读取安装包进行完整性校验失败：{e}"))?;
+                        let digest = sha256_hex(&verify_bytes);
                         if digest != manifest.asset.sha256 {
-                            let _ = std::fs::remove_file(&part_path);
+                            let _ = tokio::fs::remove_file(&part_path).await;
                             return Err("安装包 SHA-256 完整性校验失败，已终止安装。".into());
                         }
-                        let _ = std::fs::remove_file(&final_path);
-                        std::fs::rename(&part_path, &final_path)
+                        let _ = tokio::fs::remove_file(&final_path).await;
+                        tokio::fs::rename(&part_path, &final_path)
+                            .await
                             .map_err(|e| format!("落盘验证通过的安装包失败：{e}"))?;
                         Ok((final_path, manifest.asset.size_bytes))
                     })
                 })
                 .await;
+            dl_done.store(true, std::sync::atomic::Ordering::Release);
 
             let _ = this.update_in(cx, |app, _win, cx| match dl_res {
                 Ok((installer_path, size_bytes)) => {
