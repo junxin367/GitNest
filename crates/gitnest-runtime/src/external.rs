@@ -42,21 +42,29 @@ impl ExternalToolLauncher {
     }
 
     pub fn open_directory(kind: ExternalToolKind, worktree_dir: &Path) -> Result<()> {
+        let clean_dir = normalize_windows_display_path(worktree_dir);
+        let existing_dir = nearest_existing_directory(&clean_dir).ok_or_else(|| {
+            GitNestError::Io(format!("目标目录不存在或无法访问: {}", clean_dir.display()))
+        })?;
+        if kind == ExternalToolKind::Explorer {
+            return spawn_explorer_open_directory(&existing_dir);
+        }
+
         let exe = resolve_tool_executable(kind)
             .ok_or_else(|| GitNestError::Workspace(format!("未在本机检测到 {}", kind.label())))?;
 
         let mut cmd = Command::new(&exe);
-        cmd.current_dir(worktree_dir)
+        cmd.current_dir(&existing_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
         match kind {
             ExternalToolKind::WindowsTerminal => {
-                cmd.arg("-d").arg(worktree_dir);
+                cmd.arg("-d").arg(&existing_dir);
             }
             ExternalToolKind::GitBash => {
-                cmd.arg(format!("--cd={}", worktree_dir.display()));
+                cmd.arg(format!("--cd={}", existing_dir.display()));
             }
             ExternalToolKind::PowerShell | ExternalToolKind::PowerShell7 => {
                 cmd.arg("-NoExit");
@@ -65,7 +73,7 @@ impl ExternalToolLauncher {
                 cmd.arg("/K");
             }
             ExternalToolKind::VsCode | ExternalToolKind::Cursor => {
-                cmd.arg("--reuse-window").arg(worktree_dir);
+                cmd.arg("--reuse-window").arg(&existing_dir);
             }
             ExternalToolKind::Explorer
             | ExternalToolKind::IntelliJIdea
@@ -76,7 +84,7 @@ impl ExternalToolLauncher {
             | ExternalToolKind::VisualStudio
             | ExternalToolKind::RustRover
             | ExternalToolKind::NotepadPlusPlus => {
-                cmd.arg(worktree_dir);
+                cmd.arg(&existing_dir);
             }
         }
 
@@ -86,11 +94,12 @@ impl ExternalToolLauncher {
     }
 
     pub fn open_file(kind: ExternalToolKind, file_path: &Path) -> Result<()> {
+        let clean_file = normalize_windows_display_path(file_path);
         if kind == ExternalToolKind::Explorer {
-            return Self::reveal_in_explorer(file_path);
+            return Self::reveal_in_explorer(&clean_file);
         }
         if kind.is_terminal() {
-            let dir = file_path.parent().unwrap_or(file_path);
+            let dir = clean_file.parent().unwrap_or(&clean_file);
             return Self::open_directory(kind, dir);
         }
         let exe = resolve_tool_executable(kind)
@@ -99,7 +108,7 @@ impl ExternalToolLauncher {
         if matches!(kind, ExternalToolKind::VsCode | ExternalToolKind::Cursor) {
             cmd.arg("--reuse-window");
         }
-        cmd.arg(file_path)
+        cmd.arg(&clean_file)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -108,20 +117,25 @@ impl ExternalToolLauncher {
         Ok(())
     }
 
-    /// 在 Windows 资源管理器中打开父目录并高亮选中指定文件（`explorer.exe /select,"<path>"`）
+    /// 1:1 对齐旧版 `external-application.adapter.ts:205-225`（`shell.showItemInFolder` + 父目录回退）：
+    /// 规范化 Git 正斜杠与扩展路径前缀，文件存在时在资源管理器中定位高亮该文件；若文件已删除或为保留设备名则自动打开最近存在的父文件夹
     pub fn reveal_in_explorer(target_path: &Path) -> Result<()> {
-        let sys_root = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let explorer = sys_root.join("explorer.exe");
-        let mut cmd = Command::new(explorer);
-        cmd.arg(format!("/select,{}", target_path.display()))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        cmd.spawn()
-            .map_err(|e| GitNestError::Io(format!("在资源管理器中定位失败: {e}")))?;
-        Ok(())
+        let clean_path = normalize_windows_display_path(target_path);
+        match resolve_explorer_reveal_action(&clean_path)? {
+            ExplorerRevealAction::SelectItem(item_path) => {
+                if explorer_spawn_suppressed() {
+                    return Ok(());
+                }
+                #[cfg(windows)]
+                if shell_open_folder_and_select_item(&item_path) {
+                    return Ok(());
+                }
+                spawn_explorer_select_item(&item_path)
+            }
+            ExplorerRevealAction::OpenDirectory(dir_path) => {
+                spawn_explorer_open_directory(&dir_path)
+            }
+        }
     }
 
     /// 在系统默认浏览器中安全打开 `http://` / `https://` 链接
@@ -681,10 +695,284 @@ impl ExternalToolLauncher {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExplorerRevealAction {
+    SelectItem(PathBuf),
+    OpenDirectory(PathBuf),
+}
+
+fn explorer_spawn_suppressed() -> bool {
+    std::env::var("GITNEST_SUPPRESS_EXPLORER_SPAWN")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// 将包含正斜杠 `/` 或 `\\?\` 前缀的路径统一转换为标准 Windows 反斜杠路径（供 `explorer.exe` 与 Shell PIDL 解析）
+pub fn normalize_windows_display_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    #[cfg(windows)]
+    {
+        let mut raw = abs.to_string_lossy().replace('/', "\\");
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            raw = format!(r"\\{unc}");
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            raw = rest.to_string();
+        }
+        if let Some(unc_body) = raw.strip_prefix(r"\\") {
+            let parts: Vec<&str> = unc_body
+                .split('\\')
+                .filter(|s| !s.is_empty() && *s != ".")
+                .collect();
+            return PathBuf::from(format!(r"\\{}", parts.join(r"\")));
+        }
+        let (drive, tail) = if raw.as_bytes().get(1) == Some(&b':') {
+            (&raw[..2], &raw[2..])
+        } else {
+            ("", raw.as_str())
+        };
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in tail.split('\\') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                let _ = stack.pop();
+            } else {
+                stack.push(seg);
+            }
+        }
+        if !drive.is_empty() {
+            if stack.is_empty() {
+                PathBuf::from(format!(r"{drive}\"))
+            } else {
+                PathBuf::from(format!(r"{drive}\{}", stack.join(r"\")))
+            }
+        } else {
+            PathBuf::from(stack.join(r"\"))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        abs
+    }
+}
+
+fn verbatim_check_path(clean_win_path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = clean_win_path.to_string_lossy();
+        if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+            return clean_win_path.to_path_buf();
+        }
+        if let Some(unc) = s.strip_prefix(r"\\") {
+            return PathBuf::from(format!(r"\\?\UNC\{unc}"));
+        }
+        if s.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(format!(r"\\?\{s}"));
+        }
+        clean_win_path.to_path_buf()
+    }
+    #[cfg(not(windows))]
+    {
+        clean_win_path.to_path_buf()
+    }
+}
+
+fn has_reserved_dos_segment(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let body = if s.as_bytes().get(1) == Some(&b':') {
+        &s[2..]
+    } else {
+        s.as_ref()
+    };
+    for seg in body.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg.ends_with(' ') || seg.ends_with('.') {
+            return true;
+        }
+        let stem = seg
+            .split('.')
+            .next()
+            .unwrap_or(seg)
+            .trim_end_matches([' ', '.']);
+        if matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "CONIN$"
+                | "CONOUT$"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn nearest_existing_directory(clean_path: &Path) -> Option<PathBuf> {
+    for anc in clean_path.ancestors() {
+        if anc.as_os_str().is_empty() || has_reserved_dos_segment(anc) {
+            continue;
+        }
+        let verb = verbatim_check_path(anc);
+        if std::fs::symlink_metadata(&verb).is_ok_and(|m| m.is_dir()) {
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
+fn resolve_explorer_reveal_action(clean_path: &Path) -> Result<ExplorerRevealAction> {
+    if !has_reserved_dos_segment(clean_path) {
+        let verb = verbatim_check_path(clean_path);
+        if std::fs::symlink_metadata(&verb).is_ok() {
+            return Ok(ExplorerRevealAction::SelectItem(clean_path.to_path_buf()));
+        }
+    }
+    let parent_start = clean_path.parent().unwrap_or(clean_path);
+    if let Some(dir) = nearest_existing_directory(parent_start) {
+        return Ok(ExplorerRevealAction::OpenDirectory(dir));
+    }
+    Err(GitNestError::Io(format!(
+        "在资源管理器中定位失败，路径及其父目录不存在: {}",
+        clean_path.display()
+    )))
+}
+
+fn explorer_executable_path() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("explorer.exe")
+}
+
+fn spawn_explorer_select_item(clean_item: &Path) -> Result<()> {
+    if explorer_spawn_suppressed() {
+        return Ok(());
+    }
+    let mut cmd = Command::new(explorer_executable_path());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(format!("/select,\"{}\"", clean_item.display()));
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.arg(clean_item);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| GitNestError::Io(format!("在资源管理器中定位失败: {e}")))?;
+    Ok(())
+}
+
+fn spawn_explorer_open_directory(clean_dir: &Path) -> Result<()> {
+    if explorer_spawn_suppressed() {
+        return Ok(());
+    }
+    let mut cmd = Command::new(explorer_executable_path());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(format!("\"{}\"", clean_dir.display()));
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.arg(clean_dir);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| GitNestError::Io(format!("打开资源管理器目录失败: {e}")))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn shell_open_folder_and_select_item(clean_item: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *const c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
+        fn ILFree(pidl: *mut c_void);
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    let wide: Vec<u16> = clean_item
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let co_hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED);
+        let should_uninit = co_hr == 0 || co_hr == 1;
+        let pidl = ILCreateFromPathW(wide.as_ptr());
+        if pidl.is_null() {
+            if should_uninit {
+                CoUninitialize();
+            }
+            return false;
+        }
+        let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+        ILFree(pidl);
+        if should_uninit {
+            CoUninitialize();
+        }
+        hr >= 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ExternalToolLauncher;
+    use super::{
+        ExplorerRevealAction, ExternalToolLauncher, normalize_windows_display_path,
+        resolve_explorer_reveal_action, verbatim_check_path,
+    };
     use gitnest_core::{ExternalToolKind, RepositoryTarget, Workspace, WorkspaceWorktree};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn rejects_unregistered_or_bare_worktree_before_spawning_terminal() {
@@ -721,5 +1009,54 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_bare.to_string().contains("裸仓库"));
+    }
+
+    #[test]
+    fn normalizes_mixed_git_slashes_and_falls_back_to_parent_for_deleted_or_con_files() {
+        let mixed = Path::new(
+            r"D:/code/sc/workspace/0824/ScCutSvr\src/main/java/fai/svr/ScAiEditAgentUtil.java",
+        );
+        assert_eq!(
+            normalize_windows_display_path(mixed),
+            PathBuf::from(
+                r"D:\code\sc\workspace\0824\ScCutSvr\src\main\java\fai\svr\ScAiEditAgentUtil.java"
+            )
+        );
+        assert_eq!(
+            normalize_windows_display_path(Path::new(r"\\?\D:\code\repo\src/app.rs")),
+            PathBuf::from(r"D:\code\repo\src\app.rs")
+        );
+
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gitnest_explorer_reveal_test_{}",
+            std::process::id()
+        ));
+        let sub_dir = tmp_root.join("src with spaces,and,comma");
+        let _ = std::fs::remove_dir_all(verbatim_check_path(&tmp_root));
+        std::fs::create_dir_all(&sub_dir).expect("create sub_dir");
+        let existing_file = sub_dir.join("Main.java");
+        std::fs::write(&existing_file, "class Main {}").expect("write Main.java");
+
+        let mixed_existing = PathBuf::from(existing_file.to_string_lossy().replace('\\', "/"));
+        let clean_existing = normalize_windows_display_path(&mixed_existing);
+        assert_eq!(
+            resolve_explorer_reveal_action(&clean_existing).expect("existing action"),
+            ExplorerRevealAction::SelectItem(normalize_windows_display_path(&existing_file))
+        );
+
+        let deleted_file = normalize_windows_display_path(&sub_dir.join("Deleted.java"));
+        assert_eq!(
+            resolve_explorer_reveal_action(&deleted_file).expect("deleted fallback"),
+            ExplorerRevealAction::OpenDirectory(normalize_windows_display_path(&sub_dir))
+        );
+
+        let con_file = normalize_windows_display_path(&sub_dir.join("CON"));
+        std::fs::write(verbatim_check_path(&con_file), "con").expect("write CON");
+        assert_eq!(
+            resolve_explorer_reveal_action(&con_file).expect("CON parent dir fallback"),
+            ExplorerRevealAction::OpenDirectory(normalize_windows_display_path(&sub_dir))
+        );
+
+        let _ = std::fs::remove_dir_all(verbatim_check_path(&tmp_root));
     }
 }

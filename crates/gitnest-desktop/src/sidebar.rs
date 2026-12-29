@@ -19,9 +19,10 @@ use crate::menu_popover::{
 };
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::{
-    AppToastTone, CONTROL_H_COMPACT, RADIUS_MD, configure_container_dialog,
-    danger_strong_button_variant, flat_bordered_button, flat_ghost_variant, flat_icon_button,
-    gn_input_small, primary_button_variant, push_app_toast, style_rect_button, viewport_width_px,
+    AppToastTone, CONTROL_H_COMPACT, DIALOG_W_COMPACT, RADIUS_MD, SCROLLBAR_SAFE_GUTTER_PX,
+    configure_container_dialog, danger_strong_button_variant, flat_bordered_button,
+    flat_ghost_variant, flat_icon_button, gn_input_small, primary_button_variant, push_app_toast,
+    style_rect_button, viewport_width_px,
 };
 use gitnest_core::{
     RepositoryGroup, RepositoryStatusSnapshot, RepositoryTarget, Workspace, WorkspaceFacetFilter,
@@ -903,7 +904,8 @@ impl GitNestApp {
             .flex_1()
             .min_h_0()
             .w_full()
-            .px_2()
+            .pl_2()
+            .pr(px(SCROLLBAR_SAFE_GUTTER_PX))
             .pb_3()
             .track_scroll(&self.sb_ui.tree_scroll_handle)
             .overflow_y_scrollbar()
@@ -1809,7 +1811,7 @@ impl GitNestApp {
             let ent = entity.clone();
             let gid = group_id.clone();
             let empty = inp.read(cx).value().trim().is_empty();
-            configure_container_dialog(dialog, 420.0)
+            configure_container_dialog(dialog, DIALOG_W_COMPACT)
                 .title("重命名分组")
                 .centered()
                 .child(
@@ -1890,7 +1892,7 @@ impl GitNestApp {
             let cur_val = inp.read(cx).value().trim().to_string();
             let save_disabled = cur_val.is_empty() || cur_val == init_n;
 
-            configure_container_dialog(dialog, 440.0)
+            configure_container_dialog(dialog, DIALOG_W_COMPACT)
                 .title("修改 Workspace 名称")
                 .centered()
                 .child(
@@ -2004,7 +2006,7 @@ impl GitNestApp {
             let id = ws_id.clone();
             let help_copy =
                 format!("用于 {ws_name}。留空可清除设置；生成 AI 提交信息时会自动插入第二行。");
-            configure_container_dialog(dialog, 440.0)
+            configure_container_dialog(dialog, DIALOG_W_COMPACT)
                 .title("设置 TAPD 关键字")
                 .centered()
                 .child(
@@ -2078,7 +2080,7 @@ impl GitNestApp {
             let tgt = target.clone();
             let rname = repo_name.clone();
             let rpath = repo_path.clone();
-            configure_container_dialog(dialog, 440.0)
+            configure_container_dialog(dialog, DIALOG_W_COMPACT)
                 .title("移出 Workspace？")
                 .centered()
                 .child(
@@ -2189,7 +2191,7 @@ impl GitNestApp {
             let ent = entity.clone();
             let id = ws_id.clone();
             let wname = ws_name.clone();
-            configure_container_dialog(dialog, 440.0)
+            configure_container_dialog(dialog, DIALOG_W_COMPACT)
                 .title("删除 Workspace？")
                 .centered()
                 .child(

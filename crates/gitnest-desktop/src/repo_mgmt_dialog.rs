@@ -3,9 +3,11 @@ use crate::icons::{icon_branch, icon_tag, icon_warning};
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
-    CONTROL_H_COMPACT, CONTROL_H_REGULAR, configure_busy_dialog, configure_info_dialog,
-    danger_strong_button_variant, empty_state_block, flat_bordered_button, no_results_state_block,
-    primary_button_variant, style_rect_button, win_display_path,
+    CONTROL_H_COMPACT, CONTROL_H_REGULAR, DIALOG_W_COMPACT, DIALOG_W_COMPLEX,
+    DIALOG_W_FILE_HISTORY, DIALOG_W_TARGET, branch_switch_list_max_h, configure_busy_dialog,
+    configure_info_dialog, danger_strong_button_variant, dialog_body_max_h, empty_state_block,
+    file_history_layout_h, flat_bordered_button, no_results_state_block, primary_button_variant,
+    style_rect_button, win_display_path,
 };
 use crate::ui_primitives::{gn_input_regular_p, gn_input_small_p};
 use gitnest_core::{BranchInfo, FileHistoryEntry, GitNestCommand, ManagedTag, RepositoryTarget};
@@ -36,8 +38,9 @@ struct BranchSwitchPanel {
 }
 
 impl Render for BranchSwitchPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
+        let list_max_h = branch_switch_list_max_h(window);
         let q = self.search.read(cx).value().trim().to_lowercase();
         let cur_path = self.current_wt_path.replace('/', "\\").to_lowercase();
         let list: Vec<BranchInfo> = self
@@ -62,7 +65,7 @@ impl Render for BranchSwitchPanel {
             .child(
                 div()
                     .id("branch-switch-scroll")
-                    .max_h(px(340.))
+                    .max_h(px(list_max_h))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -1001,12 +1004,13 @@ fn labeled_dialog_input(
 }
 
 impl Render for RepoManagementPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
+        let body_max_h = dialog_body_max_h(window, true);
         div()
             .id("rmgmt-scroll-body")
             .test_support()
-            .max_h(px(480.))
+            .max_h(px(body_max_h))
             .flex()
             .flex_col()
             .gap_3()
@@ -1251,8 +1255,9 @@ impl RepoTagActionPanel {
 }
 
 impl Render for RepoTagActionPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
+        let body_max_h = dialog_body_max_h(window, true);
         let busy = self.busy;
         let remotes = self
             .state
@@ -1266,6 +1271,8 @@ impl Render for RepoTagActionPanel {
         div()
             .id("repo-tag-action-body")
             .test_support()
+            .max_h(px(body_max_h))
+            .overflow_y_scrollbar()
             .flex()
             .flex_col()
             .gap_2p5()
@@ -1390,9 +1397,10 @@ struct FileHistoryDualPane {
 }
 
 impl Render for FileHistoryDualPane {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
-        div().h(px(520.)).w_full().child(
+        let layout_h = file_history_layout_h(window);
+        div().h(px(layout_h)).w_full().child(
             h_resizable("file-history-dual")
                 .child(
                     resizable_panel()
@@ -1518,7 +1526,7 @@ impl GitNestApp {
             }
         });
         window.open_dialog(cx, move |dialog, _, _| {
-            configure_info_dialog(dialog, 500.0, true)
+            configure_info_dialog(dialog, DIALOG_W_COMPACT, true)
                 .title("切换分支")
                 .centered()
                 .child(panel.clone())
@@ -1573,7 +1581,7 @@ impl GitNestApp {
                 window.open_dialog(cx, move |dialog, _, cx| {
                     let busy = panel.read(cx).busy;
                     let p_ref = panel.clone();
-                    configure_busy_dialog(dialog, 660.0, busy)
+                    configure_busy_dialog(dialog, DIALOG_W_COMPLEX, busy)
                         .title("远程与标签管理")
                         .centered()
                         .child(panel.clone())
@@ -1582,7 +1590,7 @@ impl GitNestApp {
                                 .child(
                                     flat_bordered_button(
                                         "rmgmt-footer-refresh",
-                                        CONTROL_H_REGULAR,
+                                        CONTROL_H_COMPACT,
                                         true,
                                         1200.0,
                                         cx,
@@ -1598,7 +1606,7 @@ impl GitNestApp {
                                 .child(
                                     flat_bordered_button(
                                         "rmgmt-footer-close",
-                                        CONTROL_H_REGULAR,
+                                        CONTROL_H_COMPACT,
                                         true,
                                         1200.0,
                                         cx,
@@ -1661,14 +1669,14 @@ impl GitNestApp {
                     let ok_btn = if destructive {
                         style_rect_button(
                             Button::new("tag-act-ok").custom(danger_strong_button_variant(cx)),
-                            CONTROL_H_REGULAR,
+                            CONTROL_H_COMPACT,
                             true,
                             1200.0,
                         )
                     } else {
                         style_rect_button(
                             Button::new("tag-act-ok").custom(primary_button_variant(cx)),
-                            CONTROL_H_REGULAR,
+                            CONTROL_H_COMPACT,
                             true,
                             1200.0,
                         )
@@ -1684,7 +1692,7 @@ impl GitNestApp {
                         p_sub.update(cx, |s, cx| s.submit(win, cx));
                     });
 
-                    configure_busy_dialog(dialog, 480.0, busy)
+                    configure_busy_dialog(dialog, DIALOG_W_TARGET, busy)
                         .title(title)
                         .centered()
                         .child(panel.clone())
@@ -1693,7 +1701,7 @@ impl GitNestApp {
                                 .child(
                                     flat_bordered_button(
                                         "tag-act-cancel",
-                                        CONTROL_H_REGULAR,
+                                        CONTROL_H_COMPACT,
                                         true,
                                         1200.0,
                                         cx,
@@ -1759,7 +1767,7 @@ impl GitNestApp {
                     .detach();
                 }
                 window.open_dialog(cx, move |dialog, _, _| {
-                    configure_info_dialog(dialog, 960.0, true)
+                    configure_info_dialog(dialog, DIALOG_W_FILE_HISTORY, true)
                         .title(format!("文件历史对比 (--follow): {relative_path}"))
                         .centered()
                         .child(panel.clone())

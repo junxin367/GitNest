@@ -122,24 +122,19 @@ impl GitCliAdapter {
         content_version: u64,
         cancel: Option<CancelReceiver>,
     ) -> Result<RepositoryStatusSnapshot> {
-        let status_out = self
-            .runner
-            .run_readonly(
-                worktree_path,
-                &["status", "--porcelain=v2", "--branch", "-z", "-uall"],
-                cancel.clone(),
-            )
-            .await?;
+        let status_fut = self.runner.run_readonly(
+            worktree_path,
+            &["status", "--porcelain=v2", "--branch", "-z", "-uall"],
+            cancel.clone(),
+        );
+        let head_fut = self.read_head_commit_summary(worktree_path, cancel.clone());
+        let (status_res, head_res) = tokio::join!(status_fut, head_fut);
+        let status_out = status_res?;
+        let recent_commit = head_res.ok().flatten();
 
         let workflow = resolve_git_dir(worktree_path)
             .map(|gd| detect_workflow_progress(&gd))
             .unwrap_or_default();
-
-        let recent_commit = self
-            .read_head_commit_summary(worktree_path, cancel.clone())
-            .await
-            .ok()
-            .flatten();
 
         let mut snap = parse_status_porcelain_v2_z(
             &status_out.stdout,
@@ -151,6 +146,7 @@ impl GitCliAdapter {
         );
         self.populate_snapshot_line_stats(worktree_path, &mut snap, cancel)
             .await;
+        snap.changes_revision = Some(compute_changes_revision(worktree_path, &snap));
         Ok(snap)
     }
 
@@ -160,28 +156,36 @@ impl GitCliAdapter {
         snap: &mut RepositoryStatusSnapshot,
         cancel: Option<CancelReceiver>,
     ) {
-        let staged_map = if snap.staged > 0 {
-            self.runner
-                .run_readonly(
-                    worktree_path,
-                    &["diff", "--cached", "--numstat", "-z"],
-                    cancel.clone(),
-                )
-                .await
-                .map(|o| parse_diff_numstat_z(&o.stdout))
-                .unwrap_or_default()
-        } else {
-            std::collections::HashMap::new()
+        let has_staged = snap.staged > 0;
+        let has_unstaged = snap.unstaged > 0;
+        let staged_cancel = cancel.clone();
+        let staged_fut = async move {
+            if has_staged {
+                self.runner
+                    .run_readonly(
+                        worktree_path,
+                        &["diff", "--cached", "--numstat", "-z"],
+                        staged_cancel,
+                    )
+                    .await
+                    .map(|o| parse_diff_numstat_z(&o.stdout))
+                    .unwrap_or_default()
+            } else {
+                std::collections::HashMap::new()
+            }
         };
-        let unstaged_map = if snap.unstaged > 0 {
-            self.runner
-                .run_readonly(worktree_path, &["diff", "--numstat", "-z"], cancel)
-                .await
-                .map(|o| parse_diff_numstat_z(&o.stdout))
-                .unwrap_or_default()
-        } else {
-            std::collections::HashMap::new()
+        let unstaged_fut = async move {
+            if has_unstaged {
+                self.runner
+                    .run_readonly(worktree_path, &["diff", "--numstat", "-z"], cancel)
+                    .await
+                    .map(|o| parse_diff_numstat_z(&o.stdout))
+                    .unwrap_or_default()
+            } else {
+                std::collections::HashMap::new()
+            }
         };
+        let (staged_map, unstaged_map) = tokio::join!(staged_fut, unstaged_fut);
 
         let mut untracked_budget = 150usize;
         for item in &mut snap.changes {
@@ -197,8 +201,8 @@ impl GitCliAdapter {
             }
             if item.is_untracked() && untracked_budget > 0 {
                 untracked_budget -= 1;
-                let full = worktree_path.join(&item.path);
-                if let Ok(meta) = std::fs::metadata(&full)
+                let full = to_verbatim_disk_path(&worktree_path.join(&item.path));
+                if let Ok(meta) = std::fs::symlink_metadata(&full)
                     && meta.is_file()
                     && meta.len() <= 1_048_576
                     && let Ok(bytes) = std::fs::read(&full)
@@ -260,4 +264,240 @@ pub(crate) fn resolve_contained_path(worktree_path: &Path, relative_path: &str) 
         )));
     }
     Ok(worktree_path.join(rel))
+}
+
+/// 将本地路径规范化为 Windows 逐字扩展路径（`\\?\D:\...`），绕过 `CON`/`NUL`/`AUX` 等 DOS 设备名与尾部空格/句点限制
+pub(crate) fn to_verbatim_disk_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let raw = abs.to_string_lossy().replace('/', "\\");
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(format!(r"\\?\{}", collapse_win_segments(rest)));
+        }
+        if raw.starts_with(r"\\.\") {
+            return PathBuf::from(raw);
+        }
+        if let Some(unc) = raw.strip_prefix(r"\\") {
+            return PathBuf::from(format!(r"\\?\UNC\{}", collapse_win_segments(unc)));
+        }
+        let cleaned = collapse_win_segments(&raw);
+        if cleaned.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(format!(r"\\?\{cleaned}"));
+        }
+        PathBuf::from(cleaned)
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(windows)]
+fn collapse_win_segments(input: &str) -> String {
+    let mut prefix = String::new();
+    let rest = if input.as_bytes().get(1) == Some(&b':') {
+        prefix.push_str(&input[..2]);
+        &input[2..]
+    } else {
+        input
+    };
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rest.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            let _ = stack.pop();
+        } else {
+            stack.push(seg);
+        }
+    }
+    if !prefix.is_empty() {
+        if stack.is_empty() {
+            format!(r"{prefix}\")
+        } else {
+            format!(r"{prefix}\{}", stack.join(r"\"))
+        }
+    } else {
+        stack.join(r"\")
+    }
+}
+
+/// 检测路径是否包含 Windows 保留设备名（如 `CON`、`PRN`、`AUX`、`NUL`、`COM1..9`、`LPT1..9`）或末尾空格/句点
+pub(crate) fn is_windows_reserved_device_path(relative_path: &str) -> bool {
+    for seg in relative_path.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg.ends_with(' ') || seg.ends_with('.') {
+            return true;
+        }
+        let stem = seg
+            .split('.')
+            .next()
+            .unwrap_or(seg)
+            .trim_end_matches([' ', '.']);
+        let upper = stem.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "CONIN$"
+                | "CONOUT$"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "COM\u{00b9}"
+                | "COM\u{00b2}"
+                | "COM\u{00b3}"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+                | "LPT\u{00b9}"
+                | "LPT\u{00b2}"
+                | "LPT\u{00b3}"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+struct DualFnvHasher {
+    h1: u64,
+    h2: u64,
+}
+
+impl DualFnvHasher {
+    fn new() -> Self {
+        Self {
+            h1: 0xcbf2_9ce4_8422_2325,
+            h2: 0x8422_2325_cbf2_9ce4,
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.h1 ^= b as u64;
+            self.h1 = self.h1.wrapping_mul(0x0000_0100_0000_01b3);
+            self.h2 = self.h2.wrapping_mul(0x0000_0100_0000_01b3) ^ (b as u64);
+        }
+        self.h1 ^= 0xff;
+        self.h1 = self.h1.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    fn write_str(&mut self, s: &str) {
+        self.write_u64(s.len() as u64);
+        self.write_bytes(s.as_bytes());
+    }
+
+    fn write_opt_str(&mut self, opt: Option<&str>) {
+        match opt {
+            Some(s) => {
+                self.write_bytes(&[1]);
+                self.write_str(s);
+            }
+            None => self.write_bytes(&[0]),
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_opt_u32(&mut self, opt: Option<u32>) {
+        match opt {
+            Some(v) => {
+                self.write_bytes(&[1]);
+                self.write_u64(v as u64);
+            }
+            None => self.write_bytes(&[0]),
+        }
+    }
+
+    fn write_file_stamp(&mut self, path: &Path) {
+        let verbatim = to_verbatim_disk_path(path);
+        match std::fs::symlink_metadata(&verbatim) {
+            Ok(meta) => {
+                let kind_tag = if meta.is_file() {
+                    1u8
+                } else if meta.is_dir() {
+                    2u8
+                } else {
+                    3u8
+                };
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                self.write_bytes(&[kind_tag]);
+                self.write_u64(meta.len());
+                self.write_u64(mtime_ns);
+            }
+            Err(_) => {
+                self.write_bytes(&[0]);
+            }
+        }
+    }
+
+    fn finish_hex(&self) -> String {
+        format!("rev-{:016x}{:016x}", self.h1, self.h2)
+    }
+}
+
+fn compute_changes_revision(worktree_path: &Path, snap: &RepositoryStatusSnapshot) -> String {
+    let mut h = DualFnvHasher::new();
+    h.write_opt_str(snap.branch.as_deref());
+    h.write_str(&snap.head);
+    h.write_u64(snap.staged as u64);
+    h.write_u64(snap.unstaged as u64);
+    h.write_u64(snap.untracked as u64);
+    h.write_u64(snap.conflicted as u64);
+    h.write_str(&format!("{:?}", snap.workflow));
+
+    if (snap.staged > 0 || snap.conflicted > 0)
+        && let Some(git_dir) = resolve_git_dir(worktree_path)
+    {
+        h.write_file_stamp(&git_dir.join("index"));
+    }
+
+    h.write_u64(snap.changes.len() as u64);
+    for item in &snap.changes {
+        h.write_str(&item.path);
+        h.write_opt_str(item.original_path.as_deref());
+        h.write_str(&format!(
+            "{:?}:{:?}",
+            item.index_status, item.worktree_status
+        ));
+        h.write_opt_u32(item.staged_additions);
+        h.write_opt_u32(item.staged_deletions);
+        h.write_opt_u32(item.unstaged_additions);
+        h.write_opt_u32(item.unstaged_deletions);
+        h.write_bytes(&[u8::from(item.is_binary)]);
+        h.write_file_stamp(&worktree_path.join(&item.path));
+    }
+    h.finish_hex()
 }

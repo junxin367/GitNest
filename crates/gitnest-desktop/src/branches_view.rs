@@ -7,9 +7,9 @@ use crate::menu_popover::{gitnest_menu_popover, menu_item};
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
-    AppToastTone, CONTROL_H_COMPACT, CONTROL_H_REGULAR, configure_busy_dialog, empty_state_block,
-    flat_bordered_button, flat_icon_button, primary_button_variant, push_app_toast,
-    style_rect_button,
+    AppToastTone, CONTROL_H_COMPACT, CONTROL_H_REGULAR, DIALOG_W_TARGET, configure_busy_dialog,
+    dialog_body_max_h, empty_state_block, flat_bordered_button, flat_icon_button,
+    primary_button_variant, push_app_toast, style_rect_button,
 };
 use crate::ui_primitives::{gn_input_regular_p, gn_input_small_p};
 use chrono::{DateTime, Local};
@@ -1457,7 +1457,7 @@ impl GitNestApp {
             cx.new(|cx| RepoCreationDialogPanel::new(app_ent, rt, initial_kind, window, cx));
         window.open_dialog(cx, move |dialog, _, cx| {
             let running = panel.read(cx).is_running();
-            configure_busy_dialog(dialog, 520.0, running)
+            configure_busy_dialog(dialog, DIALOG_W_TARGET, running)
                 .title("创建或克隆仓库")
                 .centered()
                 .child(panel.clone())
@@ -1685,8 +1685,9 @@ impl RepoCreationDialogPanel {
 }
 
 impl Render for RepoCreationDialogPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
+        let body_max_h = dialog_body_max_h(window, true);
         let running = self.is_running();
         let succeeded = self
             .job
@@ -1698,6 +1699,8 @@ impl Render for RepoCreationDialogPanel {
         div()
             .id("repo-creation-dialog-body")
             .test_support()
+            .max_h(px(body_max_h))
+            .overflow_y_scrollbar()
             .flex()
             .flex_col()
             .gap_3()

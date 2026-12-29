@@ -1,4 +1,6 @@
-use crate::client::{GitCliAdapter, resolve_contained_path};
+use crate::client::{
+    GitCliAdapter, is_windows_reserved_device_path, resolve_contained_path, to_verbatim_disk_path,
+};
 use crate::parsers::{parse_commit_log_z, parse_stash_list_z, resolve_git_dir};
 use gitnest_core::{
     CommitFileStat, CommitSummary, DiffMediaPreview, FileHistoryEntry, GitIgnoreScope,
@@ -162,7 +164,8 @@ impl GitCliAdapter {
                 error_message: Some("unsupported".into()),
             });
         };
-        match tokio::fs::metadata(&full).await {
+        let verbatim = to_verbatim_disk_path(&full);
+        match tokio::fs::symlink_metadata(&verbatim).await {
             Err(_) => Some(DiffMediaPreview {
                 kind: MediaPreviewKind::Unavailable,
                 mime_type: mime.into(),
@@ -200,7 +203,8 @@ impl GitCliAdapter {
         relative_path: &str,
     ) -> Result<String> {
         let full = resolve_contained_path(worktree_path, relative_path)?;
-        let bytes = tokio::fs::read(&full).await?;
+        let verbatim = to_verbatim_disk_path(&full);
+        let bytes = tokio::fs::read(&verbatim).await?;
         if bytes.iter().take(8000).any(|&b| b == 0) {
             return Ok(format!(
                 "diff --git a/{relative_path} b/{relative_path}\nnew file mode 100644\nBinary files /dev/null and b/{relative_path} differ\n"
@@ -232,7 +236,8 @@ impl GitCliAdapter {
         relative_path: &str,
     ) -> Result<String> {
         let full = resolve_contained_path(worktree_path, relative_path)?;
-        let bytes = tokio::fs::read(&full).await?;
+        let verbatim = to_verbatim_disk_path(&full);
+        let bytes = tokio::fs::read(&verbatim).await?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
@@ -244,7 +249,8 @@ impl GitCliAdapter {
         resolved_content: &str,
     ) -> Result<()> {
         let full = resolve_contained_path(worktree_path, relative_path)?;
-        tokio::fs::write(&full, resolved_content.as_bytes()).await?;
+        let verbatim = to_verbatim_disk_path(&full);
+        tokio::fs::write(&verbatim, resolved_content.as_bytes()).await?;
         self.stage_paths(worktree_path, &[relative_path.to_string()])
             .await
     }
@@ -442,13 +448,9 @@ impl GitCliAdapter {
         if paths.is_empty() {
             return Ok(());
         }
-        let has_head = self
-            .runner
-            .run_readonly(worktree_path, &["rev-parse", "--verify", "HEAD"], None)
-            .await
-            .is_ok();
+        let mut head_exists = true;
         for chunk in paths.chunks(PATH_BATCH_CHUNK_SIZE) {
-            if has_head {
+            if head_exists {
                 let mut args = vec![
                     "restore".to_string(),
                     "--staged".to_string(),
@@ -463,6 +465,7 @@ impl GitCliAdapter {
                 {
                     continue;
                 }
+                head_exists = false;
             }
             let mut fallback = vec![
                 "rm".to_string(),
@@ -517,17 +520,24 @@ impl GitCliAdapter {
                 .run_writable(worktree_path, &args, None, None)
                 .await?;
         }
-        for chunk in untracked.chunks(PATH_BATCH_CHUNK_SIZE) {
-            let mut args = vec![
-                "clean".to_string(),
-                "-f".to_string(),
-                "-d".to_string(),
-                "--".to_string(),
-            ];
-            args.extend(chunk.iter().cloned());
-            self.runner
-                .run_writable(worktree_path, &args, None, None)
-                .await?;
+
+        // 原生逐字路径直接移除未跟踪文件/目录（无需启动 ~90ms git clean 子进程，同时原生兼容 CON/NUL 等 Windows 保留设备名）
+        for rel in untracked {
+            if let Err(native_err) = remove_untracked_worktree_entry(worktree_path, rel) {
+                if is_windows_reserved_device_path(rel) {
+                    return Err(native_err);
+                }
+                let args = [
+                    "clean".to_string(),
+                    "-f".to_string(),
+                    "-d".to_string(),
+                    "--".to_string(),
+                    rel.clone(),
+                ];
+                self.runner
+                    .run_writable(worktree_path, &args, None, None)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -631,7 +641,8 @@ impl GitCliAdapter {
         scope: GitIgnoreScope,
     ) -> Result<IgnorePreflightPreview> {
         let full = resolve_contained_path(worktree_path, relative_path)?;
-        if tokio::fs::metadata(&full).await.is_err() {
+        let verbatim = to_verbatim_disk_path(&full);
+        if tokio::fs::symlink_metadata(&verbatim).await.is_err() {
             return Err(GitNestError::Workspace(format!(
                 "目标文件不存在或已被移除：{relative_path}"
             )));
@@ -882,4 +893,119 @@ mod tests {
             Some((MediaPreviewKind::Video, "video/mp4"))
         );
     }
+
+    #[tokio::test]
+    async fn discards_windows_reserved_con_file_and_updates_changes_revision() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("gitnest_git_con_rev_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&to_verbatim_disk_path(&tmp_dir));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp repo");
+
+        let adapter = GitCliAdapter::default();
+        adapter
+            .runner
+            .run_writable(&tmp_dir, &["init"], None, None)
+            .await
+            .expect("git init");
+
+        let nested_dir = tmp_dir.join("src").join("util");
+        std::fs::create_dir_all(&nested_dir).expect("create nested dir");
+        let nested_file = nested_dir.join("Agent.java");
+        std::fs::write(&nested_file, "line1\nline2\n").expect("write nested file");
+
+        let snap1 = adapter
+            .read_status_snapshot(&tmp_dir, "repo1", "wt1", 1, None)
+            .await
+            .expect("snap1");
+        let rev1 = snap1.changes_revision.clone().expect("changes_revision 1");
+        let snap1_repeat = adapter
+            .read_status_snapshot(&tmp_dir, "repo1", "wt1", 2, None)
+            .await
+            .expect("snap1 repeat");
+        assert_eq!(
+            snap1_repeat.changes_revision.as_deref(),
+            Some(rev1.as_str())
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&nested_file, "line1\nlineX\n").expect("in-place same-length edit");
+        let snap2 = adapter
+            .read_status_snapshot(&tmp_dir, "repo1", "wt1", 3, None)
+            .await
+            .expect("snap2");
+        assert_ne!(snap2.changes_revision, snap1.changes_revision);
+
+        let con_verbatim = to_verbatim_disk_path(&tmp_dir.join("CON"));
+        std::fs::write(&con_verbatim, "accidental con file\n").expect("create literal CON");
+        let patch = adapter
+            .synthesize_untracked_patch(&tmp_dir, "CON")
+            .await
+            .expect("read CON patch safely via verbatim path");
+        assert!(patch.contains("+accidental con file"));
+
+        adapter
+            .discard_paths(&tmp_dir, &[], &["CON".to_string()])
+            .await
+            .expect("discard literal CON untracked file");
+        assert!(std::fs::symlink_metadata(&con_verbatim).is_err());
+
+        let _ = std::fs::remove_dir_all(&to_verbatim_disk_path(&tmp_dir));
+    }
+}
+
+fn clear_readonly_recursive(verbatim_path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(verbatim_path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(verbatim_path, perms);
+        }
+        if meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && let Ok(entries) = std::fs::read_dir(verbatim_path)
+        {
+            for entry in entries.flatten() {
+                clear_readonly_recursive(&entry.path());
+            }
+        }
+    }
+}
+
+fn remove_untracked_worktree_entry(worktree_path: &Path, relative_path: &str) -> Result<()> {
+    let clean_rel = relative_path.trim_matches(['/', '\\']);
+    if clean_rel.eq_ignore_ascii_case(".git")
+        || clean_rel
+            .split(['/', '\\'])
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case(".git"))
+    {
+        return Err(GitNestError::Workspace("拒绝删除 .git 元数据目录".into()));
+    }
+    let contained = resolve_contained_path(worktree_path, clean_rel)?;
+    let verbatim = to_verbatim_disk_path(&contained);
+    let Ok(meta) = std::fs::symlink_metadata(&verbatim) else {
+        return Ok(());
+    };
+    clear_readonly_recursive(&verbatim);
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        std::fs::remove_dir_all(&verbatim)
+            .map_err(|e| GitNestError::Io(format!("删除未跟踪目录 {relative_path} 失败: {e}")))?;
+    } else if std::fs::remove_file(&verbatim).is_err() {
+        std::fs::remove_dir(&verbatim)
+            .map_err(|e| GitNestError::Io(format!("删除未跟踪文件 {relative_path} 失败: {e}")))?;
+    }
+
+    let root_verbatim = to_verbatim_disk_path(worktree_path);
+    let mut parent_opt = verbatim.parent();
+    while let Some(parent) = parent_opt {
+        if parent == root_verbatim || !parent.starts_with(&root_verbatim) {
+            break;
+        }
+        if std::fs::remove_dir(parent).is_err() {
+            break;
+        }
+        parent_opt = parent.parent();
+    }
+    Ok(())
 }

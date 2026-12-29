@@ -5,45 +5,111 @@ use gitnest_core::{
 };
 use gitnest_git::IgnorePreflightPreview;
 
+use std::sync::Arc;
+
 impl WorkspaceRuntime {
-    pub async fn stage_files(&self, target: &RepositoryTarget, paths: &[String]) -> Result<()> {
+    pub async fn stage_files(
+        self: &Arc<Self>,
+        target: &RepositoryTarget,
+        paths: &[String],
+    ) -> Result<()> {
         let path = self.require_worktree_path(&target.worktree_id)?;
-        let _lock = self.repo_mutex(&target.repository_id).lock_owned().await;
+        self.yield_background_fetch(&target.repository_id);
+        let lock = self.repo_mutex(&target.repository_id).lock_owned().await;
         self.git.stage_paths(&path, paths).await?;
+        drop(lock);
+        if self
+            .try_project_snapshot_and_reconcile_bg(target, |s| s.project_stage_paths(Some(paths)))
+        {
+            return Ok(());
+        }
         self.refresh_single_target(target).await
     }
 
-    pub async fn stage_all(&self, target: &RepositoryTarget) -> Result<()> {
+    pub async fn stage_all(self: &Arc<Self>, target: &RepositoryTarget) -> Result<()> {
         let path = self.require_worktree_path(&target.worktree_id)?;
-        let _lock = self.repo_mutex(&target.repository_id).lock_owned().await;
+        self.yield_background_fetch(&target.repository_id);
+        let lock = self.repo_mutex(&target.repository_id).lock_owned().await;
         self.git.stage_all(&path).await?;
+        drop(lock);
+        if self.try_project_snapshot_and_reconcile_bg(target, |s| s.project_stage_paths(None)) {
+            return Ok(());
+        }
         self.refresh_single_target(target).await
     }
 
-    pub async fn unstage_files(&self, target: &RepositoryTarget, paths: &[String]) -> Result<()> {
+    pub async fn unstage_files(
+        self: &Arc<Self>,
+        target: &RepositoryTarget,
+        paths: &[String],
+    ) -> Result<()> {
         let path = self.require_worktree_path(&target.worktree_id)?;
-        let _lock = self.repo_mutex(&target.repository_id).lock_owned().await;
+        self.yield_background_fetch(&target.repository_id);
+        let lock = self.repo_mutex(&target.repository_id).lock_owned().await;
         self.git.unstage_paths(&path, paths).await?;
+        drop(lock);
+        if self
+            .try_project_snapshot_and_reconcile_bg(target, |s| s.project_unstage_paths(Some(paths)))
+        {
+            return Ok(());
+        }
         self.refresh_single_target(target).await
     }
 
-    pub async fn unstage_all(&self, target: &RepositoryTarget) -> Result<()> {
+    pub async fn unstage_all(self: &Arc<Self>, target: &RepositoryTarget) -> Result<()> {
         let path = self.require_worktree_path(&target.worktree_id)?;
-        let _lock = self.repo_mutex(&target.repository_id).lock_owned().await;
+        self.yield_background_fetch(&target.repository_id);
+        let lock = self.repo_mutex(&target.repository_id).lock_owned().await;
         self.git.unstage_all(&path).await?;
+        drop(lock);
+        if self.try_project_snapshot_and_reconcile_bg(target, |s| s.project_unstage_paths(None)) {
+            return Ok(());
+        }
         self.refresh_single_target(target).await
     }
 
     pub async fn discard_files(
-        &self,
+        self: &Arc<Self>,
         target: &RepositoryTarget,
         tracked: &[String],
         untracked: &[String],
     ) -> Result<()> {
         let path = self.require_worktree_path(&target.worktree_id)?;
-        let _lock = self.repo_mutex(&target.repository_id).lock_owned().await;
+        self.yield_background_fetch(&target.repository_id);
+        let lock = self.repo_mutex(&target.repository_id).lock_owned().await;
         self.git.discard_paths(&path, tracked, untracked).await?;
+        drop(lock);
+        if self.try_project_snapshot_and_reconcile_bg(target, |s| {
+            s.project_discard_paths(tracked, untracked)
+        }) {
+            return Ok(());
+        }
         self.refresh_single_target(target).await
+    }
+
+    fn try_project_snapshot_and_reconcile_bg(
+        self: &Arc<Self>,
+        target: &RepositoryTarget,
+        mutate: impl FnOnce(&mut gitnest_core::RepositoryStatusSnapshot),
+    ) -> bool {
+        let projected = {
+            let mut guard = self.write_state();
+            if let Some(snap) = guard.snapshots.get_mut(&target.key())
+                && snap.error.is_none()
+            {
+                mutate(snap);
+                true
+            } else {
+                false
+            }
+        };
+        if projected {
+            self.bump_revision();
+            let mut wts = std::collections::HashSet::with_capacity(1);
+            wts.insert(target.worktree_id.clone());
+            self.enqueue_worktree_refresh_ids(wts);
+        }
+        projected
     }
 
     pub async fn commit_staged(
@@ -64,6 +130,7 @@ impl WorkspaceRuntime {
         body: Option<&str>,
     ) -> Result<String> {
         let path = self.require_worktree_path(&target.worktree_id)?;
+        self.yield_background_fetch(&target.repository_id);
         let _lock = self.repo_mutex(&target.repository_id).lock_owned().await;
         if auto_stage_all {
             self.git.stage_all(&path).await?;
@@ -80,6 +147,7 @@ impl WorkspaceRuntime {
         resolved_content: &str,
     ) -> Result<()> {
         let path = self.require_worktree_path(&target.worktree_id)?;
+        self.yield_background_fetch(&target.repository_id);
         let _lock = self.repo_mutex(&target.repository_id).lock_owned().await;
         self.git
             .write_resolved_conflict_and_stage(&path, relative_path, resolved_content)
@@ -95,6 +163,7 @@ impl WorkspaceRuntime {
         single_path: Option<&str>,
     ) -> Result<()> {
         let path = self.require_worktree_path(&target.worktree_id)?;
+        self.yield_background_fetch(&target.repository_id);
         let _lock = self.repo_mutex(&target.repository_id).lock_owned().await;
         self.git
             .stash_push(&path, message, include_untracked, single_path)
@@ -120,6 +189,7 @@ impl WorkspaceRuntime {
         action: StashAction,
     ) -> Result<()> {
         let path = self.require_worktree_path(&target.worktree_id)?;
+        self.yield_background_fetch(&target.repository_id);
         let _lock = self.repo_mutex(&target.repository_id).lock_owned().await;
         self.git
             .stash_mutate_checked(&path, stash_ref, expected_hash, action)

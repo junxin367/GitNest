@@ -3,8 +3,8 @@ use crate::icons::{icon_download, icon_external, icon_refresh, icon_repository, 
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
-    CONTROL_H_COMPACT, CONTROL_H_REGULAR, configure_busy_dialog, flat_bordered_button,
-    style_rect_button,
+    CONTROL_H_COMPACT, DIALOG_NOTES_MAX_H, DIALOG_W_INFORMATION, RADIUS_MD, configure_busy_dialog,
+    dialog_body_max_h, flat_bordered_button, style_rect_button, viewport_width_px,
 };
 use chrono::Utc;
 use gitnest_core::{ApplicationUpdateState, UpdateDistributionKind, UpdatePhase};
@@ -14,6 +14,7 @@ use gpui_kit::component::{
     Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogFooter,
+    scroll::ScrollableElement as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -608,8 +609,10 @@ impl GitNestApp {
             self.acknowledge_update_prompt(&ver);
         }
         let entity = cx.entity().clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let p = GitNestPalette::from_cx(cx);
+            let vp_w = viewport_width_px(window);
+            let body_max_h = dialog_body_max_h(window, true);
             let st = entity.read(cx).update_state.clone();
             let busy = matches!(
                 st.phase,
@@ -642,7 +645,7 @@ impl GitNestApp {
             let notes = release_notes_text(&st);
             let ent_primary = entity.clone();
 
-            configure_busy_dialog(dialog, 480.0, busy)
+            configure_busy_dialog(dialog, DIALOG_W_INFORMATION, busy)
                 .title(format!("版本 v{cur_ver}"))
                 .centered()
                 .child(render_version_dialog_body(
@@ -655,6 +658,8 @@ impl GitNestApp {
                     rel_btn_lbl,
                     rel_url,
                     notes,
+                    vp_w,
+                    body_max_h,
                     p,
                     cx,
                 ))
@@ -663,9 +668,9 @@ impl GitNestApp {
                         .child(
                             flat_bordered_button(
                                 "version-close-btn",
-                                CONTROL_H_REGULAR,
+                                CONTROL_H_COMPACT,
                                 true,
-                                1200.0,
+                                vp_w,
                                 cx,
                             )
                             .gn_disabled(busy)
@@ -675,6 +680,7 @@ impl GitNestApp {
                         .child(render_version_primary_button(
                             &st,
                             busy,
+                            vp_w,
                             ent_primary,
                             rel_url_primary,
                         )),
@@ -694,6 +700,8 @@ fn render_version_dialog_body(
     rel_btn_lbl: &'static str,
     rel_url: String,
     notes: Option<String>,
+    vp_w: f32,
+    body_max_h: f32,
     p: GitNestPalette,
     cx: &mut App,
 ) -> impl IntoElement {
@@ -705,10 +713,13 @@ fn render_version_dialog_body(
     } else {
         0
     };
+    let narrow = vp_w <= 760.0;
 
     div()
         .id("version-dialog-body")
         .test_support()
+        .max_h(px(body_max_h))
+        .overflow_y_scrollbar()
         .flex()
         .flex_col()
         .gap_3()
@@ -718,7 +729,7 @@ fn render_version_dialog_body(
                 .id("version-dialog-facts")
                 .test_support()
                 .grid()
-                .grid_cols(2)
+                .grid_cols(if narrow { 1 } else { 4 })
                 .gap_2()
                 .child(version_fact_tile("当前版本", format!("v{cur_ver}"), p))
                 .child(version_fact_tile("最新版本", latest_txt.to_string(), p))
@@ -734,23 +745,25 @@ fn render_version_dialog_body(
                 .id("version-section-project")
                 .test_support()
                 .p_3()
-                .rounded(px(8.))
+                .rounded(px(RADIUS_MD))
                 .bg(p.surface_2)
                 .border_1()
                 .border_color(p.border_soft)
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap_3()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_3()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_2()
+                                .text_sm()
                                 .font_semibold()
                                 .text_color(p.text)
                                 .child(icon_repository().small())
@@ -761,7 +774,7 @@ fn render_version_dialog_body(
                                 "version-open-project",
                                 CONTROL_H_COMPACT,
                                 true,
-                                1200.0,
+                                vp_w,
                                 cx,
                             )
                             .icon(icon_external().xsmall())
@@ -773,16 +786,18 @@ fn render_version_dialog_body(
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .justify_start()
                         .gap_2()
-                        .child(div().text_color(p.muted).child("项目 URL"))
+                        .min_w_0()
+                        .child(div().flex_shrink_0().text_color(p.muted).child("项目 URL"))
                         .child(
                             div()
                                 .id("version-project-url")
                                 .test_support()
+                                .min_w_0()
                                 .font_family("Cascadia Code")
                                 .truncate()
-                                .text_color(p.text_soft)
+                                .text_color(p.accent)
                                 .child(GITNEST_PROJECT_URL),
                         ),
                 ),
@@ -792,23 +807,25 @@ fn render_version_dialog_body(
                 .id("version-section-update")
                 .test_support()
                 .p_3()
-                .rounded(px(8.))
+                .rounded(px(RADIUS_MD))
                 .bg(p.surface_2)
                 .border_1()
                 .border_color(p.border_soft)
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap_3()
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_3()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_2()
+                                .text_sm()
                                 .font_semibold()
                                 .text_color(p.text)
                                 .child(icon_download().small())
@@ -819,7 +836,7 @@ fn render_version_dialog_body(
                                 "version-open-release",
                                 CONTROL_H_COMPACT,
                                 true,
-                                1200.0,
+                                vp_w,
                                 cx,
                             )
                             .icon(icon_external().xsmall())
@@ -830,10 +847,14 @@ fn render_version_dialog_body(
                 .child(
                     div()
                         .grid()
-                        .grid_cols(2)
+                        .grid_cols(if narrow { 1 } else { 2 })
                         .gap_2()
-                        .child(version_fact_tile("目标版本", target_txt.to_string(), p))
-                        .child(version_fact_tile("发布时间", pub_txt.to_string(), p)),
+                        .child(version_inline_meta_row(
+                            "目标版本",
+                            target_txt.to_string(),
+                            p,
+                        ))
+                        .child(version_inline_meta_row("发布时间", pub_txt.to_string(), p)),
                 )
                 .when(show_progress, |el| {
                     el.child(
@@ -841,11 +862,11 @@ fn render_version_dialog_body(
                             .id("version-download-progress")
                             .test_support()
                             .flex()
-                            .flex_col()
-                            .gap_1()
+                            .items_center()
+                            .gap_3()
                             .child(
                                 div()
-                                    .w_full()
+                                    .flex_1()
                                     .h(px(6.))
                                     .rounded(px(999.))
                                     .bg(p.surface_3)
@@ -857,7 +878,7 @@ fn render_version_dialog_body(
                                             .bg(p.accent),
                                     ),
                             )
-                            .child(div().text_color(p.muted).child(format!(
+                            .child(div().flex_shrink_0().text_color(p.muted).child(format!(
                                 "{} / {} · {}%",
                                 format_bytes(st.downloaded_bytes),
                                 format_bytes(tot_b),
@@ -871,10 +892,13 @@ fn render_version_dialog_body(
                         div()
                             .id("version-release-notes")
                             .test_support()
-                            .p_2()
-                            .rounded(px(6.))
-                            .bg(if is_err { p.red_soft } else { p.surface })
-                            .text_color(if is_err { p.red } else { p.text_soft })
+                            .max_h(px(DIALOG_NOTES_MAX_H))
+                            .overflow_y_scrollbar()
+                            .line_height(relative(1.55))
+                            .when(is_err, |d| {
+                                d.p_2().rounded(px(6.)).bg(p.red_soft).text_color(p.red)
+                            })
+                            .when(!is_err, |d| d.text_color(p.text_soft))
                             .child(txt),
                     )
                 }),
@@ -883,21 +907,47 @@ fn render_version_dialog_body(
 
 fn version_fact_tile(label: &'static str, value: String, p: GitNestPalette) -> Div {
     div()
-        .p_2()
-        .rounded(px(7.))
-        .bg(p.surface)
+        .p_3()
+        .min_w_0()
+        .rounded(px(RADIUS_MD))
+        .bg(p.surface_2)
         .border_1()
         .border_color(p.border_soft)
         .flex()
         .flex_col()
-        .gap_0p5()
+        .gap_1()
         .child(div().text_color(p.muted).child(label))
-        .child(div().font_semibold().text_color(p.text).child(value))
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .truncate()
+                .text_color(p.text)
+                .child(value),
+        )
+}
+
+fn version_inline_meta_row(label: &'static str, value: String, p: GitNestPalette) -> Div {
+    div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(div().flex_shrink_0().text_color(p.muted).child(label))
+        .child(
+            div()
+                .min_w_0()
+                .font_semibold()
+                .truncate()
+                .text_color(p.text)
+                .child(value),
+        )
 }
 
 fn render_version_primary_button(
     st: &ApplicationUpdateState,
     busy: bool,
+    vp_w: f32,
     entity: Entity<GitNestApp>,
     rel_url: String,
 ) -> Button {
@@ -911,12 +961,12 @@ fn render_version_primary_button(
             };
             return style_rect_button(
                 Button::new("version-primary-btn").primary(),
-                CONTROL_H_REGULAR,
+                CONTROL_H_COMPACT,
                 true,
-                1200.0,
+                vp_w,
             )
             .gn_disabled(busy)
-            .icon(icon_download().small())
+            .icon(icon_download().xsmall())
             .label(lbl)
             .on_click(move |_, window, cx| {
                 entity.update(cx, |app, cx| {
@@ -926,11 +976,11 @@ fn render_version_primary_button(
         }
         return style_rect_button(
             Button::new("version-primary-btn").primary(),
-            CONTROL_H_REGULAR,
+            CONTROL_H_COMPACT,
             true,
-            1200.0,
+            vp_w,
         )
-        .icon(icon_external().small())
+        .icon(icon_external().xsmall())
         .label("打开 Release")
         .on_click(move |_, _, cx| cx.open_url(&rel_url));
     }
@@ -941,15 +991,15 @@ fn render_version_primary_button(
         "检查更新"
     };
     let icon = if st.phase == UpdatePhase::Checking {
-        icon_sparkles().small()
+        icon_sparkles().xsmall()
     } else {
-        icon_refresh().small()
+        icon_refresh().xsmall()
     };
     style_rect_button(
         Button::new("version-primary-btn").primary(),
-        CONTROL_H_REGULAR,
+        CONTROL_H_COMPACT,
         true,
-        1200.0,
+        vp_w,
     )
     .gn_disabled(busy)
     .icon(icon)

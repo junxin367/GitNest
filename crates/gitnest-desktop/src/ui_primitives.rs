@@ -5,10 +5,11 @@ use crate::theme::GitNestPalette;
 use gitnest_core::WorkspaceTabPreference;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
-    FocusableExt as _, Icon, StyledExt as _, WindowExt as _,
+    FocusableExt as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     dialog::{Dialog, DialogEntrance},
     input::{Input, InputState},
+    label::Label,
     notification::{Notification, NotificationType},
     skeleton::Skeleton,
 };
@@ -26,6 +27,8 @@ pub const CONTROL_PX_DESKTOP: f32 = 12.0;
 pub const CONTROL_PX_COMPACT: f32 = 8.0;
 pub const CARD_NESTING_PAD: f32 = 12.0;
 pub const TABLE_HEADER_HEIGHT: f32 = 35.0;
+/// `gpui-component` 覆盖式纵向滚动条触控区宽度（16px），供带右侧行内按钮的滚动列表预留独立滚动条槽位（对齐 CSS `scrollbar-gutter: stable`）
+pub const SCROLLBAR_SAFE_GUTTER_PX: f32 = 16.0;
 
 pub const RADIUS_SM: f32 = 4.0;
 pub const RADIUS_MD: f32 = 8.0;
@@ -236,10 +239,11 @@ pub fn gn_input_regular(state: &Entity<InputState>, cx: &App) -> Input {
     gn_input_regular_p(state, GitNestPalette::from_cx(cx))
 }
 
-/// 1:1 对齐旧版 `primitives.css:688-693` `<Input size="large">` 档位：高度 `40px`、内边距 `16px`、圆角 `8px`、底色 `--surface-2`。
+/// 1:1 对齐旧版 `primitives.css:688-693` `<Input size="large">` 档位：高度 `40px`、字号 `16px`（`--font-size-emphasis`）、内边距 `16px`、圆角 `8px`、底色 `--surface-2`。
 pub fn gn_input_large(state: &Entity<InputState>, cx: &App) -> Input {
     let p = GitNestPalette::from_cx(cx);
     Input::new(state)
+        .large()
         .h(px(CONTROL_H_LARGE))
         .px(px(16.))
         .py(px(0.))
@@ -249,18 +253,67 @@ pub fn gn_input_large(state: &Entity<InputState>, cx: &App) -> Input {
         .border_color(p.border)
 }
 
+/// 1:1 对齐旧版 `primitives.css:18, 33-51` 按钮三档字号：
+/// - `small (32px)` -> `12px` (`--font-size-caption`)
+/// - `medium (35px)` -> `14px` (`--font-size-body`)
+/// - `large (40px)` -> `16px` (`--font-size-emphasis`)
 pub fn style_rect_button(btn: Button, height: f32, compact: bool, viewport_w: f32) -> Button {
     let h_pad = if compact {
         CONTROL_PX_COMPACT
     } else {
         responsive_control_px(viewport_w)
     };
-    btn.h(px(height))
+    let sized_btn = if height <= CONTROL_H_COMPACT + 0.5 {
+        btn.xsmall()
+    } else if height >= CONTROL_H_LARGE - 0.5 {
+        btn.large()
+    } else {
+        btn.with_size(gpui_kit::component::Size::Medium)
+    };
+    sized_btn
+        .h(px(height))
         .px(px(h_pad))
         .gap(px(BUTTON_ICON_GAP))
         .rounded(px(RADIUS_MD))
         .focus_ring(false)
         .cursor_pointer()
+}
+
+/// 单行可滑动框选并 `Ctrl+C` 复制的文本组件（基于 `gpui-component` `Label::selectable(true)` + `TextSelectionLayer`）：
+/// 采用 `overflow_x_scroll` + `whitespace_nowrap` + `cursor_text`，避免 `TextOverflow` 截断底层字符，拖拽到边缘可自动滚选完整路径。
+pub fn selectable_text_line(
+    id_prefix: &'static str,
+    text: impl Into<SharedString>,
+    fg: Hsla,
+) -> Stateful<Div> {
+    let text: SharedString = text.into();
+    let label_id: ElementId = (ElementId::from(id_prefix), text.clone()).into();
+    div()
+        .id(id_prefix)
+        .min_w_0()
+        .overflow_x_scroll()
+        .whitespace_nowrap()
+        .cursor_text()
+        .text_color(fg)
+        .child(
+            Label::new(text)
+                .id(label_id)
+                .selectable(true)
+                .text_color(fg)
+                .whitespace_nowrap()
+                .cursor_text(),
+        )
+}
+
+/// 1:1 对齐旧版 `diff-workspace.css:360-366` 与 `diff-viewer.css:335`（`direction: rtl; text-overflow: ellipsis; text-align: left`）：
+/// 路径超出容器宽度时从左侧开头省略（`…/java/fai/app/ScCutDef.java`），始终完整保留末尾真实文件名。
+pub fn start_ellipsis_path(text: impl Into<SharedString>) -> Div {
+    div()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis_start()
+        .child(text.into())
 }
 
 pub fn flat_bordered_button(
@@ -896,6 +949,48 @@ pub fn inline_hint_slot(message: Option<SharedString>, color: Hsla) -> Div {
         .when_some(message, |el, msg| el.child(msg))
 }
 
+/// 旧版 `primitives.css:912-935`、`overlays.css:240,574` 与 `file-history.css:1,7` 弹窗宽高真源：
+/// - `.gn-dialog` 默认 `complex`: `width: min(720px, calc(100vw - 48px))`
+/// - `[data-size="compact"]`: `520px`
+/// - `[data-size="target"]`: `560px`
+/// - `[data-size="information"]`: `620px`
+/// - `.gn-dialog`: `max-height: min(680px, calc(100vh - 48px))`
+/// - `.gn-dialog.file-history-dialog`: `width: min(1180px, calc(100vw - 48px)); max-height: min(880px, calc(100vh - 48px))`
+pub const DIALOG_W_COMPACT: f32 = 520.0;
+pub const DIALOG_W_TARGET: f32 = 560.0;
+pub const DIALOG_W_INFORMATION: f32 = 620.0;
+pub const DIALOG_W_COMPLEX: f32 = 720.0;
+pub const DIALOG_W_FILE_HISTORY: f32 = 1180.0;
+pub const DIALOG_MAX_H: f32 = 680.0;
+pub const DIALOG_MAX_H_FILE_HISTORY: f32 = 880.0;
+pub const DIALOG_VIEWPORT_MARGIN: f32 = 48.0;
+pub const DIALOG_NOTES_MAX_H: f32 = 180.0;
+
+pub fn dialog_surface_max_h(viewport_h: f32, cap: f32) -> f32 {
+    (viewport_h - DIALOG_VIEWPORT_MARGIN).clamp(240.0, cap)
+}
+
+/// 由于 `gpui-component` 的 `Dialog::render` 在 `refine_style` 之后硬编码覆写了外层 `max_h(view_size.height - 32px)`，
+/// 通过约束弹窗主体 `max_h`（含 `overflow_y_scrollbar` 自适应短内容收缩、长内容截断滚动）严格保证总高度不超过 `min(680px, calc(100vh - 48px))`。
+pub fn dialog_body_max_h(window: &Window, has_footer: bool) -> f32 {
+    let vp_h = f32::from(window.viewport_size().height);
+    let chrome_h = if has_footer { 112.0 } else { 64.0 };
+    (dialog_surface_max_h(vp_h, DIALOG_MAX_H) - chrome_h).max(140.0)
+}
+
+/// 旧版 `overlays.css:240` `.branch-switch-list { max-height: min(360px, 42vh); }`
+pub fn branch_switch_list_max_h(window: &Window) -> f32 {
+    let vp_h = f32::from(window.viewport_size().height);
+    (vp_h * 0.42).clamp(160.0, 360.0)
+}
+
+/// 旧版 `file-history.css:1,7` `.file-history-layout { min-height: 320px; height: min(65vh, 720px); }`
+pub fn file_history_layout_h(window: &Window) -> f32 {
+    let vp_h = f32::from(window.viewport_size().height);
+    let max_inner = (dialog_surface_max_h(vp_h, DIALOG_MAX_H_FILE_HISTORY) - 108.0).max(240.0);
+    (vp_h * 0.65).clamp(320.0, 720.0).min(max_inner)
+}
+
 /// 旧版 `Dialog.tsx`：默认允许点击遮罩与 Esc 关闭（仅在 busy/dismissDisabled 时锁定）
 pub fn configure_container_dialog(dialog: Dialog, width: f32) -> Dialog {
     dialog
@@ -1038,6 +1133,16 @@ mod tests {
         assert_eq!(MOTION_EXIT_MS, 140);
         assert_eq!(MOTION_MICRO_MS, 180);
         assert_eq!(MOTION_LAYER_MS, 240);
+        assert_eq!(DIALOG_W_COMPACT, 520.0);
+        assert_eq!(DIALOG_W_TARGET, 560.0);
+        assert_eq!(DIALOG_W_INFORMATION, 620.0);
+        assert_eq!(DIALOG_W_COMPLEX, 720.0);
+        assert_eq!(DIALOG_W_FILE_HISTORY, 1180.0);
+        assert_eq!(DIALOG_MAX_H, 680.0);
+        assert_eq!(DIALOG_MAX_H_FILE_HISTORY, 880.0);
+        assert_eq!(DIALOG_NOTES_MAX_H, 180.0);
+        assert_eq!(dialog_surface_max_h(1080.0, DIALOG_MAX_H), 680.0);
+        assert_eq!(dialog_surface_max_h(600.0, DIALOG_MAX_H), 552.0);
     }
 
     #[core::prelude::v1::test]

@@ -4,9 +4,10 @@ use crate::theme::GitNestPalette;
 use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::gn_input_regular_p;
 use crate::ui_primitives::{
-    AppToastTone, CONTROL_H_COMPACT, CONTROL_H_REGULAR, configure_busy_dialog,
-    configure_container_dialog, danger_strong_button_variant, empty_state_block,
-    flat_bordered_button, primary_button_variant, push_app_toast, style_rect_button,
+    AppToastTone, CONTROL_H_COMPACT, CONTROL_H_REGULAR, DIALOG_W_FILE_HISTORY, DIALOG_W_TARGET,
+    configure_busy_dialog, configure_container_dialog, danger_strong_button_variant,
+    dialog_body_max_h, empty_state_block, file_history_layout_h, flat_bordered_button,
+    primary_button_variant, push_app_toast, style_rect_button,
 };
 use gitnest_core::{FileHistoryEntry, GitIgnoreScope, RepositoryTarget, StashAction, StashEntry};
 use gitnest_git::IgnorePreflightPreview;
@@ -160,14 +161,17 @@ impl IgnoreRuleModalView {
 }
 
 impl Render for IgnoreRuleModalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
+        let body_max_h = dialog_body_max_h(window, false);
         let busy = self.submitting;
         let show_retry = self.preview.is_none() && !self.loading && !busy;
 
         div()
             .id("ignore-rule-dialog-body")
             .test_support()
+            .max_h(px(body_max_h))
+            .overflow_y_scrollbar()
             .flex()
             .flex_col()
             .gap_3()
@@ -316,8 +320,9 @@ impl DiscardModalView {
 }
 
 impl Render for DiscardModalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
+        let body_max_h = dialog_body_max_h(window, false);
         let untracked_cnt = self.untracked_paths.len();
         let tracked_cnt = self.tracked_paths.len();
         let total = tracked_cnt + untracked_cnt;
@@ -364,6 +369,8 @@ impl Render for DiscardModalView {
         div()
             .id("discard-confirm-dialog-body")
             .test_support()
+            .max_h(px(body_max_h))
+            .overflow_y_scrollbar()
             .flex()
             .flex_col()
             .gap_3()
@@ -1247,8 +1254,9 @@ impl FileHistoryModalView {
 }
 
 impl Render for FileHistoryModalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
+        let layout_h = file_history_layout_h(window);
         div()
             .id("file-history-dialog-body")
             .test_support()
@@ -1257,7 +1265,7 @@ impl Render for FileHistoryModalView {
             .gap_3()
             .child(
                 div()
-                    .h(px(520.))
+                    .h(px(layout_h))
                     .w_full()
                     .rounded(px(8.))
                     .border_1()
@@ -1309,7 +1317,7 @@ impl GitNestApp {
         });
         window.open_dialog(cx, move |dialog, _, cx| {
             let busy = panel.read(cx).submitting;
-            configure_busy_dialog(dialog, 480.0, busy)
+            configure_busy_dialog(dialog, DIALOG_W_TARGET, busy)
                 .title("预览忽略规则")
                 .centered()
                 .child(panel.clone())
@@ -1353,7 +1361,7 @@ impl GitNestApp {
         });
         window.open_dialog(cx, move |dialog, _, cx| {
             let busy = panel.read(cx).submitting;
-            configure_busy_dialog(dialog, 460.0, busy)
+            configure_busy_dialog(dialog, DIALOG_W_TARGET, busy)
                 .title(title.clone())
                 .centered()
                 .child(panel.clone())
@@ -1392,7 +1400,7 @@ impl GitNestApp {
         });
         window.open_dialog(cx, move |dialog, _, cx| {
             let busy = panel.read(cx).submitting;
-            configure_busy_dialog(dialog, 460.0, busy)
+            configure_busy_dialog(dialog, DIALOG_W_TARGET, busy)
                 .title("创建储藏")
                 .centered()
                 .child(panel.clone())
@@ -1425,7 +1433,7 @@ impl GitNestApp {
         });
         window.open_dialog(cx, move |dialog, _, cx| {
             let busy = panel.read(cx).submitting;
-            configure_busy_dialog(dialog, 460.0, busy)
+            configure_busy_dialog(dialog, DIALOG_W_TARGET, busy)
                 .title(title.clone())
                 .centered()
                 .child(panel.clone())
@@ -1442,7 +1450,7 @@ impl GitNestApp {
         let rt = Arc::clone(&self.runtime);
         let panel = cx.new(|cx| FileHistoryModalView::new(rt, target, relative_path, window, cx));
         window.open_dialog(cx, move |dialog, _, _| {
-            configure_container_dialog(dialog, 980.0)
+            configure_container_dialog(dialog, DIALOG_W_FILE_HISTORY)
                 .title("文件历史")
                 .centered()
                 .child(panel.clone())

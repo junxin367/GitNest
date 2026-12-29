@@ -108,11 +108,20 @@ impl WorkspaceScanner {
                 continue;
             }
 
-            let mut root_wts = Vec::new();
+            // 1:1 对齐旧版 `workspace-assembler.ts::assignDiscoveriesToRoots` + `registerRepository`：
+            // 仅将当前 `outcome.root` 实际物理扫描命中且归属该 root 的目录生成分组目标；全部关联 worktrees 仍登记进 `worktrees_by_id`。
+            let outcome_root_id = root_canonical_identity(&outcome.root);
+            let mut root_wts: Vec<WorkspaceWorktree> = Vec::new();
             for dir in &outcome.candidates {
-                if is_excluded_from_root(&outcome.root, dir) {
+                let Some(dir_owner) = find_owning_root(&roots, dir) else {
+                    continue;
+                };
+                if root_canonical_identity(dir_owner) != outcome_root_id
+                    || is_excluded_from_root(dir_owner, dir)
+                {
                     continue;
                 }
+                let dir_canon = normalize_path_identity(dir);
                 match self.git.probe_repository(dir).await {
                     Ok(discovered) => {
                         let repo_id = discovered.repository.id.clone();
@@ -129,13 +138,11 @@ impl WorkspaceScanner {
                                 discovered.repository.primary_worktree_id.clone();
                         }
                         for wt in discovered.worktrees {
-                            let wt_path = Path::new(&wt.path);
-                            if let Some(owner) = find_owning_root(&roots, wt_path)
-                                && is_excluded_from_root(owner, wt_path)
+                            let wt_canon = normalize_path_identity(Path::new(&wt.path));
+                            if !wt.is_bare
+                                && wt_canon == dir_canon
+                                && !root_wts.iter().any(|x| x.id == wt.id)
                             {
-                                continue;
-                            }
-                            if !wt.is_bare {
                                 root_wts.push(wt.clone());
                             }
                             worktrees_by_id.entry(wt.id.clone()).or_insert(wt);
@@ -151,16 +158,10 @@ impl WorkspaceScanner {
                 }
             }
             all_issues.extend(outcome.issues.iter().cloned());
-            discovered_by_root.insert(outcome.root.canonical_path.clone(), root_wts);
+            discovered_by_root.insert(outcome_root_id, root_wts);
         }
 
-        let groups = assemble_all_groups(
-            &previous,
-            &roots,
-            &root_outcomes,
-            &discovered_by_root,
-            &worktrees_by_id,
-        );
+        let groups = assemble_all_groups(&previous, &roots, &root_outcomes, &discovered_by_root);
 
         let mut repositories: Vec<WorkspaceRepository> = repositories_by_id.into_values().collect();
         repositories.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -190,6 +191,30 @@ impl WorkspaceScanner {
     }
 }
 
+/// 统一规范化旧版 Electron（反斜杠 `d:\code\...`）与 Rust（正斜杠 `d:/code/...`）的 `canonicalPath` 字符串，
+/// 防止混合斜杠格式导致 `find_owning_root` / `relative_segments_under_root` 误判路径不在根目录下。
+pub fn normalize_stored_identity(raw: &str) -> String {
+    let trimmed_raw = raw.trim();
+    let stripped = trimmed_raw.strip_prefix(r"\\?\").unwrap_or(trimmed_raw);
+    let unified = stripped.replace('\\', "/");
+    let trimmed = unified.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn root_canonical_identity(root: &WorkspaceRoot) -> String {
+    if !root.path.trim().is_empty() && Path::new(&root.path).exists() {
+        normalize_path_identity(Path::new(&root.path))
+    } else if !root.canonical_path.trim().is_empty() {
+        normalize_stored_identity(&root.canonical_path)
+    } else {
+        normalize_path_identity(Path::new(&root.path))
+    }
+}
+
 pub fn normalize_exclude_rel_path(raw: &str) -> String {
     raw.trim()
         .split(['/', '\\'])
@@ -204,12 +229,12 @@ pub fn relative_segments_under_root(
     target_path: &Path,
 ) -> Option<Vec<String>> {
     let target_canon = normalize_path_identity(target_path);
-    if target_canon == root.canonical_path {
+    let root_canon = root_canonical_identity(root);
+    if target_canon == root_canon {
         return Some(Vec::new());
     }
-    let prefix = format!("{}/", root.canonical_path);
+    let prefix = format!("{root_canon}/");
     let rel = target_canon.strip_prefix(&prefix)?;
-    // Preserve original-case directory segment names from `target_path` when possible
     let seg_count = rel.split('/').filter(|s| !s.is_empty()).count();
     let comps: Vec<String> = target_path
         .components()
@@ -227,6 +252,7 @@ pub fn relative_segments_under_root(
     }
 }
 
+/// 1:1 对齐旧版 `workspace-assembler.ts::isExcludedFromRoot`（第 222-244 行）：按相对根目录路径前缀精确匹配。
 pub fn is_excluded_from_root(root: &WorkspaceRoot, target_path: &Path) -> bool {
     let Some(rel_segs) = relative_segments_under_root(root, target_path) else {
         return false;
@@ -234,19 +260,12 @@ pub fn is_excluded_from_root(root: &WorkspaceRoot, target_path: &Path) -> bool {
     let rel_lower = rel_segs.join("/").to_ascii_lowercase();
     root.excludes.iter().any(|ex| {
         let norm_ex = normalize_exclude_rel_path(ex);
-        if norm_ex.is_empty() {
-            return false;
-        }
-        if !norm_ex.contains('/') {
-            rel_segs
-                .iter()
-                .any(|seg| seg.eq_ignore_ascii_case(&norm_ex))
-        } else {
-            rel_lower == norm_ex || rel_lower.starts_with(&format!("{norm_ex}/"))
-        }
+        !norm_ex.is_empty()
+            && (rel_lower == norm_ex || rel_lower.starts_with(&format!("{norm_ex}/")))
     })
 }
 
+/// 1:1 对齐旧版 `workspace-assembler.ts::findOwningRoot`（第 246-257 行），兼容旧版反斜杠 `canonicalPath`。
 pub fn find_owning_root<'a>(
     roots: &'a [WorkspaceRoot],
     target_path: &Path,
@@ -255,12 +274,117 @@ pub fn find_owning_root<'a>(
     roots
         .iter()
         .filter(|r| {
-            target_canon == r.canonical_path
-                || target_canon.starts_with(&format!("{}/", r.canonical_path))
+            let r_canon = root_canonical_identity(r);
+            !r_canon.is_empty()
+                && (target_canon == r_canon || target_canon.starts_with(&format!("{r_canon}/")))
         })
-        .max_by_key(|r| r.canonical_path.len())
+        .max_by_key(|r| root_canonical_identity(r).len())
 }
 
+/// 1:1 按旧版 `workspace-assembler.ts` 校验并自愈持久化 Workspace 的分组拓扑：
+/// 1. 剔除跨目录混入的外部 Linked Worktree（`find_owning_root == None`）；
+/// 2. 若历史缓存分组曾被意外清空为 `0` 目标，自动从 `workspace.worktrees` 中位于 `roots` 内的目录重建基线分组。
+pub fn sanitize_workspace_groups_to_roots(workspace: &mut Workspace) -> bool {
+    let roots = workspace.roots();
+    if roots.is_empty() || workspace.worktrees.is_empty() {
+        return false;
+    }
+    let wt_by_id: HashMap<&str, &WorkspaceWorktree> = workspace
+        .worktrees
+        .iter()
+        .map(|wt| (wt.id.as_str(), wt))
+        .collect();
+
+    let mut changed = false;
+    let mut cleaned_groups = Vec::with_capacity(workspace.groups.len());
+    for grp in &workspace.groups {
+        let had_targets = !grp.targets.is_empty();
+        let kept: Vec<RepositoryTarget> = grp
+            .targets
+            .iter()
+            .filter(|t| {
+                let Some(wt) = wt_by_id.get(t.worktree_id.as_str()) else {
+                    return false;
+                };
+                if wt.is_bare {
+                    return false;
+                }
+                let wt_path = Path::new(&wt.path);
+                find_owning_root(&roots, wt_path)
+                    .is_some_and(|owner| !is_excluded_from_root(owner, wt_path))
+            })
+            .cloned()
+            .collect();
+        if kept.len() != grp.targets.len() {
+            changed = true;
+        }
+        if !kept.is_empty() || !had_targets {
+            cleaned_groups.push(RepositoryGroup {
+                id: grp.id.clone(),
+                name: grp.name.clone(),
+                targets: kept,
+                collapsed: grp.collapsed,
+            });
+        } else {
+            changed = true;
+        }
+    }
+
+    let total_kept_targets: usize = cleaned_groups.iter().map(|g| g.targets.len()).sum();
+    if total_kept_targets == 0 {
+        let prev_by_id: HashMap<String, &RepositoryGroup> =
+            workspace.groups.iter().map(|g| (g.id.clone(), g)).collect();
+        let root_count = roots.len();
+        let mut rebuilt = Vec::new();
+        for root in &roots {
+            let r_id = root_canonical_identity(root);
+            let in_root_wts: Vec<WorkspaceWorktree> = workspace
+                .worktrees
+                .iter()
+                .filter(|wt| {
+                    if wt.is_bare {
+                        return false;
+                    }
+                    let wt_path = Path::new(&wt.path);
+                    find_owning_root(&roots, wt_path).is_some_and(|owner| {
+                        root_canonical_identity(owner) == r_id
+                            && !is_excluded_from_root(owner, wt_path)
+                    })
+                })
+                .cloned()
+                .collect();
+            rebuilt.extend(create_groups_for_root(
+                root,
+                &in_root_wts,
+                &prev_by_id,
+                root_count,
+            ));
+        }
+        if !rebuilt.is_empty() {
+            workspace.groups = rebuilt;
+            changed = true;
+        } else if changed {
+            workspace.groups = cleaned_groups;
+        }
+    } else if changed {
+        workspace.groups = cleaned_groups;
+    }
+
+    let valid_targets = workspace.targets();
+    let sel_invalid = workspace
+        .selected_target
+        .as_ref()
+        .is_none_or(|sel| !valid_targets.iter().any(|t| t.key() == sel.key()));
+    if sel_invalid && !valid_targets.is_empty() {
+        workspace.selected_target = valid_targets.into_iter().next();
+        changed = true;
+    }
+    changed
+}
+
+/// 1:1 对齐旧版 `workspace-scanner.ts::scanRoot`（第 116-265 行）：
+/// - 根目录自身若为 Git 仓库仍继续扫描直接子目录；非根子目录一旦命中 `.git` 立即停止向仓库内部工作树下钻（`depth > 0` 返回）；
+/// - 仅排除 `DEFAULT_WORKSPACE_EXCLUDES` 与 `root.excludes`，并拦截指向根目录外的符号链接。
 fn collect_git_candidates_for_root(
     root: &WorkspaceRoot,
     dir: &Path,
@@ -273,18 +397,34 @@ fn collect_git_candidates_for_root(
     if is_excluded_from_root(root, dir) {
         return;
     }
+    let root_canon = root_canonical_identity(root);
     let identity = normalize_path_identity(dir);
+    if !root_canon.is_empty()
+        && identity != root_canon
+        && !identity.starts_with(&format!("{root_canon}/"))
+    {
+        issues.push(WorkspaceScanIssue {
+            path: dir.to_string_lossy().into_owned(),
+            code: WorkspaceScanIssueCode::OutsideRootLinkSkipped,
+            message: "已跳过解析到 Workspace 根目录之外的链接目录。".into(),
+        });
+        return;
+    }
     if !visited.insert(identity) {
         issues.push(WorkspaceScanIssue {
             path: dir.to_string_lossy().into_owned(),
             code: WorkspaceScanIssueCode::SymlinkLoopSkipped,
-            message: "检测到重复或符号链接循环路径，已跳过".into(),
+            message: "已跳过解析到已扫描位置的目录，避免循环扫描。".into(),
         });
         return;
     }
 
-    if dir.join(".git").exists() {
+    let repository_found = dir.join(".git").exists();
+    if repository_found {
         candidates.push(dir.to_path_buf());
+        if depth > 0 {
+            return;
+        }
     }
 
     if depth >= MAX_SCAN_DEPTH {
@@ -305,17 +445,32 @@ fn collect_git_candidates_for_root(
         }
     };
 
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.')
-            || default_excludes.contains(&name.to_ascii_lowercase())
-            || is_excluded_from_root(root, &path)
-        {
-            continue;
-        }
+    let mut child_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|path| {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            path.is_dir()
+                && !default_excludes.contains(&name.to_ascii_lowercase())
+                && !is_excluded_from_root(root, path)
+        })
+        .collect();
+    child_dirs.sort_by(|a, b| {
+        a.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase()
+            .cmp(
+                &b.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase(),
+            )
+    });
+
+    for path in child_dirs {
         if path.is_dir() {
             collect_git_candidates_for_root(
                 root,
@@ -373,6 +528,7 @@ fn preserve_groups_for_offline_root(
     root: &WorkspaceRoot,
     roots: &[WorkspaceRoot],
 ) -> Vec<RepositoryGroup> {
+    let root_id = root_canonical_identity(root);
     let wt_by_key: HashMap<String, &WorkspaceWorktree> = previous
         .worktrees
         .iter()
@@ -391,8 +547,8 @@ fn preserve_groups_for_offline_root(
                         return false;
                     };
                     let wt_path = Path::new(&wt.path);
-                    let owner = find_owning_root(roots, wt_path).or_else(|| roots.first());
-                    owner.is_some_and(|o| o.canonical_path == root.canonical_path)
+                    find_owning_root(roots, wt_path)
+                        .is_some_and(|o| root_canonical_identity(o) == root_id)
                         && !is_excluded_from_root(root, wt_path)
                 })
                 .cloned()
@@ -407,55 +563,39 @@ fn preserve_groups_for_offline_root(
         .collect()
 }
 
+/// 1:1 对齐旧版 `workspace-assembler.ts::assemble`（第 92-109 行）：
+/// 仅基于每个 root 自身物理扫描命中的 `discovered_by_root` 构建分组，不跨目录拉入外部 Linked Worktree。
 fn assemble_all_groups(
     previous: &Workspace,
     roots: &[WorkspaceRoot],
     outcomes: &[RootScanOutcome],
     discovered_by_root: &HashMap<String, Vec<WorkspaceWorktree>>,
-    all_worktrees: &BTreeMap<String, WorkspaceWorktree>,
 ) -> Vec<RepositoryGroup> {
     let prev_by_id: HashMap<String, &RepositoryGroup> =
         previous.groups.iter().map(|g| (g.id.clone(), g)).collect();
     let root_count = roots.len();
-    let mut assigned_wt_ids = HashSet::new();
     let mut built_groups = Vec::new();
 
     for outcome in outcomes {
         if outcome.offline {
-            let preserved = preserve_groups_for_offline_root(previous, &outcome.root, roots);
-            for g in &preserved {
-                for t in &g.targets {
-                    assigned_wt_ids.insert(t.worktree_id.clone());
-                }
-            }
-            built_groups.extend(preserved);
+            built_groups.extend(preserve_groups_for_offline_root(
+                previous,
+                &outcome.root,
+                roots,
+            ));
             continue;
         }
-        let mut root_wts = discovered_by_root
-            .get(&outcome.root.canonical_path)
+        let root_id = root_canonical_identity(&outcome.root);
+        let root_wts = discovered_by_root
+            .get(&root_id)
             .cloned()
             .unwrap_or_default();
-        // Include external linked worktrees whose repository primary belongs to this root
-        for wt in all_worktrees.values() {
-            if wt.is_bare || assigned_wt_ids.contains(&wt.id) {
-                continue;
-            }
-            let owner = find_owning_root(roots, Path::new(&wt.path));
-            let belongs_here = match owner {
-                Some(o) => o.canonical_path == outcome.root.canonical_path,
-                None => outcome.root.canonical_path == roots[0].canonical_path,
-            };
-            if belongs_here && !root_wts.iter().any(|x| x.id == wt.id) {
-                root_wts.push(wt.clone());
-            }
-        }
-        let created = create_groups_for_root(&outcome.root, &root_wts, &prev_by_id, root_count);
-        for g in &created {
-            for t in &g.targets {
-                assigned_wt_ids.insert(t.worktree_id.clone());
-            }
-        }
-        built_groups.extend(created);
+        built_groups.extend(create_groups_for_root(
+            &outcome.root,
+            &root_wts,
+            &prev_by_id,
+            root_count,
+        ));
     }
 
     // Preserve previous custom group ordering when groups match
@@ -684,5 +824,110 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].name, "原/根仓库");
         assert_eq!(groups[1].name, "packages");
+    }
+
+    #[test]
+    fn excludes_external_linked_worktrees_outside_workspace_roots_and_sanitizes_cached_groups() {
+        let root_dir = PathBuf::from(r"D:\code\sc\sc_code");
+        // 真实复现旧版 Electron 持久化的反斜杠 canonicalPath (`d:\code\sc\sc_code`)
+        let root = WorkspaceRoot {
+            path: root_dir.to_string_lossy().into_owned(),
+            canonical_path: r"d:\code\sc\sc_code".into(),
+            excludes: Vec::new(),
+        };
+        let in_root_wt = WorkspaceWorktree {
+            id: "wt_core".into(),
+            repository_id: "repo_sc".into(),
+            name: "core".into(),
+            path: root_dir.join("core").to_string_lossy().into_owned(),
+            canonical_path: r"d:\code\sc\sc_code\core".into(),
+            git_dir: None,
+            head: "111".into(),
+            branch: Some("pre-production".into()),
+            is_primary: true,
+            is_bare: false,
+            is_detached: false,
+            is_locked: false,
+            lock_reason: None,
+            is_prunable: false,
+            prune_reason: None,
+        };
+        let external_wt_path = PathBuf::from(r"D:\code\sc\workspace\2026-08-07-video-tagging");
+        let external_wt = WorkspaceWorktree {
+            id: "wt_ext".into(),
+            repository_id: "repo_sc".into(),
+            name: "2026-08-07-video-tagging".into(),
+            path: external_wt_path.to_string_lossy().into_owned(),
+            canonical_path: r"d:\code\sc\workspace\2026-08-07-video-tagging".into(),
+            git_dir: None,
+            head: "222".into(),
+            branch: Some("codex/0824-video-tagging".into()),
+            is_primary: false,
+            is_bare: false,
+            is_detached: false,
+            is_locked: false,
+            lock_reason: None,
+            is_prunable: false,
+            prune_reason: None,
+        };
+
+        let mut discovered_by_root = HashMap::new();
+        discovered_by_root.insert(root_canonical_identity(&root), vec![in_root_wt.clone()]);
+        let outcomes = vec![RootScanOutcome {
+            root: root.clone(),
+            offline: false,
+            candidates: vec![root_dir.join("core")],
+            issues: Vec::new(),
+        }];
+        let prev = Workspace::empty("ws_sc", "sc_code");
+        let groups = assemble_all_groups(
+            &prev,
+            std::slice::from_ref(&root),
+            &outcomes,
+            &discovered_by_root,
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].targets.len(), 1);
+        assert_eq!(groups[0].targets[0].worktree_id, "wt_core");
+
+        // 1) 历史缓存中若残留跨 Workspace 的外部 worktree（且 root.canonicalPath 为反斜杠格式），启动时保留真仓库、剔除外部 worktree
+        let mut cached_ws = Workspace::empty("ws_sc", "sc_code");
+        cached_ws.path = Some(root.path.clone());
+        cached_ws.canonical_path = Some(root.canonical_path.clone());
+        cached_ws.worktrees = vec![in_root_wt.clone(), external_wt.clone()];
+        cached_ws.groups = vec![RepositoryGroup {
+            id: "grp_root".into(),
+            name: "原/根仓库".into(),
+            targets: vec![
+                RepositoryTarget::new("repo_sc", "wt_core"),
+                RepositoryTarget::new("repo_sc", "wt_ext"),
+            ],
+            collapsed: false,
+        }];
+        cached_ws.selected_target = Some(RepositoryTarget::new("repo_sc", "wt_ext"));
+        assert!(sanitize_workspace_groups_to_roots(&mut cached_ws));
+        assert_eq!(cached_ws.groups[0].targets.len(), 1);
+        assert_eq!(cached_ws.groups[0].targets[0].worktree_id, "wt_core");
+        assert_eq!(
+            cached_ws.selected_target,
+            Some(RepositoryTarget::new("repo_sc", "wt_core"))
+        );
+
+        // 2) 若分组 targets 此前被意外清空为 0（`暂无仓库`），自动从 `worktrees` 中位于 `roots` 内的目录自愈重建分组
+        cached_ws.groups = vec![RepositoryGroup {
+            id: "grp_root".into(),
+            name: "原/根仓库".into(),
+            targets: Vec::new(),
+            collapsed: false,
+        }];
+        cached_ws.selected_target = None;
+        assert!(sanitize_workspace_groups_to_roots(&mut cached_ws));
+        assert_eq!(cached_ws.groups.len(), 1);
+        assert_eq!(cached_ws.groups[0].targets.len(), 1);
+        assert_eq!(cached_ws.groups[0].targets[0].worktree_id, "wt_core");
+        assert_eq!(
+            cached_ws.selected_target,
+            Some(RepositoryTarget::new("repo_sc", "wt_core"))
+        );
     }
 }

@@ -2,9 +2,10 @@ use crate::app::GitNestApp;
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::{
-    AppToastTone, CONTROL_H_REGULAR, configure_busy_dialog, configure_container_dialog,
-    danger_strong_button_variant, flat_bordered_button, gn_input_regular, gn_input_regular_p,
-    primary_button_variant, push_app_toast, style_rect_button,
+    AppToastTone, CONTROL_H_REGULAR, DIALOG_NOTES_MAX_H, DIALOG_W_TARGET, configure_busy_dialog,
+    configure_container_dialog, danger_strong_button_variant, dialog_body_max_h,
+    flat_bordered_button, gn_input_regular, gn_input_regular_p, primary_button_variant,
+    push_app_toast, style_rect_button,
 };
 use gitnest_core::{GitNestCommand, MergeMode, RepositoryTarget, ResetMode, WorkflowAction};
 use gitnest_git::WorkflowInspectContext;
@@ -15,6 +16,7 @@ use gpui_kit::component::{
     checkbox::Checkbox,
     dialog::DialogFooter,
     input::{InputState, Textarea, TextareaState},
+    scroll::ScrollableElement as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -393,8 +395,9 @@ impl HistoryOpModalView {
 }
 
 impl Render for HistoryOpModalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
+        let body_max_h = dialog_body_max_h(window, false);
         let kind = self.kind;
         let busy = self.loading || self.submitting;
         let branch_label = if self.loading {
@@ -419,6 +422,8 @@ impl Render for HistoryOpModalView {
         div()
             .id("history-operation-dialog-body")
             .test_support()
+            .max_h(px(body_max_h))
+            .overflow_y_scrollbar()
             .flex()
             .flex_col()
             .gap_3()
@@ -481,12 +486,21 @@ impl Render for HistoryOpModalView {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap_0p5()
+                                    .gap_1()
                                     .text_color(p.text_soft)
                                     .child(format!("当前有 {} 个变更路径：", paths.len()))
-                                    .children(paths.into_iter().take(6).map(|fp| {
-                                        div().font_family("Cascadia Code").child(fp)
-                                    })),
+                                    .child(
+                                        div()
+                                            .id("history-operation-paths")
+                                            .max_h(px(DIALOG_NOTES_MAX_H))
+                                            .overflow_y_scrollbar()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .children(paths.into_iter().map(|fp| {
+                                                div().font_family("Cascadia Code").child(fp)
+                                            })),
+                                    ),
                             )
                         })
                         .child(
@@ -914,8 +928,9 @@ impl WorkflowDraftModalView {
 }
 
 impl Render for WorkflowDraftModalView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
+        let body_max_h = dialog_body_max_h(window, false);
         let busy = self.loading || self.submitting;
         let head_changed = !self.loading
             && self.expected_head.as_ref().is_some_and(|exp| {
@@ -942,6 +957,8 @@ impl Render for WorkflowDraftModalView {
         div()
             .id("workflow-draft-dialog-body")
             .test_support()
+            .max_h(px(body_max_h))
+            .overflow_y_scrollbar()
             .flex()
             .flex_col()
             .gap_3()
@@ -1424,7 +1441,7 @@ impl GitNestApp {
             let p_ref = panel.read(cx);
             let busy = p_ref.loading || p_ref.submitting;
             let title = kind.base_title(p_ref.no_commit);
-            configure_busy_dialog(dialog, 480.0, busy)
+            configure_busy_dialog(dialog, DIALOG_W_TARGET, busy)
                 .title(title)
                 .centered()
                 .child(panel.clone())
@@ -1446,7 +1463,7 @@ impl GitNestApp {
         window.open_dialog(cx, move |dialog, _, cx| {
             let p_ref = panel.read(cx);
             let busy = p_ref.loading || p_ref.submitting;
-            configure_busy_dialog(dialog, 480.0, busy)
+            configure_busy_dialog(dialog, DIALOG_W_TARGET, busy)
                 .title("修改最近一次提交（Amend）")
                 .centered()
                 .child(panel.clone())
@@ -1468,7 +1485,7 @@ impl GitNestApp {
         window.open_dialog(cx, move |dialog, _, cx| {
             let p_ref = panel.read(cx);
             let busy = p_ref.loading || p_ref.submitting;
-            configure_busy_dialog(dialog, 480.0, busy)
+            configure_busy_dialog(dialog, DIALOG_W_TARGET, busy)
                 .title("撤销最近提交（保留修改）")
                 .centered()
                 .child(panel.clone())
@@ -1499,7 +1516,7 @@ impl GitNestApp {
         });
         window.open_dialog(cx, move |dialog, _, cx| {
             let busy = panel.read(cx).submitting;
-            configure_busy_dialog(dialog, 460.0, busy)
+            configure_busy_dialog(dialog, DIALOG_W_TARGET, busy)
                 .title("从所选提交创建分支")
                 .centered()
                 .child(panel.clone())
@@ -1528,7 +1545,7 @@ impl GitNestApp {
         });
         window.open_dialog(cx, move |dialog, _, cx| {
             let busy = panel.read(cx).submitting;
-            configure_busy_dialog(dialog, 440.0, busy)
+            configure_busy_dialog(dialog, DIALOG_W_TARGET, busy)
                 .title("重命名分支")
                 .centered()
                 .child(panel.clone())
@@ -1599,7 +1616,7 @@ impl GitNestApp {
                     })
                     .into_any_element()
             };
-            configure_container_dialog(dialog, 440.0)
+            configure_container_dialog(dialog, DIALOG_W_TARGET)
                 .title(title)
                 .centered()
                 .child(div().text_xs().child(desc.clone()))
@@ -1640,7 +1657,7 @@ impl GitNestApp {
             let ent = app_ent.clone();
             let t = target.clone();
             let sp = start_point.clone();
-            configure_container_dialog(dialog, 440.0)
+            configure_container_dialog(dialog, DIALOG_W_TARGET)
                 .title("创建标签")
                 .centered()
                 .child(
@@ -1791,7 +1808,7 @@ impl GitNestApp {
                     .into_any_element()
             };
 
-            configure_container_dialog(dialog, 440.0)
+            configure_container_dialog(dialog, DIALOG_W_TARGET)
                 .title(lbl)
                 .centered()
                 .child(

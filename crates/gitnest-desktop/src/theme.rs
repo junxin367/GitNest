@@ -744,7 +744,9 @@ pub fn apply_app_theme_with_colors(
     };
 
     Theme::update(cx, |theme| {
-        theme.font_size = px(14.);
+        // 对齐浏览器与 `gpui-component` 标准 `1rem = 16px`（`root.rs:990` `window.set_rem_size(theme.font_size)`）：
+        // 使 `.text_xs/sm/base/lg/2xl` 严格输出 `12/14/16/18/24px`（1:1 对应 `tokens.css:6-10`）
+        theme.font_size = px(16.);
         theme.mono_font_size = px(13.);
         theme.radius = px(8.);
         theme.radius_lg = px(12.);
@@ -759,6 +761,7 @@ pub fn apply_app_theme_with_colors(
         theme.title_bar_border = p.border_soft;
         theme.background = p.canvas;
         theme.foreground = p.text;
+        theme.selection = p.accent.opacity(0.32);
         theme.muted = p.surface_2;
         theme.muted_foreground = p.muted;
         theme.border = p.border;

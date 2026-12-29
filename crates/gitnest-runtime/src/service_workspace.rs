@@ -371,11 +371,20 @@ impl WorkspaceRuntime {
         if self.read_state().catalog.active_workspace_id == workspace_id {
             return Ok(());
         }
-        let Some(ws) = self.storage.load_workspace(workspace_id)? else {
+        let Some(mut ws) = self.storage.load_workspace(workspace_id)? else {
             return Err(GitNestError::Workspace(format!(
                 "未找到 Workspace: {workspace_id}"
             )));
         };
+        let mut sanitized = crate::scanner::sanitize_workspace_groups_to_roots(&mut ws);
+        if !ws.roots().is_empty() && ws.targets().is_empty() {
+            if self.scanner.rescan_workspace(&mut ws).await.is_ok() {
+                sanitized = true;
+            }
+        }
+        if sanitized {
+            let _ = self.storage.save_workspace(&ws);
+        }
         let cached = self.storage.load_snapshots(&ws.id);
         let ops = self.storage.load_operations(&ws.id);
 

@@ -165,6 +165,8 @@ pub struct RepositoryFileBrowsingPreference {
     pub file_view: DiffFileView,
     #[serde(default)]
     pub tree_directories_collapsed: bool,
+    #[serde(default)]
+    pub hide_test_files: bool,
 }
 
 impl Default for RepositoryFileBrowsingPreference {
@@ -172,6 +174,7 @@ impl Default for RepositoryFileBrowsingPreference {
         Self {
             file_view: DiffFileView::List,
             tree_directories_collapsed: false,
+            hide_test_files: false,
         }
     }
 }
@@ -187,6 +190,8 @@ pub struct DiffSettings {
     pub wrap: bool,
     #[serde(default)]
     pub tree_directories_collapsed: bool,
+    #[serde(default)]
+    pub hide_test_files: bool,
     #[serde(default = "default_commit_panel_height")]
     pub commit_panel_height: u32,
     #[serde(default = "default_commit_detail_width")]
@@ -214,11 +219,75 @@ impl Default for DiffSettings {
             layout: DiffDisplayPreference::Unified,
             wrap: false,
             tree_directories_collapsed: false,
+            hide_test_files: false,
             commit_panel_height: DEFAULT_DIFF_COMMIT_PANEL_HEIGHT,
             commit_detail_width: DEFAULT_DIFF_COMMIT_DETAIL_WIDTH,
             context_lines: default_context_lines(),
         }
     }
+}
+
+/// 识别各语言工程中的测试文件路径（目录段 `test`/`tests`/`__tests__`/`spec`/`specs` 或文件名 `*Test.*`/`*_test.*`/`test_*`/`*.test.*`/`*.spec.*`）
+pub fn is_test_change_path(path: &str) -> bool {
+    let clean = path.trim().replace('\\', "/");
+    if clean.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    let Some(&file_name) = parts.last() else {
+        return false;
+    };
+    for dir in &parts[..parts.len().saturating_sub(1)] {
+        if matches!(
+            dir.to_ascii_lowercase().as_str(),
+            "test" | "tests" | "__tests__" | "__test__" | "testcases" | "spec" | "specs"
+        ) {
+            return true;
+        }
+    }
+
+    let lower_name = file_name.to_ascii_lowercase();
+    if lower_name.contains(".test.")
+        || lower_name.contains(".tests.")
+        || lower_name.contains(".spec.")
+        || lower_name.contains(".specs.")
+        || lower_name.contains(".e2e.")
+    {
+        return true;
+    }
+
+    let stem = match file_name.rfind('.') {
+        Some(ix) if ix > 0 => &file_name[..ix],
+        _ => file_name,
+    };
+    let lower_stem = stem.to_ascii_lowercase();
+    if lower_stem == "test"
+        || lower_stem == "tests"
+        || lower_stem.starts_with("test_")
+        || lower_stem.starts_with("tests_")
+        || lower_stem.starts_with("test-")
+        || lower_stem.ends_with("_test")
+        || lower_stem.ends_with("_tests")
+        || lower_stem.ends_with("-test")
+        || lower_stem.ends_with("-tests")
+        || lower_stem.ends_with("_spec")
+        || lower_stem.ends_with("-spec")
+    {
+        return true;
+    }
+
+    if stem.ends_with("Test") || stem.ends_with("Tests") || stem.ends_with("TestCase") {
+        return true;
+    }
+    if let Some(rest) = stem.strip_prefix("Test")
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
+        return true;
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -768,5 +837,30 @@ mod tests {
             ),
             "feat(ui): 优化布局\n--story=1001\n补充说明"
         );
+    }
+
+    #[test]
+    fn detects_multi_language_test_paths_without_false_positives() {
+        assert!(is_test_change_path(
+            "fai-app-sc/src/test/java/ScCutDefTest.java"
+        ));
+        assert!(is_test_change_path(
+            "fai-comm-util-sc/src/test/java/fai/comm/util/config/ScAiEditAgentCoreTest.java"
+        ));
+        assert!(is_test_change_path("src/service/UserServiceTest.java"));
+        assert!(is_test_change_path("src/service/TestUserService.java"));
+        assert!(is_test_change_path("apps/web/src/App.test.tsx"));
+        assert!(is_test_change_path("apps/web/src/App.spec.ts"));
+        assert!(is_test_change_path("crates/core/tests/integration.rs"));
+        assert!(is_test_change_path("pkg/auth/handler_test.go"));
+        assert!(is_test_change_path("scripts/test_runner.py"));
+
+        assert!(!is_test_change_path(
+            "fai-app-sc/src/main/java/fai/app/ScCutDef.java"
+        ));
+        assert!(!is_test_change_path("src/main/java/ContestManager.java"));
+        assert!(!is_test_change_path("src/utils/latest.ts"));
+        assert!(!is_test_change_path("src/domain/attestation.rs"));
+        assert!(!is_test_change_path("src/Testament.java"));
     }
 }

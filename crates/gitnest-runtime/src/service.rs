@@ -68,6 +68,7 @@ pub struct WorkspaceRuntime {
     pub(crate) active_cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub(crate) bg_fetch_cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub(crate) auto_fetch: AutoFetchCoordinator,
+    pub(crate) watcher_queue: Mutex<crate::service_refresh::WatcherRefreshQueue>,
     pub(crate) revision: AtomicU64,
     pub(crate) change_tx: watch::Sender<u64>,
 }
@@ -86,14 +87,20 @@ impl WorkspaceRuntime {
             .build()
             .map_err(|e| GitNestError::Io(format!("初始化异步运行时失败: {e}")))?;
 
-        let (catalog, workspace, workspace_data_blocked) = match storage.load_or_init_workspaces() {
-            Ok((cat, ws)) => (cat, ws, None),
-            Err(err) => (
-                WorkspaceCatalog::default(),
-                Workspace::empty("blocked", "Workspace"),
-                Some(err.to_string()),
-            ),
-        };
+        let (catalog, mut workspace, workspace_data_blocked) =
+            match storage.load_or_init_workspaces() {
+                Ok((cat, ws)) => (cat, ws, None),
+                Err(err) => (
+                    WorkspaceCatalog::default(),
+                    Workspace::empty("blocked", "Workspace"),
+                    Some(err.to_string()),
+                ),
+            };
+        if workspace_data_blocked.is_none()
+            && crate::scanner::sanitize_workspace_groups_to_roots(&mut workspace)
+        {
+            let _ = storage.save_workspace(&workspace);
+        }
         let cached_snapshots = if workspace_data_blocked.is_none() {
             storage.load_snapshots(&workspace.id)
         } else {
@@ -158,6 +165,7 @@ impl WorkspaceRuntime {
             active_cancellations: Mutex::new(HashMap::new()),
             bg_fetch_cancellations: Mutex::new(HashMap::new()),
             auto_fetch: AutoFetchCoordinator::new(),
+            watcher_queue: Mutex::new(crate::service_refresh::WatcherRefreshQueue::default()),
             revision: AtomicU64::new(1),
             change_tx,
         });
@@ -166,6 +174,18 @@ impl WorkspaceRuntime {
         runtime.start_polling_fallback_loop();
         runtime.start_auto_fetch_loop();
         runtime.trigger_background_fetch_if_startup();
+        let needs_boot_rescan = {
+            let guard = runtime.read_state();
+            guard.workspace_data_blocked.is_none()
+                && !guard.workspace.roots().is_empty()
+                && guard.workspace.targets().is_empty()
+        };
+        if needs_boot_rescan {
+            let rt_clone = Arc::clone(&runtime);
+            runtime.tokio_rt.spawn(async move {
+                let _ = rt_clone.rescan_current_workspace().await;
+            });
+        }
         Ok(runtime)
     }
 
@@ -242,12 +262,9 @@ impl WorkspaceRuntime {
             guard.workspace.clone()
         };
         let weak = Arc::downgrade(self);
-        self.watcher.reconfigure(&ws, move || {
+        self.watcher.reconfigure(&ws, move |changed_paths| {
             if let Some(rt) = weak.upgrade() {
-                let rt_clone = Arc::clone(&rt);
-                rt.tokio_rt.spawn(async move {
-                    let _ = rt_clone.refresh_all_targets(true).await;
-                });
+                rt.schedule_watcher_refresh(changed_paths);
             }
         });
         self.bump_revision();

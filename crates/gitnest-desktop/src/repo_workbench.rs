@@ -17,10 +17,11 @@ use crate::menu_popover::{
 };
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::{
-    AppToastTone, CONTROL_H_COMPACT, CONTROL_H_REGULAR, GnButtonCursorExt as _, RADIUS_MD,
-    configure_busy_dialog, configure_container_dialog, danger_strong_button_variant,
-    empty_state_block, flat_bordered_button, flat_ghost_button, flat_ghost_variant,
-    flat_icon_button, metric_card, primary_button_variant, push_app_toast, style_rect_button,
+    AppToastTone, CONTROL_H_COMPACT, CONTROL_H_REGULAR, DIALOG_W_COMPACT, DIALOG_W_COMPLEX,
+    GnButtonCursorExt as _, RADIUS_MD, branch_switch_list_max_h, configure_busy_dialog,
+    configure_container_dialog, danger_strong_button_variant, dialog_body_max_h, empty_state_block,
+    flat_bordered_button, flat_ghost_button, flat_ghost_variant, flat_icon_button, metric_card,
+    primary_button_variant, push_app_toast, selectable_text_line, style_rect_button,
     viewport_width_px, win_display_path,
 };
 use gitnest_core::{
@@ -210,31 +211,29 @@ impl GitNestApp {
                     )
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .overflow_hidden()
                             .child(
-                                div()
+                                selectable_text_line("ctx-header-title", title, p.text)
                                     .text_base()
-                                    .font_semibold()
-                                    .truncate()
-                                    .text_color(p.text)
-                                    .child(title),
+                                    .font_semibold(),
                             )
                             .child(
                                 div()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap_1()
                                     .text_xs()
                                     .text_color(p.muted)
                                     .overflow_hidden()
-                                    .child(Icon::new(IconName::Folder).xsmall())
+                                    .child(Icon::new(IconName::Folder).xsmall().flex_shrink_0())
                                     .child(
-                                        div()
+                                        selectable_text_line("ctx-header-path", subtitle, p.muted)
                                             .font_family("Cascadia Code")
-                                            .truncate()
-                                            .child(subtitle),
+                                            .text_xs(),
                                     ),
                             ),
                     ),
@@ -1480,8 +1479,9 @@ impl GitNestApp {
         let list_focus = cx.focus_handle();
         let kbd_ix = Rc::new(Cell::new(0usize));
 
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let p = GitNestPalette::from_cx(cx);
+            let list_max_h = branch_switch_list_max_h(window);
             let app_ref = app_ent.read(cx);
             let ws = &app_ref.runtime_snap.workspace;
             let cur_wt_path = ws
@@ -1520,7 +1520,7 @@ impl GitNestApp {
             let kbd_sel = selectable_names.clone();
             let lf = list_focus.clone();
 
-            configure_container_dialog(dialog, 440.0)
+            configure_container_dialog(dialog, DIALOG_W_COMPACT)
                 .title("切换分支")
                 .centered()
                 .child(
@@ -1583,6 +1583,7 @@ impl GitNestApp {
                             local_branches,
                             &cur_branch,
                             cur_wt_path.as_deref(),
+                            list_max_h,
                             app_ent.clone(),
                             ent_retry,
                             target.clone(),
@@ -1595,7 +1596,7 @@ impl GitNestApp {
                     DialogFooter::new().child(
                         flat_bordered_button(
                             "branch-switch-cancel",
-                            CONTROL_H_REGULAR,
+                            CONTROL_H_COMPACT,
                             true,
                             1200.0,
                             cx,
@@ -1685,6 +1686,7 @@ fn render_branch_switch_body(
     local_branches: Vec<BranchInfo>,
     cur_branch: &str,
     cur_wt_norm: Option<&str>,
+    list_max_h: f32,
     app_ent: Entity<GitNestApp>,
     ent_retry: Entity<GitNestApp>,
     target: RepositoryTarget,
@@ -1811,7 +1813,7 @@ fn render_branch_switch_body(
             div()
                 .id("branch-switch-list")
                 .test_support()
-                .max_h(px(320.))
+                .max_h(px(list_max_h))
                 .overflow_y_scrollbar()
                 .flex()
                 .flex_col()
@@ -2226,11 +2228,14 @@ impl GitNestApp {
                 app.sync_from_runtime(cx);
                 if let Some(t) = app.current_target() {
                     app.load_branches_and_stashes_async(t.clone(), window, cx);
-                    if matches!(
-                        app.repo_tab,
-                        RepoWorkbenchTab::Overview | RepoWorkbenchTab::History
-                    ) {
-                        app.reload_commit_history(t, window, cx);
+                    match app.repo_tab {
+                        RepoWorkbenchTab::Overview | RepoWorkbenchTab::History => {
+                            app.reload_commit_history(t, window, cx);
+                        }
+                        RepoWorkbenchTab::Changes => {
+                            app.sync_active_changes_hot_refresh(true, window, cx);
+                        }
+                        _ => {}
                     }
                 }
             });
@@ -2335,8 +2340,9 @@ impl GitNestApp {
             .map(|w| (w.name.clone(), win_display_path(&w.path)))
             .collect();
 
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let p = GitNestPalette::from_cx(cx);
+            let body_max_h = dialog_body_max_h(window, true);
             let ent_exec = entity.clone();
             let pf_id = pf.preflight_id.clone();
             let blocked = pf.blocked_reason.is_some();
@@ -2351,14 +2357,14 @@ impl GitNestApp {
             let confirm_btn = if dangerous {
                 style_rect_button(
                     Button::new("pf-confirm-btn").custom(danger_strong_button_variant(cx)),
-                    CONTROL_H_REGULAR,
+                    CONTROL_H_COMPACT,
                     true,
                     1200.0,
                 )
             } else {
                 style_rect_button(
                     Button::new("pf-confirm-btn").custom(primary_button_variant(cx)),
-                    CONTROL_H_REGULAR,
+                    CONTROL_H_COMPACT,
                     true,
                     1200.0,
                 )
@@ -2377,13 +2383,15 @@ impl GitNestApp {
                 });
             });
 
-            configure_busy_dialog(dialog, 520.0, busy)
+            configure_busy_dialog(dialog, DIALOG_W_COMPLEX, busy)
                 .title(title.clone())
                 .centered()
                 .child(
                     div()
                         .id("command-preflight-dialog-body")
                         .test_support()
+                        .max_h(px(body_max_h))
+                        .overflow_y_scrollbar()
                         .flex()
                         .flex_col()
                         .gap_3()
@@ -2442,7 +2450,7 @@ impl GitNestApp {
                         .child(
                             flat_bordered_button(
                                 "pf-cancel-btn",
-                                CONTROL_H_REGULAR,
+                                CONTROL_H_COMPACT,
                                 true,
                                 1200.0,
                                 cx,

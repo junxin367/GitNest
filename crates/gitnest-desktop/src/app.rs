@@ -242,6 +242,7 @@ pub struct GitNestApp {
     pub diff_search_active_ix: usize,
     pub diff_collapsed_sections: HashSet<StagingSection>,
     pub file_content_matches: HashMap<String, String>,
+    pub last_synced_changes_revision: Option<(String, Option<String>)>,
 
     pub history_all_branches: bool,
     pub history_ref_filter: Option<String>,
@@ -511,6 +512,7 @@ impl GitNestApp {
             diff_search_active_ix: 0,
             diff_collapsed_sections: HashSet::new(),
             file_content_matches: HashMap::new(),
+            last_synced_changes_revision: None,
             history_all_branches: false,
             history_ref_filter: None,
             history_selected_refs: Vec::new(),
@@ -1109,6 +1111,7 @@ impl GitNestApp {
         self.runtime_snap = next_snap;
         if ws_switched {
             self.last_synced_ws_id = self.runtime_snap.workspace.id.clone();
+            self.last_synced_changes_revision = None;
             self.selected_commit_hash = None;
             self.selected_commit_detail = None;
             self.commit_drawer_file = None;
@@ -1126,7 +1129,7 @@ impl GitNestApp {
         cx.notify();
     }
 
-    fn start_runtime_subscription(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn start_runtime_subscription(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         struct WatchSlot {
             dirty: bool,
             closed: bool,
@@ -1162,7 +1165,7 @@ impl GitNestApp {
             true
         });
 
-        self._watcher_task = Some(cx.spawn(async move |this, cx| {
+        self._watcher_task = Some(cx.spawn_in(window, async move |this, cx| {
             let _guard = DropClose(Arc::clone(&slot));
             loop {
                 std::future::poll_fn(|task_cx| {
@@ -1181,8 +1184,9 @@ impl GitNestApp {
                 })
                 .await;
                 if this
-                    .update(cx, |app, cx| {
+                    .update_in(cx, |app, window, cx| {
                         app.sync_from_runtime(cx);
+                        app.sync_active_changes_hot_refresh(false, window, cx);
                     })
                     .is_err()
                 {
@@ -1459,6 +1463,8 @@ impl Render for GitNestApp {
                 }
             }))
             .font_family("Segoe UI")
+            .text_sm()
+            .line_height(relative(1.5))
             .flex()
             .flex_col()
             .size_full()

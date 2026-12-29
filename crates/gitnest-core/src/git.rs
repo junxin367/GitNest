@@ -55,17 +55,26 @@ pub struct ChangedPath {
 
 impl ChangedPath {
     pub fn section_line_stats(&self, for_staged: bool) -> Option<(u32, u32)> {
-        if self.is_conflicted() {
+        if self.is_conflicted() || self.is_binary {
             return None;
         }
+        let single_section = !(self.is_staged() && self.is_unstaged());
         if for_staged {
             self.staged_additions
                 .zip(self.staged_deletions)
-                .or_else(|| self.additions.zip(self.deletions))
+                .or_else(|| {
+                    single_section
+                        .then(|| self.additions.zip(self.deletions))
+                        .flatten()
+                })
         } else {
             self.unstaged_additions
                 .zip(self.unstaged_deletions)
-                .or_else(|| self.additions.zip(self.deletions))
+                .or_else(|| {
+                    single_section
+                        .then(|| self.additions.zip(self.deletions))
+                        .flatten()
+                })
         }
     }
 
@@ -292,6 +301,169 @@ impl RepositoryStatusSnapshot {
 
     pub fn needs_sync(&self) -> bool {
         self.ahead > 0 || self.behind > 0
+    }
+
+    /// 零延迟乐观投影：将指定（或全部）路径立即转为已暂存状态，供 UI 瞬时响应并在后台异步对齐精确 Git 状态
+    pub fn project_stage_paths(&mut self, paths: Option<&[String]>) {
+        let filter: Option<std::collections::HashSet<&str>> =
+            paths.map(|list| list.iter().map(String::as_str).collect());
+        self.changes.retain_mut(|c| {
+            if let Some(ref set) = filter
+                && !set.contains(c.path.as_str())
+            {
+                return true;
+            }
+            if c.is_untracked() {
+                c.kind = ChangeKind::Ordinary;
+                c.index_status = "A".into();
+                c.worktree_status = ".".into();
+                if c.is_binary {
+                    c.staged_additions = None;
+                    c.staged_deletions = None;
+                } else {
+                    c.staged_additions = c.unstaged_additions.or(c.additions);
+                    c.staged_deletions = c.unstaged_deletions.or(c.deletions).or(Some(0));
+                }
+                c.unstaged_additions = None;
+                c.unstaged_deletions = None;
+                c.additions = c.staged_additions;
+                c.deletions = c.staged_deletions;
+                return true;
+            }
+            if !c.is_conflicted() && c.is_unstaged() {
+                if c.index_status == "A" && c.worktree_status == "D" {
+                    return false;
+                }
+                if !c.is_staged() {
+                    c.index_status = c.worktree_status.clone();
+                    c.staged_additions = c.unstaged_additions.or(c.additions);
+                    c.staged_deletions = c.unstaged_deletions.or(c.deletions);
+                } else {
+                    if c.worktree_status == "D" {
+                        c.index_status = "D".into();
+                    }
+                    if !c.is_binary {
+                        c.staged_additions = Some(
+                            c.staged_additions.unwrap_or(0) + c.unstaged_additions.unwrap_or(0),
+                        );
+                        c.staged_deletions = Some(
+                            c.staged_deletions.unwrap_or(0) + c.unstaged_deletions.unwrap_or(0),
+                        );
+                    }
+                }
+                c.worktree_status = ".".into();
+                c.unstaged_additions = None;
+                c.unstaged_deletions = None;
+                c.additions = c.staged_additions;
+                c.deletions = c.staged_deletions;
+            }
+            true
+        });
+        self.recompute_counts_and_provisional_revision();
+    }
+
+    /// 零延迟乐观投影：将指定（或全部）已暂存路径立即恢复至未暂存/未跟踪状态
+    pub fn project_unstage_paths(&mut self, paths: Option<&[String]>) {
+        let filter: Option<std::collections::HashSet<&str>> =
+            paths.map(|list| list.iter().map(String::as_str).collect());
+        self.changes.retain_mut(|c| {
+            if let Some(ref set) = filter
+                && !set.contains(c.path.as_str())
+            {
+                return true;
+            }
+            if !c.is_staged() {
+                return true;
+            }
+            if c.index_status == "A" {
+                if c.worktree_status == "D" {
+                    return false;
+                }
+                c.kind = ChangeKind::Untracked;
+                c.index_status = "?".into();
+                c.worktree_status = "?".into();
+                if c.is_binary {
+                    c.unstaged_additions = None;
+                    c.unstaged_deletions = None;
+                } else {
+                    c.unstaged_additions =
+                        Some(c.staged_additions.unwrap_or(0) + c.unstaged_additions.unwrap_or(0));
+                    c.unstaged_deletions = Some(0);
+                }
+                c.staged_additions = None;
+                c.staged_deletions = None;
+                c.additions = c.unstaged_additions;
+                c.deletions = c.unstaged_deletions;
+            } else {
+                if c.worktree_status == "." {
+                    c.worktree_status = if c.index_status == "R" || c.index_status == "C" {
+                        "M".into()
+                    } else {
+                        c.index_status.clone()
+                    };
+                }
+                c.kind = ChangeKind::Ordinary;
+                c.original_path = None;
+                c.index_status = ".".into();
+                if c.is_binary {
+                    c.unstaged_additions = None;
+                    c.unstaged_deletions = None;
+                } else {
+                    c.unstaged_additions =
+                        Some(c.staged_additions.unwrap_or(0) + c.unstaged_additions.unwrap_or(0));
+                    c.unstaged_deletions =
+                        Some(c.staged_deletions.unwrap_or(0) + c.unstaged_deletions.unwrap_or(0));
+                }
+                c.staged_additions = None;
+                c.staged_deletions = None;
+                c.additions = c.unstaged_additions;
+                c.deletions = c.unstaged_deletions;
+            }
+            true
+        });
+        self.recompute_counts_and_provisional_revision();
+    }
+
+    /// 零延迟乐观投影：从变更快照中立即移除已丢弃/删除的跟踪与未跟踪路径
+    pub fn project_discard_paths(&mut self, tracked: &[String], untracked: &[String]) {
+        let mut drop_set: std::collections::HashSet<&str> =
+            tracked.iter().map(String::as_str).collect();
+        drop_set.extend(untracked.iter().map(String::as_str));
+        if drop_set.is_empty() {
+            return;
+        }
+        self.changes.retain(|c| !drop_set.contains(c.path.as_str()));
+        self.recompute_counts_and_provisional_revision();
+    }
+
+    fn recompute_counts_and_provisional_revision(&mut self) {
+        let mut staged = 0u32;
+        let mut unstaged = 0u32;
+        let mut untracked = 0u32;
+        let mut conflicted = 0u32;
+        for c in &self.changes {
+            if c.is_conflicted() {
+                conflicted += 1;
+            } else if c.is_untracked() {
+                untracked += 1;
+            } else {
+                if c.is_staged() {
+                    staged += 1;
+                }
+                if c.is_unstaged() {
+                    unstaged += 1;
+                }
+            }
+        }
+        self.staged = staged;
+        self.unstaged = unstaged;
+        self.untracked = untracked;
+        self.conflicted = conflicted;
+        self.content_version = self.content_version.wrapping_add(1);
+        self.changes_revision = Some(format!(
+            "opt-{}-{staged}-{unstaged}-{untracked}-{conflicted}",
+            self.content_version
+        ));
     }
 }
 

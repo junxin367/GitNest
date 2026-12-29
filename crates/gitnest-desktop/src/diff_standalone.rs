@@ -2,6 +2,7 @@ use crate::app::{GitNestApp, SelectedChangeEntry};
 use crate::app_icons::{OpenInEntry, build_open_in_entries};
 use crate::diff_workbench::{
     change_sec, collect_patch_search_hits, count_patch_line_stats, nav_inline_action_btn,
+    preferred_preserved_section,
 };
 use crate::icons::{
     icon_close, icon_external, icon_file_code, icon_history, icon_maximize, icon_minimize,
@@ -10,13 +11,14 @@ use crate::icons::{
 use crate::menu_popover::{MENU_SURFACE_WIDTH_PX, render_external_tool_badge};
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::{
-    CONTROL_H_COMPACT, CONTROL_H_REGULAR, GnButtonCursorExt as _, RADIUS_MD, empty_state_block,
-    flat_bordered_button, flat_icon_button, gn_input_small, style_rect_button,
+    CONTROL_H_COMPACT, CONTROL_H_REGULAR, GnButtonCursorExt as _, RADIUS_MD,
+    SCROLLBAR_SAFE_GUTTER_PX, empty_state_block, flat_bordered_button, flat_icon_button,
+    gn_input_small, selectable_text_line, start_ellipsis_path, style_rect_button,
     toggle_window_maximize,
 };
 use gitnest_core::{
     ChangedPath, DiffDisplayPreference, DiffFileView, DiffMediaPreview, GitIgnoreScope,
-    RepositoryTarget, StagingSection,
+    RepositoryTarget, StagingSection, is_test_change_path,
 };
 use gitnest_runtime::{ExternalToolLauncher, WorkspaceRuntime};
 use gpui_kit::base::TestSupportExt as _;
@@ -117,6 +119,7 @@ pub struct StandaloneDiffWindow {
     pub search_hits: Vec<(String, DiffSide, u32)>,
     pub search_active_ix: usize,
     pub collapsed_sections: HashSet<StagingSection>,
+    pub last_changes_revision: Option<String>,
     _watcher_task: Option<Task<()>>,
     _diff_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -200,6 +203,10 @@ impl StandaloneDiffWindow {
             true
         });
 
+        let initial_rev = snap
+            .snapshots
+            .get(&target.key())
+            .and_then(|s| s.changes_revision.clone());
         let mut view = Self {
             app_entity,
             runtime,
@@ -220,6 +227,7 @@ impl StandaloneDiffWindow {
             search_hits: Vec::new(),
             search_active_ix: 0,
             collapsed_sections: HashSet::new(),
+            last_changes_revision: initial_rev,
             _watcher_task: None,
             _diff_task: None,
             _subs: subs,
@@ -336,16 +344,43 @@ impl StandaloneDiffWindow {
             return;
         }
         self.target_missing = false;
+        let hide_tests = snap
+            .settings
+            .repository_file_browsing
+            .get(&self.target.repository_id)
+            .map(|fp| fp.hide_test_files)
+            .unwrap_or(snap.settings.diff.hide_test_files);
         if let Some(repo_snap) = snap.snapshots.get(&self.target.key()) {
-            if repo_snap.changes.is_empty() {
+            let rev_changed = repo_snap.changes_revision != self.last_changes_revision;
+            self.last_changes_revision = repo_snap.changes_revision.clone();
+            let visible: Vec<&ChangedPath> = repo_snap
+                .changes
+                .iter()
+                .filter(|c| c.is_conflicted() || !hide_tests || !is_test_change_path(&c.path))
+                .collect();
+            if visible.is_empty() {
                 self.selected = None;
                 self.last_patch = None;
                 self.selected_media = None;
+                self.diff_state
+                    .update(cx, |d, cx| d.set_files(Vec::<DiffFile>::new(), cx));
                 self.update_window_title(window);
             } else if let Some(cur) = &self.selected {
-                let still_exists = repo_snap.changes.iter().any(|c| c.path == cur.path);
-                if !still_exists {
-                    let first = &repo_snap.changes[0];
+                if let Some(matched) = visible.iter().copied().find(|c| c.path == cur.path) {
+                    let next_sec = preferred_preserved_section(matched, cur.section);
+                    if rev_changed || next_sec != cur.section {
+                        self.reload_file_silently(
+                            SelectedChangeEntry {
+                                path: matched.path.clone(),
+                                section: next_sec,
+                            },
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                } else {
+                    let first = visible[0];
                     let next = SelectedChangeEntry {
                         path: first.path.clone(),
                         section: change_sec(first),
@@ -356,6 +391,99 @@ impl StandaloneDiffWindow {
             }
         }
         cx.notify();
+    }
+
+    fn reload_file_silently(
+        &mut self,
+        entry: SelectedChangeEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected = Some(entry.clone());
+        self.diff_error = None;
+        self.update_window_title(window);
+        cx.notify();
+
+        let rt = Arc::clone(&self.runtime);
+        let target = self.target.clone();
+        let path = entry.path.clone();
+        let section = entry.section;
+        let ctx_lines = rt.snapshot().settings.diff.context_lines;
+        self._diff_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_spawn(async move {
+                    rt.block_on(async {
+                        if section != StagingSection::Conflicted
+                            && let Some(m) = rt.inspect_media_preview(&target, &path).await
+                        {
+                            return Ok((Some(m), String::new(), false));
+                        }
+                        if section == StagingSection::Conflicted {
+                            let raw = rt.load_conflict_source(&target, &path).await?;
+                            Ok::<_, gitnest_core::GitNestError>((None, raw, true))
+                        } else {
+                            let staged = section == StagingSection::Staged;
+                            let untracked = section == StagingSection::Untracked;
+                            let patch = rt
+                                .load_diff_patch(&target, Some(&path), staged, untracked, ctx_lines)
+                                .await?;
+                            Ok((None, patch, false))
+                        }
+                    })
+                })
+                .await;
+
+            let _ = this.update_in(cx, |view, _, cx| {
+                if view.selected.as_ref() != Some(&entry) {
+                    return;
+                }
+                view.diff_loading = false;
+                match res {
+                    Ok((Some(media), _, _)) => {
+                        view.selected_media = Some(media);
+                        view.last_patch = None;
+                    }
+                    Ok((None, raw, is_conflict)) => {
+                        view.selected_media = None;
+                        let unchanged =
+                            view.last_patch
+                                .as_ref()
+                                .is_some_and(|(old_c, old_p, old_raw)| {
+                                    *old_c == is_conflict && old_p == &entry.path && old_raw == &raw
+                                });
+                        if !unchanged {
+                            let files = if is_conflict {
+                                DiffFile::parse_conflicts(entry.path.clone(), &raw)
+                                    .map(|f| vec![f])
+                                    .unwrap_or_default()
+                            } else {
+                                DiffFile::parse(&raw).unwrap_or_default()
+                            };
+                            view.diff_state.update(cx, |d, cx| {
+                                let anchor = d
+                                    .top_visible_line(DiffSide::Modified)
+                                    .or_else(|| d.top_visible_line(DiffSide::Original));
+                                d.set_files(files, cx);
+                                if let Some(pos) = anchor
+                                    && pos.line() > 1
+                                    && d.has_line(&pos)
+                                {
+                                    d.scroll_to_line(pos, cx);
+                                }
+                            });
+                            view.last_patch = Some((is_conflict, entry.path.clone(), raw));
+                            if view.search_open {
+                                view.recompute_search_hits(cx);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        view.diff_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     pub fn select_file(
@@ -714,12 +842,15 @@ impl StandaloneDiffWindow {
     fn render_file_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
         let snap = self.runtime.snapshot();
-        let file_view = snap
+        let (file_view, hide_tests) = snap
             .settings
             .repository_file_browsing
             .get(&self.target.repository_id)
-            .map(|fp| fp.file_view)
-            .unwrap_or(snap.settings.diff.file_view);
+            .map(|fp| (fp.file_view, fp.hide_test_files))
+            .unwrap_or((
+                snap.settings.diff.file_view,
+                snap.settings.diff.hide_test_files,
+            ));
         let q = self
             .file_filter_input
             .read(cx)
@@ -732,6 +863,7 @@ impl StandaloneDiffWindow {
             .map(|s| {
                 s.changes
                     .iter()
+                    .filter(|c| c.is_conflicted() || !hide_tests || !is_test_change_path(&c.path))
                     .filter(|c| q.is_empty() || c.path.to_lowercase().contains(&q))
                     .cloned()
                     .collect()
@@ -834,7 +966,9 @@ impl StandaloneDiffWindow {
                     .test_support()
                     .flex_1()
                     .w_full()
-                    .p_1p5()
+                    .pl_1p5()
+                    .py_1p5()
+                    .pr(px(SCROLLBAR_SAFE_GUTTER_PX))
                     .gap_0p5()
                     .flex()
                     .flex_col()
@@ -891,6 +1025,7 @@ impl StandaloneDiffWindow {
         };
         let path_stage = c.path.clone();
         let path_discard = c.path.clone();
+        let full_path_tip = c.path.clone();
         let is_staged = sec == StagingSection::Staged;
         let is_untracked = sec == StagingSection::Untracked || c.is_untracked();
 
@@ -924,13 +1059,13 @@ impl StandaloneDiffWindow {
                 this.select_file(entry_click.clone(), window, cx);
             }))
             .child(
-                div()
+                start_ellipsis_path(display_label)
+                    .id(("sd-file-name", ix))
                     .text_xs()
+                    .font_medium()
                     .flex_1()
-                    .min_w_0()
-                    .truncate()
                     .text_color(if sel { p.text } else { p.text_soft })
-                    .child(display_label),
+                    .tooltip(move |win, cx| Tooltip::new(full_path_tip.clone()).build(win, cx)),
             )
             .when(adds > 0 || dels > 0, |el| {
                 el.child(
@@ -1155,8 +1290,13 @@ impl StandaloneDiffWindow {
                                         .child(render_external_tool_badge(k, exe.as_deref()))
                                         .child(lbl)
                                 })
-                                .on_click(move |_, _, _| {
-                                    let _ = ExternalToolLauncher::open_file(k, &fp);
+                                .on_click(move |_, win, cx| {
+                                    if let Err(err) = ExternalToolLauncher::open_file(k, &fp) {
+                                        win.push_notification(
+                                            (NotificationType::Error, err.to_string()),
+                                            cx,
+                                        );
+                                    }
                                 }),
                             );
                         }
@@ -1232,18 +1372,18 @@ impl StandaloneDiffWindow {
                             }),
                     )
                     .child(
-                        div()
-                            .id("sd-active-file-path")
-                            .test_support()
-                            .text_xs()
-                            .font_semibold()
-                            .truncate()
-                            .text_color(if active_path_opt.is_some() {
+                        selectable_text_line(
+                            "sd-active-file-path",
+                            active_path.to_string(),
+                            if active_path_opt.is_some() {
                                 p.text
                             } else {
                                 p.muted
-                            })
-                            .child(active_path.to_string()),
+                            },
+                        )
+                        .test_support()
+                        .text_xs()
+                        .font_semibold(),
                     )
                     .when(
                         active_path_opt.is_some() && !is_media && (adds > 0 || dels > 0),
@@ -1620,6 +1760,8 @@ impl Render for StandaloneDiffWindow {
             .test_support()
             .track_focus(&self.root_focus)
             .font_family("Segoe UI")
+            .text_sm()
+            .line_height(relative(1.5))
             .flex()
             .flex_col()
             .size_full()

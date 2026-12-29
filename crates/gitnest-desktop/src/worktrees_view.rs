@@ -9,10 +9,10 @@ use crate::theme::GitNestPalette;
 use crate::ui_primitives::GnButtonCursorExt as _;
 use crate::ui_primitives::gn_input_small_p;
 use crate::ui_primitives::{
-    AppToastTone, CONTROL_H_COMPACT, CONTROL_H_LARGE, CONTROL_H_REGULAR, RADIUS_LG, RADIUS_MD,
-    RADIUS_SM, configure_busy_dialog, danger_soft_button_variant, danger_strong_button_variant,
-    empty_state_block, flat_bordered_button, metric_card, primary_button_variant, push_app_toast,
-    style_rect_button,
+    AppToastTone, CONTROL_H_COMPACT, CONTROL_H_LARGE, CONTROL_H_REGULAR, DIALOG_W_COMPLEX,
+    RADIUS_LG, RADIUS_MD, RADIUS_SM, configure_busy_dialog, danger_soft_button_variant,
+    danger_strong_button_variant, dialog_body_max_h, empty_state_block, flat_bordered_button,
+    metric_card, primary_button_variant, push_app_toast, style_rect_button,
 };
 use chrono::{DateTime, Local};
 use gitnest_core::{
@@ -934,8 +934,9 @@ impl GitNestApp {
         }
         let ent = cx.entity().clone();
         let ws_snapshot = self.runtime_snap.workspace.clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let p = GitNestPalette::from_cx(cx);
+            let body_max_h = dialog_body_max_h(window, true);
             let app_ref = ent.read(cx);
             let busy = app_ref.wt_ui.dialog_submitting;
             let primary_pf = &preflights[0];
@@ -1010,7 +1011,7 @@ impl GitNestApp {
 
             let pfs_confirm = preflights.clone();
             let ent_confirm = ent.clone();
-            configure_busy_dialog(dialog, 540.0, busy)
+            configure_busy_dialog(dialog, DIALOG_W_COMPLEX, busy)
                 .title(first_kind.label())
                 .centered()
                 .child(render_worktree_dialog_body(
@@ -1019,6 +1020,7 @@ impl GitNestApp {
                     &impacts,
                     &warnings,
                     &ws_snapshot,
+                    body_max_h,
                     p,
                 ))
                 .footer(
@@ -1125,12 +1127,13 @@ fn render_worktree_dialog_body(
     impacts: &[&WorktreeCommandImpactItem],
     warnings: &[&WorktreeCommandWarningItem],
     ws: &Workspace,
+    body_max_h: f32,
     p: GitNestPalette,
 ) -> impl IntoElement + use<> {
     div()
         .id("worktree-command-dialog-description")
         .test_support()
-        .max_h(px(460.))
+        .max_h(px(body_max_h))
         .overflow_y_scrollbar()
         .flex()
         .flex_col()

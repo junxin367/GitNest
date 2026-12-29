@@ -3,7 +3,7 @@ use crate::icons::{icon_file_code, icon_files, icon_history, icon_warning};
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::{
     AppToastTone, CONTROL_H_COMPACT, empty_state_block, flat_bordered_button, flat_icon_button,
-    push_app_toast, style_rect_button,
+    push_app_toast, selectable_text_line, style_rect_button,
 };
 use gitnest_core::{
     DiffDisplayPreference, MAX_DIFF_COMMIT_DETAIL_WIDTH, MIN_DIFF_COMMIT_DETAIL_WIDTH,
@@ -239,12 +239,13 @@ impl GitNestApp {
                                     }),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .truncate()
-                                    .text_color(p.text)
-                                    .child(file_path.clone()),
+                                selectable_text_line(
+                                    "drawer-active-file-path",
+                                    file_path.clone(),
+                                    p.text,
+                                )
+                                .text_xs()
+                                .font_semibold(),
                             ),
                     )
                     .child(

@@ -190,6 +190,9 @@ impl Workspace {
         roots
     }
 
+    /// 1:1 对齐旧版 `workspace-targets.ts::listWorkspaceTargets`：
+    /// 仅返回归属于当前 Workspace `groups`（即物理路径位于当前 Workspace `roots` 内）的目标；
+    /// 仅在未配置 `roots` 且 `groups` 为空的纯内存测试夹具下回退至非 bare `worktrees`。
     pub fn targets(&self) -> Vec<RepositoryTarget> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
@@ -200,13 +203,15 @@ impl Workspace {
                 }
             }
         }
-        for wt in &self.worktrees {
-            if wt.is_bare {
-                continue;
-            }
-            let target = RepositoryTarget::new(&wt.repository_id, &wt.id);
-            if seen.insert(target.key()) {
-                out.push(target);
+        if self.groups.is_empty() && self.path.is_none() && self.additional_roots.is_empty() {
+            for wt in &self.worktrees {
+                if wt.is_bare {
+                    continue;
+                }
+                let target = RepositoryTarget::new(&wt.repository_id, &wt.id);
+                if seen.insert(target.key()) {
+                    out.push(target);
+                }
             }
         }
         out
@@ -221,12 +226,13 @@ impl Workspace {
     }
 
     pub fn default_target(&self) -> Option<RepositoryTarget> {
+        let targets = self.targets();
         if let Some(sel) = &self.selected_target
-            && self.find_worktree(&sel.worktree_id).is_some()
+            && targets.iter().any(|t| t.key() == sel.key())
         {
             return Some(sel.clone());
         }
-        self.targets().into_iter().next()
+        targets.into_iter().next()
     }
 }
 
