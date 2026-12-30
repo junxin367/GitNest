@@ -69,6 +69,7 @@ pub struct WorkspaceRuntime {
     pub(crate) bg_fetch_cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub(crate) auto_fetch: AutoFetchCoordinator,
     pub(crate) watcher_queue: Mutex<crate::service_refresh::WatcherRefreshQueue>,
+    pub(crate) blame_cache: Mutex<HashMap<String, gitnest_core::LineBlameInfo>>,
     pub(crate) revision: AtomicU64,
     pub(crate) change_tx: watch::Sender<u64>,
 }
@@ -166,6 +167,7 @@ impl WorkspaceRuntime {
             bg_fetch_cancellations: Mutex::new(HashMap::new()),
             auto_fetch: AutoFetchCoordinator::new(),
             watcher_queue: Mutex::new(crate::service_refresh::WatcherRefreshQueue::default()),
+            blame_cache: Mutex::new(HashMap::new()),
             revision: AtomicU64::new(1),
             change_tx,
         });

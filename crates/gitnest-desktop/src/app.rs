@@ -1,6 +1,7 @@
 use crate::about_dialog::{UpdateManifest, build_initial_update_state};
 use crate::branches_view::BranchesUiState;
 use crate::debug_bridge::DebugBridgeHandle;
+use crate::diff_blame::AppDiffBlameControllers;
 use crate::global_search::{GLOBAL_SEARCH_PLACEHOLDER, GlobalSearchUiState};
 use crate::operations_view::OperationsUiState;
 use crate::settings_view::SettingsUiState;
@@ -293,6 +294,7 @@ pub struct GitNestApp {
     pub stash_files: Vec<CommitFileStat>,
     pub stash_file_filter_input: Entity<InputState>,
     pub stash_diff_state: Entity<DiffState>,
+    pub diff_blame: AppDiffBlameControllers,
 
     pub settings_ai_url_input: Entity<InputState>,
     pub settings_ai_model_input: Entity<InputState>,
@@ -431,16 +433,26 @@ impl GitNestApp {
             &history_until_input,
             &history_path_input,
         ));
-        let (wt_ui, wt_subs) = WorktreeUiState::new(window, cx);
-        subs.extend(wt_subs);
-        let (br_ui, br_subs) = BranchesUiState::new(window, cx);
-        subs.extend(br_subs);
-        let sb_ui = SidebarUiState::new(&runtime_snap.workspace.id);
-        let (ws_ui, ws_subs) = WorkspaceViewUiState::new(window, cx);
-        subs.extend(ws_subs);
+        let (wt_ui, br_ui, sb_ui, ws_ui, gs_ui) = Self::build_subview_ui_states(
+            &runtime_snap.workspace.id,
+            &quick_jump_input,
+            &mut subs,
+            window,
+            cx,
+        );
+        let diff_blame = AppDiffBlameControllers::new(
+            &runtime,
+            &diff_state,
+            &stash_diff_state,
+            &commit_drawer_diff_state,
+            &mut subs,
+            cx,
+        );
         let (settings_ui, settings_subs) = SettingsUiState::new(
             &runtime,
             &runtime_snap,
+            &settings_ui_color_input,
+            &settings_bg_color_input,
             &settings_ai_url_input,
             &settings_ai_model_input,
             &settings_ai_key_input,
@@ -449,8 +461,6 @@ impl GitNestApp {
             cx,
         );
         subs.extend(settings_subs);
-        let (gs_ui, gs_subs) = GlobalSearchUiState::new(&quick_jump_input, window, cx);
-        subs.extend(gs_subs);
 
         let sidebar_collapsed = runtime_snap.settings.appearance.sidebar_collapsed;
         let has_selected_target = runtime_snap.workspace.default_target().is_some();
@@ -580,6 +590,7 @@ impl GitNestApp {
             stash_files: Vec::new(),
             stash_file_filter_input,
             stash_diff_state,
+            diff_blame,
             settings_ai_url_input,
             settings_ai_model_input,
             settings_ai_key_input,
@@ -619,6 +630,31 @@ impl GitNestApp {
         app.trigger_initial_scan_and_refresh(window, cx);
         app.maybe_trigger_startup_update_check(window, cx);
         app
+    }
+
+    fn build_subview_ui_states(
+        workspace_id: &str,
+        quick_jump_input: &Entity<InputState>,
+        subs: &mut Vec<Subscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        WorktreeUiState,
+        BranchesUiState,
+        SidebarUiState,
+        WorkspaceViewUiState,
+        GlobalSearchUiState,
+    ) {
+        let (wt_ui, wt_subs) = WorktreeUiState::new(window, cx);
+        subs.extend(wt_subs);
+        let (br_ui, br_subs) = BranchesUiState::new(window, cx);
+        subs.extend(br_subs);
+        let sb_ui = SidebarUiState::new(workspace_id);
+        let (ws_ui, ws_subs) = WorkspaceViewUiState::new(window, cx);
+        subs.extend(ws_subs);
+        let (gs_ui, gs_subs) = GlobalSearchUiState::new(quick_jump_input, window, cx);
+        subs.extend(gs_subs);
+        (wt_ui, br_ui, sb_ui, ws_ui, gs_ui)
     }
 
     fn register_main_window_close_hook(window: &mut Window, cx: &mut Context<Self>) {
@@ -737,24 +773,31 @@ impl GitNestApp {
             DiffState::new(Vec::<DiffFile>::new(), cx)
                 .with_mode(DiffMode::Unified)
                 .with_context_lines(initial_ctx)
+                .with_inline_unit(None)
         });
         let d2 = cx.new(|cx| {
             DiffState::new(Vec::<DiffFile>::new(), cx)
                 .with_mode(initial_diff_mode)
                 .with_context_lines(initial_ctx)
+                .with_inline_unit(None)
         });
         let d3 = cx.new(|cx| {
             DiffState::new(Vec::<DiffFile>::new(), cx)
                 .with_mode(DiffMode::Unified)
                 .with_context_lines(Some(3))
+                .with_inline_unit(None)
         });
         let d4 = cx.new(|cx| {
             DiffState::new(Vec::<DiffFile>::new(), cx)
                 .with_mode(DiffMode::Unified)
                 .with_context_lines(initial_ctx)
+                .with_inline_unit(None)
         });
-        let d5 =
-            cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx).with_mode(DiffMode::Unified));
+        let d5 = cx.new(|cx| {
+            DiffState::new(Vec::<DiffFile>::new(), cx)
+                .with_mode(DiffMode::Unified)
+                .with_inline_unit(None)
+        });
         (d1, d2, d3, d4, d5)
     }
 
@@ -827,8 +870,10 @@ impl GitNestApp {
                     this.open_diff_search(window, cx);
                 } else if this.repo_tab == RepoWorkbenchTab::History {
                     this.history_filter_open = true;
-                    this.history_keyword_input
-                        .update(cx, |s, cx| s.focus(window, cx));
+                    this.history_keyword_input.update(cx, |s, cx| {
+                        s.focus(window, cx);
+                        s.select_all(window, cx);
+                    });
                     cx.notify();
                 }
             } else if ctrl

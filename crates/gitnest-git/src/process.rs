@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
@@ -208,6 +209,20 @@ impl GitProcessRunner {
             .await
     }
 
+    /// 只读无锁执行并向子进程标准输入写入内存字节（例如 `git blame --contents -` 读取暂存区对象）
+    pub async fn run_readonly_with_stdin<S: AsRef<OsStr>>(
+        &self,
+        cwd: &Path,
+        args: &[S],
+        stdin_bytes: &[u8],
+        cancel: Option<CancelReceiver>,
+    ) -> Result<ProcessOutput> {
+        let mut cmd = self.build_readonly_command(cwd, args);
+        cmd.stdin(Stdio::piped());
+        self.spawn_and_collect_inner(cmd, Some(stdin_bytes), cancel, READONLY_GIT_TIMEOUT)
+            .await
+    }
+
     pub(crate) fn build_readonly_command<S: AsRef<OsStr>>(
         &self,
         cwd: &Path,
@@ -323,7 +338,18 @@ impl GitProcessRunner {
 
     pub(crate) async fn spawn_and_collect_with_timeout(
         &self,
+        cmd: Command,
+        cancel: Option<CancelReceiver>,
+        timeout_limit: Duration,
+    ) -> Result<ProcessOutput> {
+        self.spawn_and_collect_inner(cmd, None, cancel, timeout_limit)
+            .await
+    }
+
+    async fn spawn_and_collect_inner(
+        &self,
         mut cmd: Command,
+        stdin_bytes: Option<&[u8]>,
         cancel: Option<CancelReceiver>,
         timeout_limit: Duration,
     ) -> Result<ProcessOutput> {
@@ -332,7 +358,7 @@ impl GitProcessRunner {
         {
             return Err(GitNestError::Cancelled);
         }
-        let child = cmd.spawn().map_err(|err| GitNestError::Git {
+        let mut child = cmd.spawn().map_err(|err| GitNestError::Git {
             code: "GIT_SPAWN_FAILED".to_string(),
             message: format!(
                 "无法启动 Git 进程 ({}): {err}",
@@ -341,18 +367,26 @@ impl GitProcessRunner {
             stderr: None,
         })?;
         let job_guard = JobTreeGuard::attach(&child);
+        let stdin_pipe = child.stdin.take();
+        let write_fut = async move {
+            if let (Some(mut pipe), Some(bytes)) = (stdin_pipe, stdin_bytes) {
+                let _ = pipe.write_all(bytes).await;
+                let _ = pipe.shutdown().await;
+            }
+        };
 
         let wait_fut = async {
             if let Some(mut rx) = cancel {
                 tokio::select! {
-                    res = child.wait_with_output() => res.map_err(GitNestError::from),
+                    (_, res) = async { tokio::join!(write_fut, child.wait_with_output()) } => res.map_err(GitNestError::from),
                     _ = rx.changed() => {
                         job_guard.terminate_tree();
                         Err(GitNestError::Cancelled)
                     }
                 }
             } else {
-                child.wait_with_output().await.map_err(GitNestError::from)
+                let (_, res) = tokio::join!(write_fut, child.wait_with_output());
+                res.map_err(GitNestError::from)
             }
         };
 

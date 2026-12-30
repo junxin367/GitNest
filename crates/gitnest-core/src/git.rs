@@ -633,3 +633,166 @@ impl ResetMode {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiffBlameTargetSide {
+    Original,
+    Modified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiffBlameSource {
+    WorkingUnstaged,
+    WorkingStaged,
+    WorkingUntracked,
+    WorkingConflicted,
+    Revision { commit_oid: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineBlameRequest {
+    pub source: DiffBlameSource,
+    pub side: DiffBlameTargetSide,
+    pub file_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_path: Option<String>,
+    pub line_number: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LineBlameInfo {
+    pub commit_oid: String,
+    pub short_oid: String,
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_email: Option<String>,
+    pub date_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_datetime_text: Option<String>,
+    pub summary: String,
+    pub is_uncommitted: bool,
+}
+
+impl LineBlameInfo {
+    /// 格式化行尾内联 Blame 文案：`<修改人>, <YYYY年M月D日> · <提交摘要>`
+    pub fn inline_label(&self) -> String {
+        if self.summary.trim().is_empty() {
+            format!("{}, {}", self.author, self.date_text)
+        } else {
+            format!("{}, {} · {}", self.author, self.date_text, self.summary)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PatchBlamePlan {
+    pub orig_ranges: Vec<(u32, u32)>,
+    pub mod_ranges: Vec<(u32, u32)>,
+    pub unchanged_orig_to_mod: Vec<(u32, u32)>,
+    pub added_mod_lines: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiffBlamePreloadRequest {
+    pub source: DiffBlameSource,
+    pub file_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_path: Option<String>,
+    #[serde(default)]
+    pub has_staged_and_unstaged: bool,
+    pub plan: PatchBlamePlan,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDiffBlameMap {
+    pub original_lines: std::collections::HashMap<u32, LineBlameInfo>,
+    pub modified_lines: std::collections::HashMap<u32, LineBlameInfo>,
+}
+
+fn coalesce_blame_ranges(mut raw: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    if raw.len() <= 1 {
+        return raw;
+    }
+    raw.sort_unstable_by_key(|r| r.0);
+    let gap = if raw.len() > 20 { 60 } else { 8 };
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
+    for (s, e) in raw {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1.saturating_add(gap)
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    merged
+}
+
+fn parse_hunk_side_spec(spec: &str) -> Option<(u32, u32)> {
+    match spec.split_once(',') {
+        Some((s, c)) => Some((s.parse().ok()?, c.parse().ok()?)),
+        None => Some((spec.parse().ok()?, 1)),
+    }
+}
+
+pub fn extract_patch_blame_plan(raw_patch: &str) -> PatchBlamePlan {
+    let mut orig_ranges = Vec::new();
+    let mut mod_ranges = Vec::new();
+    let mut unchanged = Vec::new();
+    let mut added_mod = Vec::new();
+    let mut cur_orig = 0u32;
+    let mut cur_mod = 0u32;
+    let mut in_hunk = false;
+
+    for line in raw_patch.lines() {
+        if line.starts_with("diff --git ") || line.starts_with("--- ") || line.starts_with("+++ ") {
+            in_hunk = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("@@ -") {
+            if let Some((hdr, _)) = rest.split_once(" @@")
+                && let Some((o_str, m_str)) = hdr.split_once(" +")
+                && let (Some((o_s, o_c)), Some((m_s, m_c))) =
+                    (parse_hunk_side_spec(o_str), parse_hunk_side_spec(m_str))
+            {
+                if o_c > 0 && o_s > 0 {
+                    orig_ranges.push((o_s, o_s + o_c - 1));
+                }
+                if m_c > 0 && m_s > 0 {
+                    mod_ranges.push((m_s, m_s + m_c - 1));
+                }
+                cur_orig = o_s.max(1);
+                cur_mod = m_s.max(1);
+                in_hunk = true;
+            }
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if line.starts_with(' ') {
+            unchanged.push((cur_orig, cur_mod));
+            cur_orig += 1;
+            cur_mod += 1;
+        } else if line.starts_with('-') {
+            cur_orig += 1;
+        } else if line.starts_with('+') {
+            added_mod.push(cur_mod);
+            cur_mod += 1;
+        }
+    }
+
+    PatchBlamePlan {
+        orig_ranges: coalesce_blame_ranges(orig_ranges),
+        mod_ranges: coalesce_blame_ranges(mod_ranges),
+        unchanged_orig_to_mod: unchanged,
+        added_mod_lines: added_mod,
+    }
+}

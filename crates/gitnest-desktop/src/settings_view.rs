@@ -13,7 +13,12 @@ use crate::menu_popover::{gitnest_menu_popover, menu_item};
 use crate::theme::{
     DEFAULT_DARK_ACCENT, DEFAULT_DARK_BG, DEFAULT_LIGHT_ACCENT, DEFAULT_LIGHT_BG, GitNestPalette,
     THEME_PRESETS, apply_app_theme_with_colors, hsla_to_hex, is_light_color_hex,
-    is_theme_preset_active, parse_hex_rgb, rgb_to_hsla,
+    is_theme_preset_active, normalize_flexible_hex_color, normalize_hex_color, parse_hex_rgb,
+    resolve_effective_is_light, rgb_to_hsla,
+};
+use crate::theme_studio::{
+    ThemeGalleryFilter, render_custom_color_studio, render_preset_filter_pills,
+    render_theme_preset_card, render_theme_studio_hero,
 };
 use crate::ui_primitives::{CONTROL_H_COMPACT, CONTROL_H_REGULAR, viewport_width_px};
 use gitnest_core::{
@@ -25,7 +30,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
     Sizable as _, StyledExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
-    color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
+    color_picker::{ColorPickerEvent, ColorPickerState},
     input::{InputEvent, InputState, Textarea, TextareaState},
     scroll::ScrollableElement as _,
     switch::Switch,
@@ -134,9 +139,11 @@ pub struct SettingsUiState {
     pub card_screen_ys: Arc<Mutex<HashMap<&'static str, f32>>>,
     pub viewport_top_y: Arc<Mutex<f32>>,
     pub programmatic_scroll_until: Option<Instant>,
+    pub theme_filter: ThemeGalleryFilter,
     pub ui_color_picker: Entity<ColorPickerState>,
     pub bg_color_picker: Entity<ColorPickerState>,
     pub suppress_picker_events: bool,
+    pub suppress_color_hex_input_events: bool,
     pub suppress_key_input_event: bool,
     pub ai_enabled_draft: bool,
     pub ai_draft_dirty: bool,
@@ -153,6 +160,8 @@ impl SettingsUiState {
     pub fn new(
         runtime: &Arc<WorkspaceRuntime>,
         snap: &RuntimeSnapshot,
+        ui_color_input: &Entity<InputState>,
+        bg_color_input: &Entity<InputState>,
         ai_url_input: &Entity<InputState>,
         ai_model_input: &Entity<InputState>,
         ai_key_input: &Entity<InputState>,
@@ -160,7 +169,10 @@ impl SettingsUiState {
         window: &mut Window,
         cx: &mut Context<GitNestApp>,
     ) -> (Self, Vec<Subscription>) {
-        let is_light = snap.settings.appearance.theme == ThemePolarity::Light;
+        let is_light = resolve_effective_is_light(
+            snap.settings.appearance.theme,
+            snap.settings.appearance.background_color.as_deref(),
+        );
         let init_ui_rgb = snap
             .settings
             .appearance
@@ -205,8 +217,10 @@ impl SettingsUiState {
             .unwrap_or(0);
 
         let mut subs = Vec::new();
-        subs.push(
-            cx.subscribe(&ui_color_picker, |app, _, ev: &ColorPickerEvent, cx| {
+        subs.push(cx.subscribe_in(
+            &ui_color_picker,
+            window,
+            |app, _, ev: &ColorPickerEvent, win, cx| {
                 let ColorPickerEvent::Change(Some(color)) = ev else {
                     return;
                 };
@@ -214,11 +228,17 @@ impl SettingsUiState {
                     return;
                 }
                 let hex = hsla_to_hex(*color);
+                app.settings_ui.suppress_color_hex_input_events = true;
+                app.settings_ui_color_input
+                    .update(cx, |s, cx| s.set_value(hex.clone(), win, cx));
+                app.settings_ui.suppress_color_hex_input_events = false;
                 app.apply_picked_ui_color(Some(hex), cx);
-            }),
-        );
-        subs.push(
-            cx.subscribe(&bg_color_picker, |app, _, ev: &ColorPickerEvent, cx| {
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &bg_color_picker,
+            window,
+            |app, _, ev: &ColorPickerEvent, win, cx| {
                 let ColorPickerEvent::Change(Some(color)) = ev else {
                     return;
                 };
@@ -226,9 +246,27 @@ impl SettingsUiState {
                     return;
                 }
                 let hex = hsla_to_hex(*color);
+                app.settings_ui.suppress_color_hex_input_events = true;
+                app.settings_bg_color_input
+                    .update(cx, |s, cx| s.set_value(hex.clone(), win, cx));
+                app.settings_ui.suppress_color_hex_input_events = false;
                 app.apply_picked_bg_color(Some(hex), cx);
-            }),
-        );
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            ui_color_input,
+            window,
+            |app, _, ev: &InputEvent, win, cx| {
+                app.handle_color_hex_input_event(true, ev, win, cx);
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            bg_color_input,
+            window,
+            |app, _, ev: &InputEvent, win, cx| {
+                app.handle_color_hex_input_event(false, ev, win, cx);
+            },
+        ));
         subs.push(cx.subscribe(ai_url_input, |app, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 app.mark_ai_draft_dirty();
@@ -261,9 +299,11 @@ impl SettingsUiState {
                 card_screen_ys: Arc::new(Mutex::new(HashMap::new())),
                 viewport_top_y: Arc::new(Mutex::new(0.0)),
                 programmatic_scroll_until: None,
+                theme_filter: ThemeGalleryFilter::All,
                 ui_color_picker,
                 bg_color_picker,
                 suppress_picker_events: false,
+                suppress_color_hex_input_events: false,
                 suppress_key_input_event: false,
                 ai_enabled_draft: snap.settings.ai.enabled,
                 ai_draft_dirty: false,
@@ -1159,92 +1199,22 @@ impl GitNestApp {
         let cur_theme = app_cfg.theme;
         let cur_ui = app_cfg.ui_color.clone();
         let cur_bg = app_cfg.background_color.clone();
-        let cols = if narrow_cards { 3 } else { 4 };
+        let filter = self.settings_ui.theme_filter;
+        let cols = if narrow_cards { 2 } else { 4 };
+
+        let filtered: Vec<(usize, &'static crate::theme::ThemePresetDef)> = THEME_PRESETS
+            .iter()
+            .enumerate()
+            .filter(|(_, pr)| filter.matches(pr.mode))
+            .collect();
 
         let mut rows = Vec::new();
-        for (row_ix, chunk) in THEME_PRESETS.chunks(cols).enumerate() {
+        for chunk in filtered.chunks(cols) {
             let mut row = div().flex().gap_3().w_full();
-            for (col_ix, preset) in chunk.iter().enumerate() {
-                let tile_ix = row_ix * cols + col_ix;
+            for &(tile_ix, preset) in chunk {
                 let is_active =
                     is_theme_preset_active(preset, cur_theme, cur_ui.as_deref(), cur_bg.as_deref());
-                let bg_rgb = parse_hex_rgb(preset.bg_hex).unwrap_or((0x11, 0x19, 0x24));
-                let acc_rgb = parse_hex_rgb(preset.accent_hex).unwrap_or((0x2e, 0xc4, 0xb6));
-                let txt_rgb = parse_hex_rgb(preset.text_hex).unwrap_or((0xe6, 0xed, 0xf6));
-                let tile_bg = rgb_to_hsla(bg_rgb.0, bg_rgb.1, bg_rgb.2);
-                let tile_acc = rgb_to_hsla(acc_rgb.0, acc_rgb.1, acc_rgb.2);
-                let tile_txt = rgb_to_hsla(txt_rgb.0, txt_rgb.1, txt_rgb.2);
-                let pname = preset.name;
-                let pmode = preset.mode;
-                let pacc = preset.accent_hex;
-                let pbg = preset.bg_hex;
-
-                row = row.child(
-                    div()
-                        .id(("theme-preset", tile_ix))
-                        .test_support()
-                        .role(Role::Button)
-                        .aria_label(pname)
-                        .flex_1()
-                        .min_w_0()
-                        .p_2()
-                        .gap_2()
-                        .rounded(px(8.))
-                        .cursor_pointer()
-                        .border_1()
-                        .border_color(if is_active {
-                            p.accent
-                        } else {
-                            transparent_black()
-                        })
-                        .bg(if is_active {
-                            p.accent_soft
-                        } else {
-                            transparent_black()
-                        })
-                        .when(!is_active, |el| el.hover(|s| s.bg(p.surface_hover)))
-                        .flex()
-                        .flex_col()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.apply_theme_preset(pmode, pname, pacc, pbg, window, cx);
-                        }))
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(76.))
-                                .p_3()
-                                .rounded(px(6.))
-                                .bg(tile_bg)
-                                .border_1()
-                                .border_color(gpui_kit::hsla(0.0, 0.0, 0.5, 0.2))
-                                .flex()
-                                .flex_col()
-                                .gap_1p5()
-                                .child(div().w(px(32.)).h(px(8.)).rounded(px(2.)).bg(tile_acc))
-                                .child(
-                                    div()
-                                        .w(relative(0.70))
-                                        .h(px(5.))
-                                        .rounded(px(1.))
-                                        .bg(tile_txt),
-                                )
-                                .child(
-                                    div()
-                                        .w(relative(0.45))
-                                        .h(px(5.))
-                                        .rounded(px(1.))
-                                        .bg(tile_txt.opacity(0.6)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .truncate()
-                                .text_color(if is_active { p.accent } else { p.text_soft })
-                                .child(pname),
-                        ),
-                );
+                row = row.child(render_theme_preset_card(tile_ix, preset, is_active, p, cx));
             }
             for _ in chunk.len()..cols {
                 row = row.child(div().flex_1());
@@ -1252,68 +1222,56 @@ impl GitNestApp {
             rows.push(row);
         }
 
-        let ui_code = cur_ui.clone().unwrap_or_else(|| "跟随当前主题".into());
-        let bg_code = cur_bg.clone().unwrap_or_else(|| "跟随当前主题".into());
-        let ui_has_override = cur_ui.is_some();
-        let bg_has_override = cur_bg.is_some();
+        let filter_action = render_preset_filter_pills(filter, p, cx);
 
         div()
             .flex()
             .flex_col()
             .gap_4()
-            .child(self.settings_card_shell(
-                4usize,
-                "settings-appearance-themes",
-                "主题预览",
-                "选择一套喜欢的配色方案，或自定义界面强调色与背景色。",
-                None,
-                None,
-                p,
-                div().flex().flex_col().gap_3().children(rows),
-            ))
             .child(
                 self.settings_card_shell(
-                    5usize,
-                    "settings-appearance-colors",
-                    "自定义颜色",
-                    "自定义 GitNest 的主题颜色，用于按钮、选中状态、焦点、导航标记以及背景。",
+                    4usize,
+                    "settings-appearance-themes",
+                    "主题预览",
+                    "选择精选工作室色板、切换深浅与系统跟随极性，并在实时微缩工作台中预览对比度。",
                     None,
-                    None,
+                    Some(filter_action),
                     p,
                     div()
                         .flex()
                         .flex_col()
                         .gap_4()
-                        .child(color_picker_row(
-                            "强调色",
-                            "选择界面颜色",
-                            "picker-ui-color",
-                            &self.settings_ui.ui_color_picker,
-                            ui_code,
-                            "btn-reset-ui-color",
-                            "强调色恢复默认",
-                            !ui_has_override,
+                        .child(render_theme_studio_hero(
+                            cur_theme,
+                            cur_ui.as_deref(),
+                            cur_bg.as_deref(),
+                            narrow_cards,
                             p,
-                            cx.listener(|this, _, window, cx| {
-                                this.reset_single_custom_color(true, window, cx);
-                            }),
+                            cx,
                         ))
-                        .child(color_picker_row(
-                            "背景色",
-                            "选择背景颜色",
-                            "picker-bg-color",
-                            &self.settings_ui.bg_color_picker,
-                            bg_code,
-                            "btn-reset-bg-color",
-                            "背景色恢复默认",
-                            !bg_has_override,
-                            p,
-                            cx.listener(|this, _, window, cx| {
-                                this.reset_single_custom_color(false, window, cx);
-                            }),
-                        )),
+                        .child(div().flex().flex_col().gap_3().children(rows)),
                 ),
             )
+            .child(self.settings_card_shell(
+                5usize,
+                "settings-appearance-colors",
+                "自定义颜色",
+                "精细调校强调色与画布色，支持十六进制直输与灵感色卡，自动推导全套和谐表面与可读墨色。",
+                None,
+                None,
+                p,
+                render_custom_color_studio(
+                    cur_ui.as_deref(),
+                    cur_bg.as_deref(),
+                    &self.settings_ui.ui_color_picker,
+                    &self.settings_ui.bg_color_picker,
+                    &self.settings_ui_color_input,
+                    &self.settings_bg_color_input,
+                    narrow_cards,
+                    p,
+                    cx,
+                ),
+            ))
     }
 
     fn render_settings_ai_section(
@@ -1973,9 +1931,16 @@ impl GitNestApp {
         }
     }
 
-    fn sync_color_pickers_from_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn sync_color_pickers_from_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let app_cfg = &self.runtime_snap.settings.appearance;
-        let is_light = app_cfg.theme == ThemePolarity::Light;
+        let is_light =
+            resolve_effective_is_light(app_cfg.theme, app_cfg.background_color.as_deref());
+        let ui_hex_val = app_cfg.ui_color.clone().unwrap_or_default();
+        let bg_hex_val = app_cfg.background_color.clone().unwrap_or_default();
         let ui_rgb = app_cfg
             .ui_color
             .as_deref()
@@ -2002,6 +1967,147 @@ impl GitNestApp {
             s.set_value(rgb_to_hsla(bg_rgb.0, bg_rgb.1, bg_rgb.2), window, cx);
         });
         self.settings_ui.suppress_picker_events = false;
+
+        self.settings_ui.suppress_color_hex_input_events = true;
+        self.settings_ui_color_input
+            .update(cx, |s, cx| s.set_value(ui_hex_val, window, cx));
+        self.settings_bg_color_input
+            .update(cx, |s, cx| s.set_value(bg_hex_val, window, cx));
+        self.settings_ui.suppress_color_hex_input_events = false;
+    }
+
+    pub fn handle_color_hex_input_event(
+        &mut self,
+        is_ui: bool,
+        ev: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_ui.suppress_color_hex_input_events {
+            return;
+        }
+        let raw = if is_ui {
+            self.settings_ui_color_input.read(cx).value().to_string()
+        } else {
+            self.settings_bg_color_input.read(cx).value().to_string()
+        };
+        let trimmed = raw.trim();
+        match ev {
+            InputEvent::Change => {
+                let digits = trimmed.trim_start_matches('#');
+                if digits.len() == 6
+                    && let Some(norm) = normalize_hex_color(Some(&format!("#{digits}")))
+                {
+                    if is_ui {
+                        self.apply_picked_ui_color(Some(norm.clone()), cx);
+                    } else {
+                        self.apply_picked_bg_color(Some(norm.clone()), cx);
+                    }
+                    if let Some(rgb_c) = parse_hex_rgb(&norm) {
+                        self.settings_ui.suppress_picker_events = true;
+                        let picker = if is_ui {
+                            &self.settings_ui.ui_color_picker
+                        } else {
+                            &self.settings_ui.bg_color_picker
+                        };
+                        picker.update(cx, |s, cx| {
+                            s.set_value(rgb_to_hsla(rgb_c.0, rgb_c.1, rgb_c.2), window, cx);
+                        });
+                        self.settings_ui.suppress_picker_events = false;
+                    }
+                }
+            }
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                if trimmed.is_empty() {
+                    self.reset_single_custom_color(is_ui, window, cx);
+                } else if let Some(norm) = normalize_flexible_hex_color(trimmed) {
+                    if is_ui {
+                        self.apply_picked_ui_color(Some(norm), cx);
+                    } else {
+                        self.apply_picked_bg_color(Some(norm), cx);
+                    }
+                    self.sync_color_pickers_from_settings(window, cx);
+                } else if matches!(ev, InputEvent::Blur) {
+                    self.sync_color_pickers_from_settings(window, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn set_theme_polarity_mode(
+        &mut self,
+        target_mode: ThemePolarity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.runtime_snap.settings.clone();
+        let target_is_light = resolve_effective_is_light(target_mode, None);
+        let clear_conflicting_bg = next
+            .appearance
+            .background_color
+            .as_deref()
+            .and_then(is_light_color_hex)
+            .is_some_and(|bg_light| bg_light != target_is_light);
+        next.appearance.theme = target_mode;
+        if clear_conflicting_bg {
+            next.appearance.background_color = None;
+            next.appearance.theme_preset = if target_is_light {
+                "默认浅色".into()
+            } else {
+                "默认深色".into()
+            };
+        }
+        apply_app_theme_with_colors(
+            next.appearance.theme,
+            &next.appearance.theme_preset,
+            next.appearance.ui_color.as_deref(),
+            next.appearance.background_color.as_deref(),
+            cx,
+        );
+        let _ = self.runtime.update_settings(next, None);
+        self.sync_from_runtime(cx);
+        self.sync_color_pickers_from_settings(window, cx);
+    }
+
+    pub fn apply_quick_color_swatch(
+        &mut self,
+        is_ui: bool,
+        hex: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(norm) = normalize_flexible_hex_color(hex) else {
+            return;
+        };
+        if is_ui {
+            self.apply_picked_ui_color(Some(norm), cx);
+        } else {
+            self.apply_picked_bg_color(Some(norm), cx);
+        }
+        self.sync_color_pickers_from_settings(window, cx);
+    }
+
+    pub fn reset_all_custom_theme_colors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut next = self.runtime_snap.settings.clone();
+        let is_light = resolve_effective_is_light(next.appearance.theme, None);
+        next.appearance.ui_color = None;
+        next.appearance.background_color = None;
+        next.appearance.theme_preset = if is_light {
+            "默认浅色".into()
+        } else {
+            "默认深色".into()
+        };
+        apply_app_theme_with_colors(
+            next.appearance.theme,
+            &next.appearance.theme_preset,
+            None,
+            None,
+            cx,
+        );
+        let _ = self.runtime.update_settings(next, None);
+        self.sync_from_runtime(cx);
+        self.sync_color_pickers_from_settings(window, cx);
     }
 
     pub fn apply_picked_ui_color(&mut self, ui_hex: Option<String>, cx: &mut Context<Self>) {
@@ -2085,12 +2191,6 @@ impl GitNestApp {
         next.appearance.theme_preset = name.to_string();
         next.appearance.ui_color = (!is_default).then(|| accent_hex.to_string());
         next.appearance.background_color = (!is_default).then(|| bg_hex.to_string());
-        self.settings_ui_color_input.update(cx, |s, cx| {
-            s.set_value(if is_default { "" } else { accent_hex }, window, cx);
-        });
-        self.settings_bg_color_input.update(cx, |s, cx| {
-            s.set_value(if is_default { "" } else { bg_hex }, window, cx);
-        });
         apply_app_theme_with_colors(
             mode,
             name,
@@ -2680,61 +2780,6 @@ fn preference_group_box(
                                 .child((*v).to_string()),
                         )
                 })),
-        )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn color_picker_row(
-    label: &'static str,
-    aria_label: &'static str,
-    picker_wrap_id: &'static str,
-    picker_state: &Entity<ColorPickerState>,
-    code_text: String,
-    reset_btn_id: &'static str,
-    reset_aria_label: &'static str,
-    reset_disabled: bool,
-    p: GitNestPalette,
-    on_reset: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .max_w(px(520.))
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(div().text_xs().text_color(p.muted).child(label))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .id(picker_wrap_id)
-                        .test_support()
-                        .aria_label(aria_label)
-                        .child(
-                            ColorPicker::new(picker_state)
-                                .accessibility_label(aria_label)
-                                .small(),
-                        ),
-                )
-                .child(
-                    div()
-                        .min_w(px(108.))
-                        .text_xs()
-                        .text_color(p.text_soft)
-                        .child(code_text),
-                )
-                .child(settings_action_button(
-                    reset_btn_id,
-                    "恢复默认",
-                    reset_aria_label,
-                    None,
-                    false,
-                    reset_disabled,
-                    p,
-                    on_reset,
-                )),
         )
 }
 

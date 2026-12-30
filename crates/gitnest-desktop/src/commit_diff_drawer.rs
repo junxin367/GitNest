@@ -545,6 +545,19 @@ impl GitNestApp {
                 "展开全部上下文"
             };
             let trunc_meta = self.commit_drawer_truncated_meta;
+            let blame_ctx_opt =
+                target_opt
+                    .as_ref()
+                    .map(|tgt| crate::diff_blame::BlameLiveContext {
+                        target: tgt.clone(),
+                        source: gitnest_core::DiffBlameSource::Revision {
+                            commit_oid: commit_hash.clone(),
+                        },
+                        explicit_file_path: Some(file_path.clone()),
+                        original_path: None,
+                        has_staged_and_unstaged: false,
+                        scope_key: format!("drawer:{}:{}:{}", tgt.key(), commit_hash, file_path),
+                    });
             let t_unlock = target_opt;
             let h_unlock = commit_hash;
             let fp_unlock = file_path;
@@ -621,15 +634,33 @@ impl GitNestApp {
                                     }),
                             )
                         })
-                        .child(
-                            Diff::new(&self.commit_drawer_diff_state)
+                        .child({
+                            let diff_widget = Diff::new(&self.commit_drawer_diff_state)
                                 .size_full()
                                 .line_number(true)
                                 .syntax_highlight(true)
                                 .header_visible(false)
                                 .soft_wrap(self.commit_drawer_wrap)
-                                .change_indicator(DiffChangeIndicator::Signs),
-                        ),
+                                .change_indicator(DiffChangeIndicator::Signs);
+                            if let Some(b_ctx) = blame_ctx_opt {
+                                let patch_opt = self
+                                    .commit_drawer_last_patch
+                                    .as_ref()
+                                    .map(|(_, r)| r.as_str());
+                                crate::diff_blame::render_diff_with_inline_blame(
+                                    "commit-drawer-diff-blame-wrap",
+                                    diff_widget,
+                                    &self.commit_drawer_diff_state,
+                                    &self.diff_blame.commit_drawer,
+                                    b_ctx,
+                                    patch_opt,
+                                    self.commit_drawer_wrap,
+                                    cx,
+                                )
+                            } else {
+                                diff_widget.into_any_element()
+                            }
+                        }),
                 )
                 .into_any_element()
         };

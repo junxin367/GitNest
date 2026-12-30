@@ -110,6 +110,7 @@ pub struct StandaloneDiffWindow {
     pub file_filter_input: Entity<InputState>,
     pub search_input: Entity<InputState>,
     pub diff_state: Entity<DiffState>,
+    pub blame_ctrl: Entity<crate::diff_blame::DiffBlameController>,
     pub selected: Option<SelectedChangeEntry>,
     pub selected_media: Option<DiffMediaPreview>,
     pub last_patch: Option<(bool, String, String)>,
@@ -152,6 +153,7 @@ impl StandaloneDiffWindow {
             DiffState::new(Vec::<DiffFile>::new(), cx)
                 .with_mode(mode)
                 .with_context_lines(ctx_lines)
+                .with_inline_unit(None)
         });
 
         let win_handle = window.window_handle();
@@ -209,6 +211,10 @@ impl StandaloneDiffWindow {
             .snapshots
             .get(&target.key())
             .and_then(|s| s.changes_revision.clone());
+        let blame_ctrl = cx.new(|cx| {
+            crate::diff_blame::DiffBlameController::new(Arc::clone(&runtime), &diff_state, cx)
+        });
+        subs.push(cx.observe(&blame_ctrl, |_, _, cx| cx.notify()));
         let mut view = Self {
             app_entity,
             runtime,
@@ -218,6 +224,7 @@ impl StandaloneDiffWindow {
             file_filter_input,
             search_input,
             diff_state,
+            blame_ctrl,
             selected: Some(initial.clone()),
             selected_media: None,
             last_patch: None,
@@ -582,6 +589,8 @@ impl StandaloneDiffWindow {
         self.recompute_search_hits(cx);
         let focus = self.search_input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        self.search_input
+            .update(cx, |s, cx| s.select_all(window, cx));
         cx.notify();
     }
 
@@ -1781,15 +1790,52 @@ impl StandaloneDiffWindow {
             .size_full()
             .overflow_hidden()
             .bg(p.canvas)
-            .child(
-                Diff::new(&self.diff_state)
+            .child({
+                let dw = Diff::new(&self.diff_state)
                     .size_full()
                     .line_number(true)
                     .syntax_highlight(true)
                     .header_visible(false)
                     .soft_wrap(wrap)
-                    .change_indicator(DiffChangeIndicator::Signs),
-            )
+                    .change_indicator(DiffChangeIndicator::Signs);
+                if let Some(ref sel) = self.selected {
+                    let (orig, both_sides) = snap
+                        .snapshots
+                        .get(&self.target.key())
+                        .and_then(|s| s.changes.iter().find(|c| c.path == sel.path))
+                        .map(|c| (c.original_path.clone(), c.is_staged() && c.is_unstaged()))
+                        .unwrap_or((None, false));
+                    let b_ctx = crate::diff_blame::BlameLiveContext {
+                        target: self.target.clone(),
+                        source: crate::diff_blame::blame_source_for_section(sel.section),
+                        explicit_file_path: Some(sel.path.clone()),
+                        original_path: orig,
+                        has_staged_and_unstaged: both_sides,
+                        scope_key: format!(
+                            "sd:{}:{:?}:{}",
+                            self.target.key(),
+                            sel.section,
+                            sel.path
+                        ),
+                    };
+                    let patch_opt = self
+                        .last_patch
+                        .as_ref()
+                        .and_then(|(is_c, _, r)| (!*is_c).then_some(r.as_str()));
+                    crate::diff_blame::render_diff_with_inline_blame(
+                        "sd-diff-blame-wrap",
+                        dw,
+                        &self.diff_state,
+                        &self.blame_ctrl,
+                        b_ctx,
+                        patch_opt,
+                        wrap,
+                        cx,
+                    )
+                } else {
+                    dw.into_any_element()
+                }
+            })
             .when(self.search_open, |el| {
                 el.child(self.render_floating_search_popover(cx))
             });

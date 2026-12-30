@@ -820,6 +820,7 @@ impl FileHistoryModalView {
             DiffState::new(Vec::<DiffFile>::new(), cx)
                 .with_mode(DiffMode::Unified)
                 .with_context_lines(Some(3))
+                .with_inline_unit(None)
         });
         let mut view = Self {
             runtime,

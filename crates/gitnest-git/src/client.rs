@@ -31,6 +31,7 @@ pub struct DiscoveredWorktreeSet {
 pub struct GitCliAdapter {
     pub(crate) runner: GitProcessRunner,
     pub(crate) untracked_stat_cache: Arc<Mutex<HashMap<PathBuf, CachedUntrackedLineStat>>>,
+    pub(crate) user_name_cache: Arc<Mutex<HashMap<PathBuf, String>>>,
 }
 
 impl GitCliAdapter {
@@ -38,6 +39,7 @@ impl GitCliAdapter {
         Self {
             runner,
             untracked_stat_cache: Arc::new(Mutex::new(HashMap::new())),
+            user_name_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 

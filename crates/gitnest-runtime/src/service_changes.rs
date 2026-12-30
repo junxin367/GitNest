@@ -1,7 +1,8 @@
 use crate::service::WorkspaceRuntime;
 use gitnest_core::{
-    CommitFileStat, DiffMediaPreview, FileHistoryEntry, GitIgnoreScope, IgnoreTargetFile,
-    RepositoryTarget, Result, StashAction,
+    CommitFileStat, DiffBlameSource, DiffBlameTargetSide, DiffMediaPreview, FileDiffBlameMap,
+    FileDiffBlamePreloadRequest, FileHistoryEntry, GitIgnoreScope, IgnoreTargetFile, LineBlameInfo,
+    LineBlameRequest, RepositoryTarget, Result, StashAction,
 };
 use gitnest_git::{ConflictWholeFileSide, IgnorePreflightPreview};
 
@@ -225,6 +226,136 @@ impl WorkspaceRuntime {
         self.git
             .read_working_diff_patch(&path, relative_path, staged, untracked, context_lines)
             .await
+    }
+
+    pub async fn load_diff_line_blame(
+        &self,
+        target: &RepositoryTarget,
+        request: &LineBlameRequest,
+    ) -> Result<LineBlameInfo> {
+        let path = self.require_worktree_path(&target.worktree_id)?;
+        let cache_key = match &request.source {
+            DiffBlameSource::Revision { commit_oid } => format!(
+                "rev:{}:{}:{:?}:{}:{}",
+                target.repository_id,
+                commit_oid,
+                request.side,
+                request.file_path,
+                request.line_number
+            ),
+            _ => {
+                let rev_stamp = self
+                    .read_state()
+                    .snapshots
+                    .get(&target.key())
+                    .map(|s| {
+                        format!(
+                            "{}:{}:{}",
+                            s.head,
+                            s.changes_revision.as_deref().unwrap_or(""),
+                            s.content_version
+                        )
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "wt:{}:{}:{:?}:{:?}:{}:{}",
+                    target.key(),
+                    rev_stamp,
+                    request.source,
+                    request.side,
+                    request.file_path,
+                    request.line_number
+                )
+            }
+        };
+        if let Ok(guard) = self.blame_cache.lock()
+            && let Some(hit) = guard.get(&cache_key)
+        {
+            return Ok(hit.clone());
+        }
+        let info = self.git.read_line_blame(&path, request, None).await?;
+        if let Ok(mut guard) = self.blame_cache.lock() {
+            if guard.len() >= 2048 {
+                guard.clear();
+            }
+            guard.insert(cache_key, info.clone());
+        }
+        Ok(info)
+    }
+
+    pub async fn preload_diff_file_blame(
+        &self,
+        target: &RepositoryTarget,
+        req: &FileDiffBlamePreloadRequest,
+    ) -> Result<FileDiffBlameMap> {
+        let path = self.require_worktree_path(&target.worktree_id)?;
+        let map = self.git.preload_file_diff_blame(&path, req, None).await?;
+        let rev_stamp = self
+            .read_state()
+            .snapshots
+            .get(&target.key())
+            .map(|s| {
+                format!(
+                    "{}:{}:{}",
+                    s.head,
+                    s.changes_revision.as_deref().unwrap_or(""),
+                    s.content_version
+                )
+            })
+            .unwrap_or_default();
+        if let Ok(mut guard) = self.blame_cache.lock() {
+            if guard.len() + map.original_lines.len() + map.modified_lines.len() >= 4096 {
+                guard.clear();
+            }
+            let store = |g: &mut std::collections::HashMap<String, LineBlameInfo>,
+                         side: DiffBlameTargetSide,
+                         ln: u32,
+                         info: &LineBlameInfo| {
+                let key = match &req.source {
+                    DiffBlameSource::Revision { commit_oid } => format!(
+                        "rev:{}:{}:{side:?}:{}:{ln}",
+                        target.repository_id, commit_oid, req.file_path
+                    ),
+                    _ => format!(
+                        "wt:{}:{}:{:?}:{side:?}:{}:{ln}",
+                        target.key(),
+                        rev_stamp,
+                        req.source,
+                        req.file_path
+                    ),
+                };
+                g.insert(key, info.clone());
+            };
+            for (&ln, info) in &map.original_lines {
+                store(&mut guard, DiffBlameTargetSide::Original, ln, info);
+            }
+            for (&ln, info) in &map.modified_lines {
+                store(&mut guard, DiffBlameTargetSide::Modified, ln, info);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn peek_local_user_name(&self, target: &RepositoryTarget) -> Option<String> {
+        let path = self.require_worktree_path(&target.worktree_id).ok()?;
+        self.git.peek_cached_user_name(&path)
+    }
+
+    pub fn spawn_preload_diff_file_blame(
+        self: &Arc<Self>,
+        target: RepositoryTarget,
+        req: FileDiffBlamePreloadRequest,
+        scope_key: String,
+        sink: Arc<std::sync::Mutex<Option<(String, FileDiffBlameMap)>>>,
+    ) {
+        let rt = Arc::clone(self);
+        self.tokio_rt.spawn(async move {
+            if let Ok(map) = rt.preload_diff_file_blame(&target, &req).await
+                && let Ok(mut guard) = sink.lock()
+            {
+                *guard = Some((scope_key, map));
+            }
+        });
     }
 
     pub async fn search_working_diff_content(

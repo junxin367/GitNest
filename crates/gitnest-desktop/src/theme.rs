@@ -7,125 +7,168 @@ use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
 use gpui_kit::{Anchor, App, Hsla, hsla, px, rgb};
 use std::time::Duration;
 
-/// 旧版 `features/settings/themeColors.ts` 完整 12 套主题预设
+/// 主题预设定义（兼容旧版 12 套预设 ID/Hex，并扩展为 16 套精选工作室级深浅色板）
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePresetDef {
     pub id: &'static str,
     pub name: &'static str,
+    pub subtitle: &'static str,
     pub mode: ThemePolarity,
     pub accent_hex: &'static str,
     pub bg_hex: &'static str,
     pub text_hex: &'static str,
+    pub code_accent_hex: &'static str,
     pub is_default: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ColorSwatchDef {
+    pub label: &'static str,
+    pub hex: &'static str,
+}
+
+pub const CURATED_ACCENT_SWATCHES: &[ColorSwatchDef] = &[
+    ColorSwatchDef {
+        label: "GitNest 青",
+        hex: "#2ec4b6",
+    },
+    ColorSwatchDef {
+        label: "GitHub 蓝",
+        hex: "#2f81f7",
+    },
+    ColorSwatchDef {
+        label: "Tokyo 靛蓝",
+        hex: "#7aa2f7",
+    },
+    ColorSwatchDef {
+        label: "Catppuccin 紫",
+        hex: "#cba6f7",
+    },
+    ColorSwatchDef {
+        label: "Dracula 紫",
+        hex: "#bd93f9",
+    },
+    ColorSwatchDef {
+        label: "GitHub 晴空",
+        hex: "#0969da",
+    },
+];
+
+pub const CURATED_CANVAS_SWATCHES: &[ColorSwatchDef] = &[
+    ColorSwatchDef {
+        label: "GitHub 极夜",
+        hex: "#0d1117",
+    },
+    ColorSwatchDef {
+        label: "Tokyo 夜幕",
+        hex: "#1a1b26",
+    },
+    ColorSwatchDef {
+        label: "Dracula 暗夜",
+        hex: "#282a36",
+    },
+    ColorSwatchDef {
+        label: "One Dark 灰",
+        hex: "#282c34",
+    },
+    ColorSwatchDef {
+        label: "Latte 柔白",
+        hex: "#eff1f5",
+    },
+    ColorSwatchDef {
+        label: "暖砂阅读",
+        hex: "#fdf6e3",
+    },
+];
+
+/// 精选 8 套全球高热度开发者配色方案（2×4 黄金矩阵：5 深 + 3 浅）
 pub const THEME_PRESETS: &[ThemePresetDef] = &[
     ThemePresetDef {
         id: "default-dark",
         name: "默认深色",
+        subtitle: "深海青绿 · GitNest 原生",
         mode: ThemePolarity::Dark,
         accent_hex: "#2ec4b6",
         bg_hex: "#111924",
         text_hex: "#e6edf6",
+        code_accent_hex: "#5ca0f2",
         is_default: true,
     },
     ThemePresetDef {
-        id: "default-light",
-        name: "默认浅色",
-        mode: ThemePolarity::Light,
-        accent_hex: "#06736a",
-        bg_hex: "#f0f4f8",
-        text_hex: "#17222e",
-        is_default: true,
-    },
-    ThemePresetDef {
-        id: "tokyo-night",
-        name: "Tokyo Night",
+        id: "github-dark",
+        name: "GitHub Dark",
+        subtitle: "官方暗调 · 极夜深空",
         mode: ThemePolarity::Dark,
-        accent_hex: "#7aa2f7",
-        bg_hex: "#1a1b26",
-        text_hex: "#c0caf5",
-        is_default: false,
-    },
-    ThemePresetDef {
-        id: "catppuccin",
-        name: "Catppuccin",
-        mode: ThemePolarity::Dark,
-        accent_hex: "#cba6f7",
-        bg_hex: "#1e1e2e",
-        text_hex: "#cdd6f4",
-        is_default: false,
-    },
-    ThemePresetDef {
-        id: "nord",
-        name: "Nord",
-        mode: ThemePolarity::Dark,
-        accent_hex: "#88c0d0",
-        bg_hex: "#2e3440",
-        text_hex: "#eceff4",
-        is_default: false,
-    },
-    ThemePresetDef {
-        id: "dracula",
-        name: "Dracula",
-        mode: ThemePolarity::Dark,
-        accent_hex: "#bd93f9",
-        bg_hex: "#282a36",
-        text_hex: "#f8f8f2",
-        is_default: false,
-    },
-    ThemePresetDef {
-        id: "gruvbox",
-        name: "Gruvbox",
-        mode: ThemePolarity::Dark,
-        accent_hex: "#fabd2f",
-        bg_hex: "#282828",
-        text_hex: "#ebdbb2",
-        is_default: false,
-    },
-    ThemePresetDef {
-        id: "solarized-light",
-        name: "Solarized Light",
-        mode: ThemePolarity::Light,
-        accent_hex: "#268bd2",
-        bg_hex: "#fdf6e3",
-        text_hex: "#657b83",
-        is_default: false,
-    },
-    ThemePresetDef {
-        id: "monokai",
-        name: "Monokai",
-        mode: ThemePolarity::Dark,
-        accent_hex: "#a6e22e",
-        bg_hex: "#272822",
-        text_hex: "#f8f8f2",
+        accent_hex: "#2f81f7",
+        bg_hex: "#0d1117",
+        text_hex: "#e6edf3",
+        code_accent_hex: "#79c0ff",
         is_default: false,
     },
     ThemePresetDef {
         id: "one-dark",
-        name: "One Dark",
+        name: "One Dark Pro",
+        subtitle: "千万装机 · 均衡冷灰",
         mode: ThemePolarity::Dark,
         accent_hex: "#61afef",
         bg_hex: "#282c34",
         text_hex: "#abb2bf",
+        code_accent_hex: "#c678dd",
         is_default: false,
+    },
+    ThemePresetDef {
+        id: "tokyo-night",
+        name: "Tokyo Night",
+        subtitle: "现代高赞 · 靛蓝夜幕",
+        mode: ThemePolarity::Dark,
+        accent_hex: "#7aa2f7",
+        bg_hex: "#1a1b26",
+        text_hex: "#c0caf5",
+        code_accent_hex: "#bb9af7",
+        is_default: false,
+    },
+    ThemePresetDef {
+        id: "catppuccin",
+        name: "Catppuccin Mocha",
+        subtitle: "社区顶流 · 柔和摩卡",
+        mode: ThemePolarity::Dark,
+        accent_hex: "#cba6f7",
+        bg_hex: "#1e1e2e",
+        text_hex: "#cdd6f4",
+        code_accent_hex: "#89b4fa",
+        is_default: false,
+    },
+    ThemePresetDef {
+        id: "default-light",
+        name: "默认浅色",
+        subtitle: "冰川极昼 · 清透中性",
+        mode: ThemePolarity::Light,
+        accent_hex: "#06736a",
+        bg_hex: "#f0f4f8",
+        text_hex: "#17222e",
+        code_accent_hex: "#1d5fa7",
+        is_default: true,
     },
     ThemePresetDef {
         id: "github-light",
         name: "GitHub Light",
+        subtitle: "官方浅调 · 纯净白纸",
         mode: ThemePolarity::Light,
         accent_hex: "#0969da",
         bg_hex: "#ffffff",
         text_hex: "#1f2328",
+        code_accent_hex: "#8250df",
         is_default: false,
     },
     ThemePresetDef {
-        id: "rose-pine",
-        name: "Rosé Pine",
-        mode: ThemePolarity::Dark,
-        accent_hex: "#c4a7e7",
-        bg_hex: "#191724",
-        text_hex: "#e0def4",
+        id: "catppuccin-latte",
+        name: "Catppuccin Latte",
+        subtitle: "护眼日间 · 奶咖柔白",
+        mode: ThemePolarity::Light,
+        accent_hex: "#8839ef",
+        bg_hex: "#eff1f5",
+        text_hex: "#4c4f69",
+        code_accent_hex: "#1e66f5",
         is_default: false,
     },
 ];
@@ -140,6 +183,15 @@ const LIGHT_ON_ACCENT: (u8, u8, u8) = (0xff, 0xff, 0xff);
 const LIGHT_LUMINANCE_THRESHOLD: f32 = 0.36;
 const WARM_SHADE_INK: (u8, u8, u8) = (0x2b, 0x25, 0x18);
 const COOL_SHADE_INK: (u8, u8, u8) = (0x0f, 0x1e, 0x30);
+
+/// 实时色彩对比度体检指标（用于主题工作室无障碍指示牌）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThemeContrastReport {
+    pub body_ratio: f32,
+    pub muted_ratio: f32,
+    pub button_ratio: f32,
+    pub grade: &'static str,
+}
 
 /// 旧版 `themeColors.ts::AccessibleButtonColors`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -344,6 +396,25 @@ pub fn normalize_hex_color(value: Option<&str>) -> Option<String> {
     }
 }
 
+/// 宽松解析 `#RGB` / `RGB` / `#RRGGBB` / `RRGGBB` 用户输入并规范化为 `#rrggbb`
+pub fn normalize_flexible_hex_color(value: &str) -> Option<String> {
+    let raw = value.trim().trim_start_matches('#');
+    if raw.len() == 6 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(format!("#{}", raw.to_ascii_lowercase()));
+    }
+    if raw.len() == 3 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
+        let mut out = String::with_capacity(7);
+        out.push('#');
+        for ch in raw.chars() {
+            let lower = ch.to_ascii_lowercase();
+            out.push(lower);
+            out.push(lower);
+        }
+        return Some(out);
+    }
+    None
+}
+
 pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     let norm = normalize_hex_color(Some(hex))?;
     let r = u8::from_str_radix(&norm[1..3], 16).ok()?;
@@ -388,6 +459,31 @@ pub fn contrast_ratio_rgb(a: (u8, u8, u8), b: (u8, u8, u8)) -> f32 {
     (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
 }
 
+pub fn evaluate_palette_contrast(p: &GitNestPalette) -> ThemeContrastReport {
+    let canvas = hsla_to_rgb8(p.canvas);
+    let body_ratio = contrast_ratio_rgb(hsla_to_rgb8(p.text), canvas);
+    let muted_ratio = contrast_ratio_rgb(hsla_to_rgb8(p.muted), canvas);
+    let button_ratio = contrast_ratio_rgb(
+        hsla_to_rgb8(p.primary_fill),
+        hsla_to_rgb8(p.on_primary_fill),
+    );
+    let grade = if body_ratio >= 7.0 && button_ratio >= 7.0 {
+        "AAA"
+    } else if body_ratio >= 7.0 && button_ratio >= 4.5 {
+        "AA+"
+    } else if body_ratio >= 4.5 && button_ratio >= 4.5 {
+        "AA"
+    } else {
+        "自定义"
+    };
+    ThemeContrastReport {
+        body_ratio,
+        muted_ratio,
+        button_ratio,
+        grade,
+    }
+}
+
 pub fn is_light_color_rgb(c: (u8, u8, u8)) -> bool {
     relative_luminance_rgb(c) > LIGHT_LUMINANCE_THRESHOLD
 }
@@ -396,12 +492,60 @@ pub fn is_light_color_hex(hex: &str) -> Option<bool> {
     parse_hex_rgb(hex).map(is_light_color_rgb)
 }
 
-/// 1:1 对应旧版 `themeColors.ts::resolveEffectiveTheme`
+/// 读取 Windows 11 系统级 `AppsUseLightTheme`（失败或非 Windows 默认回退深色）
+pub fn detect_system_prefers_light_theme() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn RegGetValueW(
+                hkey: isize,
+                lp_sub_key: *const u16,
+                lp_value: *const u16,
+                dw_flags: u32,
+                pdw_type: *mut u32,
+                pv_data: *mut core::ffi::c_void,
+                pcb_data: *mut u32,
+            ) -> i32;
+        }
+        const HKEY_CURRENT_USER: isize = -2147483647i32 as isize; // 0x8000_0001
+        const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+        let subkey: Vec<u16> =
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+                .encode_utf16()
+                .collect();
+        let val_name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+        let mut data: u32 = 0;
+        let mut size: u32 = core::mem::size_of::<u32>() as u32;
+        // SAFETY: 栈上固定 4 字节 `u32` 缓冲区配合 `RRF_RT_REG_DWORD` 读取当前用户主题键。
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                val_name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                core::ptr::null_mut(),
+                (&mut data as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        if status == 0 {
+            return data != 0;
+        }
+    }
+    false
+}
+
+/// 1:1 兼容旧版 `themeColors.ts::resolveEffectiveTheme`，并完整支持 `ThemePolarity::System`
 pub fn resolve_effective_is_light(polarity: ThemePolarity, background_color: Option<&str>) -> bool {
     if let Some(bg) = background_color.and_then(parse_hex_rgb) {
         return is_light_color_rgb(bg);
     }
-    polarity == ThemePolarity::Light
+    match polarity {
+        ThemePolarity::Light => true,
+        ThemePolarity::Dark => false,
+        ThemePolarity::System => detect_system_prefers_light_theme(),
+    }
 }
 
 /// 1:1 移植旧版 `themeColors.ts::computeAccessiblePrimaryButton`
@@ -479,7 +623,7 @@ pub fn compute_accessible_primary_button(
     }
 }
 
-/// 1:1 移植旧版 `themeColors.ts::isThemePresetActive`
+/// 1:1 移植旧版 `themeColors.ts::isThemePresetActive`（支持 `System` 自动匹配对应默认极性）
 pub fn is_theme_preset_active(
     preset: &ThemePresetDef,
     polarity: ThemePolarity,
@@ -490,7 +634,12 @@ pub fn is_theme_preset_active(
     let bg = normalize_hex_color(background_color);
     if preset.is_default {
         if ui.is_none() && bg.is_none() {
-            return polarity == preset.mode;
+            let effective_mode = if resolve_effective_is_light(polarity, None) {
+                ThemePolarity::Light
+            } else {
+                ThemePolarity::Dark
+            };
+            return effective_mode == preset.mode;
         }
         return ui.as_deref() == Some(preset.accent_hex) && bg.as_deref() == Some(preset.bg_hex);
     }
@@ -650,12 +799,60 @@ pub fn derive_palette(
         }
     }
 
-    if let Some(txt) = text_color.and_then(parse_hex_rgb) {
-        let soft = mix_rgb(txt, bg_rgb_for_text, 0.18);
-        let muted = mix_rgb(txt, bg_rgb_for_text, 0.42);
+    if let Some(raw_txt) = text_color.and_then(parse_hex_rgb) {
+        let canvas_rgb = hsla_to_rgb8(p.canvas);
+        let pole = if is_dark {
+            (255, 255, 255)
+        } else {
+            (7, 54, 66)
+        };
+        let mut txt = raw_txt;
+        let mut t_step = 0.08_f32;
+        while contrast_ratio_rgb(txt, canvas_rgb) < 4.65 && t_step <= 0.85 {
+            txt = mix_rgb(raw_txt, pole, t_step);
+            t_step += 0.08;
+        }
+        let soft = mix_rgb(txt, bg_rgb_for_text, 0.16);
+        let mut muted = mix_rgb(txt, bg_rgb_for_text, 0.38);
+        let mut m_step = 0.10_f32;
+        while contrast_ratio_rgb(muted, canvas_rgb) < 3.4 && m_step <= 0.80 {
+            muted = mix_rgb(muted, txt, m_step);
+            m_step += 0.10;
+        }
         p.text = rgb_to_hsla(txt.0, txt.1, txt.2);
         p.text_soft = rgb_to_hsla(soft.0, soft.1, soft.2);
         p.muted = rgb_to_hsla(muted.0, muted.1, muted.2);
+    } else if background_color.and_then(parse_hex_rgb).is_some() {
+        let pole = if is_dark {
+            (255, 255, 255)
+        } else {
+            (10, 14, 20)
+        };
+        let base_ink = if is_dark {
+            mix_rgb((0xf0, 0xf4, 0xf9), bg_rgb_for_text, 0.05)
+        } else if (bg_rgb_for_text.0 as i32 - bg_rgb_for_text.2 as i32) > 12 {
+            mix_rgb((0x1f, 0x1b, 0x16), bg_rgb_for_text, 0.04)
+        } else {
+            mix_rgb((0x15, 0x20, 0x2d), bg_rgb_for_text, 0.04)
+        };
+        let mut txt = base_ink;
+        let mut step = 0.10_f32;
+        while contrast_ratio_rgb(txt, bg_rgb_for_text) < 7.2 && step <= 0.90 {
+            txt = mix_rgb(base_ink, pole, step);
+            step += 0.10;
+        }
+        let soft = mix_rgb(txt, bg_rgb_for_text, 0.19);
+        let mut muted = mix_rgb(txt, bg_rgb_for_text, 0.40);
+        let mut m_step = 0.10_f32;
+        while contrast_ratio_rgb(muted, bg_rgb_for_text) < 4.5 && m_step <= 0.80 {
+            muted = mix_rgb(muted, txt, m_step);
+            m_step += 0.10;
+        }
+        let disabled = mix_rgb(txt, bg_rgb_for_text, 0.58);
+        p.text = rgb_to_hsla(txt.0, txt.1, txt.2);
+        p.text_soft = rgb_to_hsla(soft.0, soft.1, soft.2);
+        p.muted = rgb_to_hsla(muted.0, muted.1, muted.2);
+        p.text_disabled = rgb_to_hsla(disabled.0, disabled.1, disabled.2);
     }
 
     if let Some(norm_ui) = normalize_hex_color(ui_color)
@@ -675,6 +872,23 @@ pub fn derive_palette(
         p.on_primary_fill = rgb_to_hsla(btn.foreground.0, btn.foreground.1, btn.foreground.2);
         p.on_accent = p.on_primary_fill;
         p.focus = rgb_to_hsla(focus_rgb.0, focus_rgb.1, focus_rgb.2);
+
+        if background_color.and_then(parse_hex_rgb).is_some() {
+            let tint = |c: Hsla, w: f32| -> Hsla {
+                let mixed = mix_rgb(hsla_to_rgb8(c), ac, w);
+                rgb_to_hsla(mixed.0, mixed.1, mixed.2)
+            };
+            if is_dark {
+                p.surface_2 = tint(p.surface_2, 0.032);
+                p.surface_3 = tint(p.surface_3, 0.045);
+                p.surface_hover = tint(p.surface_hover, 0.052);
+                p.border = tint(p.border, 0.065);
+                p.border_soft = tint(p.border_soft, 0.035);
+            } else {
+                p.surface_hover = tint(p.surface_hover, 0.025);
+                p.border = tint(p.border, 0.038);
+            }
+        }
     }
 
     (is_dark, p)
@@ -705,6 +919,12 @@ pub fn apply_app_theme_with_colors(
         .then(|| matched_preset.map(|pr| pr.text_hex))
         .flatten();
     let (is_dark, p) = derive_palette(polarity, effective_ui, effective_bg, effective_text);
+    let active_syntax_id = THEME_PRESETS
+        .iter()
+        .find(|pr| is_theme_preset_active(pr, polarity, effective_ui, effective_bg))
+        .map(|pr| pr.id);
+    let syntax_hl =
+        crate::syntax_theme::build_syntax_highlight_theme(active_syntax_id, is_dark, &p);
     let reduced_motion = cx.reduce_motion();
     let mode = if is_dark {
         ThemeMode::Dark
@@ -840,6 +1060,9 @@ pub fn apply_app_theme_with_colors(
         theme.tab_active = p.surface_2;
         theme.tab_active_foreground = p.text;
 
+        theme.green = p.green;
+        theme.red = p.red;
+        theme.highlight_theme = syntax_hl;
         theme.info = info_bg;
         theme.info_foreground = info_fg;
         theme.success = succ_bg;
@@ -860,32 +1083,50 @@ pub fn toggle_polarity(current: ThemePolarity) -> ThemePolarity {
 }
 
 pub fn dag_lane_color(color_index: usize, cx: &App) -> Hsla {
+    let p = GitNestPalette::from_cx(cx);
     let dark = cx.theme().mode.is_dark();
-    let palette_dark: [Hsla; 8] = [
-        rgb(0x2ec4b6).into(),
-        rgb(0x5ca0f2).into(),
-        rgb(0x4cc985).into(),
-        rgb(0xe7bc62).into(),
-        rgb(0xae8cff).into(),
-        rgb(0xf06d75).into(),
-        hsla(0.53, 0.82, 0.62, 1.0),
-        hsla(0.08, 0.86, 0.62, 1.0),
-    ];
-    let palette_light: [Hsla; 8] = [
-        rgb(0x06736a).into(),
-        rgb(0x1d5fa7).into(),
-        rgb(0x166f43).into(),
-        rgb(0x8a5800).into(),
-        rgb(0x7653d4).into(),
-        rgb(0xb82d39).into(),
-        hsla(0.53, 0.82, 0.36, 1.0),
-        hsla(0.08, 0.86, 0.40, 1.0),
-    ];
-    if dark {
-        palette_dark[color_index % palette_dark.len()]
+    let accent_rgb = hsla_to_rgb8(p.accent);
+    let canvas_rgb = hsla_to_rgb8(p.canvas);
+    let primary_lane: Hsla = if contrast_ratio_rgb(accent_rgb, canvas_rgb) >= 2.6 {
+        p.accent
+    } else if dark {
+        rgb(0x2ec4b6).into()
     } else {
-        palette_light[color_index % palette_light.len()]
-    }
+        rgb(0x06736a).into()
+    };
+    let blue_rgb = hsla_to_rgb8(p.blue);
+    let hue_close_to_blue = (accent_rgb.0 as i32 - blue_rgb.0 as i32).abs()
+        + (accent_rgb.1 as i32 - blue_rgb.1 as i32).abs()
+        + (accent_rgb.2 as i32 - blue_rgb.2 as i32).abs()
+        < 96;
+    let lane_1: Hsla = if hue_close_to_blue {
+        if dark {
+            rgb(0x2ec4b6).into()
+        } else {
+            rgb(0x06736a).into()
+        }
+    } else {
+        p.blue
+    };
+    let lanes: [Hsla; 8] = [
+        primary_lane,
+        lane_1,
+        p.green,
+        p.yellow,
+        p.purple,
+        p.red,
+        if dark {
+            hsla(0.53, 0.82, 0.62, 1.0)
+        } else {
+            hsla(0.53, 0.82, 0.36, 1.0)
+        },
+        if dark {
+            hsla(0.08, 0.86, 0.62, 1.0)
+        } else {
+            hsla(0.08, 0.86, 0.40, 1.0)
+        },
+    ];
+    lanes[color_index % lanes.len()]
 }
 
 pub fn stash_node_color(cx: &App) -> Hsla {
@@ -1026,5 +1267,44 @@ mod tests {
             ThemePolarity::Dark,
             Some("#ffffff")
         ));
+    }
+
+    #[test]
+    fn chromatic_atmosphere_flexible_hex_and_curated_presets_meet_contrast() {
+        assert_eq!(THEME_PRESETS.len(), 8);
+        assert_eq!(
+            normalize_flexible_hex_color("7AA2F7"),
+            Some("#7aa2f7".to_string())
+        );
+        assert_eq!(
+            normalize_flexible_hex_color("#7af"),
+            Some("#77aaff".to_string())
+        );
+        assert_eq!(normalize_flexible_hex_color("xyz"), None);
+
+        for preset in THEME_PRESETS {
+            let (_, pal) = derive_palette(
+                preset.mode,
+                Some(preset.accent_hex),
+                Some(preset.bg_hex),
+                Some(preset.text_hex),
+            );
+            let report = evaluate_palette_contrast(&pal);
+            assert!(
+                report.body_ratio >= 4.5 && report.button_ratio >= 4.5,
+                "preset {} contrast failed: {:?}",
+                preset.id,
+                report
+            );
+        }
+
+        let (_, mid_custom) =
+            derive_palette(ThemePolarity::Dark, Some("#cba6f7"), Some("#333842"), None);
+        let custom_report = evaluate_palette_contrast(&mid_custom);
+        assert!(
+            custom_report.body_ratio >= 7.0 && custom_report.muted_ratio >= 4.4,
+            "adaptive custom background must safeguard WCAG contrast: {:?}",
+            custom_report
+        );
     }
 }

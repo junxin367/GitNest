@@ -1736,7 +1736,8 @@ impl GitNestApp {
                 .await;
             let _ = this.update_in(cx, |app, window, cx| {
                 let entries = res.unwrap_or_default();
-                let diff_state = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx));
+                let diff_state =
+                    cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx).with_inline_unit(None));
                 let first_hash = entries.first().map(|e| e.commit.hash.clone());
                 let panel = cx.new(|_| FileHistoryDualPane {
                     runtime: Arc::clone(&app.runtime),

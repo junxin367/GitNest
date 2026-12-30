@@ -1,4 +1,5 @@
-use crate::app::{ActiveMainSurface, GitNestApp};
+use crate::app::{ActiveMainSurface, GitNestApp, SettingsSection};
+use crate::context_menu::{GnContextMenuExt as _, GnMenuItem};
 use crate::icons::{
     icon_activity, icon_check, icon_close, icon_external, icon_grid, icon_layers, icon_maximize,
     icon_minimize, icon_moon, icon_operations, icon_plus, icon_refresh, icon_repository,
@@ -6,12 +7,15 @@ use crate::icons::{
     icon_sparkles, icon_sun, icon_terminal, icon_warning,
 };
 use crate::menu_popover::{MENU_SURFACE_WIDTH_PX, gn_dropdown_popover, menu_item, menu_separator};
-use crate::theme::{GitNestPalette, resolve_effective_is_light};
+use crate::theme::{
+    GitNestPalette, THEME_PRESETS, is_theme_preset_active, parse_hex_rgb,
+    resolve_effective_is_light, rgb_to_hsla,
+};
 use crate::ui_primitives::{
     CONTROL_H_COMPACT, CONTROL_H_REGULAR, RADIUS_MD, RADIUS_SM, toggle_window_maximize,
     viewport_width_px,
 };
-use gitnest_core::MonitorMode;
+use gitnest_core::{MonitorMode, ThemePolarity};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{
     Disableable as _, FocusableExt as _, Icon, Sizable as _, StyledExt as _,
@@ -267,19 +271,7 @@ impl GitNestApp {
                     }),
                 )
             })
-            .child(rail_icon_slot(
-                "rail-toggle-theme",
-                if is_dark { icon_sun() } else { icon_moon() },
-                theme_label,
-                false,
-                false,
-                Some(theme_label.into()),
-                p,
-                cx,
-                cx.listener(|this, _, _, cx| {
-                    this.toggle_theme_polarity(cx);
-                }),
-            ))
+            .child(self.render_rail_theme_slot(is_dark, theme_label, p, cx))
             .child(rail_icon_slot(
                 "rail-nav-settings",
                 icon_settings(),
@@ -864,6 +856,136 @@ fn rail_icon_slot(
         .icon(icon.with_size(px(20.)))
         .when_some(tooltip, |b, tip| b.tooltip(tip))
         .on_click(on_click)
+}
+
+impl GitNestApp {
+    fn render_rail_theme_slot(
+        &self,
+        is_dark: bool,
+        theme_label: &'static str,
+        p: GitNestPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let ent = cx.entity().clone();
+        let cur_polarity = self.runtime_snap.settings.appearance.theme;
+        let cur_ui = self.runtime_snap.settings.appearance.ui_color.clone();
+        let cur_bg = self
+            .runtime_snap
+            .settings
+            .appearance
+            .background_color
+            .clone();
+        let tip = format!("{theme_label}（右键快速选择配色）");
+
+        div()
+            .id("rail-theme-ctx-wrap")
+            .child(rail_icon_slot(
+                "rail-toggle-theme",
+                if is_dark { icon_sun() } else { icon_moon() },
+                theme_label,
+                false,
+                false,
+                Some(tip.into()),
+                p,
+                cx,
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_theme_polarity(cx);
+                }),
+            ))
+            .context_menu(move |mut menu, _, _| {
+                let e_dark = ent.clone();
+                let e_light = ent.clone();
+                let e_sys = ent.clone();
+                menu = menu
+                    .label("外观极性")
+                    .item(
+                        GnMenuItem::new("深色模式")
+                            .icon(icon_moon())
+                            .checked(cur_polarity == ThemePolarity::Dark)
+                            .on_click(move |_, win, cx| {
+                                e_dark.update(cx, |a, cx| {
+                                    a.set_theme_polarity_mode(ThemePolarity::Dark, win, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        GnMenuItem::new("浅色模式")
+                            .icon(icon_sun())
+                            .checked(cur_polarity == ThemePolarity::Light)
+                            .on_click(move |_, win, cx| {
+                                e_light.update(cx, |a, cx| {
+                                    a.set_theme_polarity_mode(ThemePolarity::Light, win, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        GnMenuItem::new("跟随系统外观")
+                            .icon(icon_layers())
+                            .checked(cur_polarity == ThemePolarity::System)
+                            .on_click(move |_, win, cx| {
+                                e_sys.update(cx, |a, cx| {
+                                    a.set_theme_polarity_mode(ThemePolarity::System, win, cx);
+                                });
+                            }),
+                    )
+                    .separator()
+                    .label("热门配色");
+
+                for pr in THEME_PRESETS {
+                    let active = is_theme_preset_active(
+                        pr,
+                        cur_polarity,
+                        cur_ui.as_deref(),
+                        cur_bg.as_deref(),
+                    );
+                    let bg_rgb = parse_hex_rgb(pr.bg_hex).unwrap_or((0x11, 0x19, 0x24));
+                    let ac_rgb = parse_hex_rgb(pr.accent_hex).unwrap_or((0x2e, 0xc4, 0xb6));
+                    let bg_c = rgb_to_hsla(bg_rgb.0, bg_rgb.1, bg_rgb.2);
+                    let ac_c = rgb_to_hsla(ac_rgb.0, ac_rgb.1, ac_rgb.2);
+                    let pname = pr.name;
+                    let pmode = pr.mode;
+                    let pacc = pr.accent_hex;
+                    let pbg = pr.bg_hex;
+                    let e_pr = ent.clone();
+                    menu = menu.item(
+                        GnMenuItem::with_leading(
+                            move |_, _| {
+                                div()
+                                    .w(px(14.))
+                                    .h(px(14.))
+                                    .rounded(px(4.))
+                                    .bg(bg_c)
+                                    .border_1()
+                                    .border_color(gpui_kit::hsla(0.0, 0.0, 0.5, 0.35))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(div().w(px(6.)).h(px(6.)).rounded(px(99.)).bg(ac_c))
+                                    .into_any_element()
+                            },
+                            pname,
+                        )
+                        .checked(active)
+                        .on_click(move |_, win, cx| {
+                            e_pr.update(cx, |a, cx| {
+                                a.apply_theme_preset(pmode, pname, pacc, pbg, win, cx);
+                            });
+                        }),
+                    );
+                }
+
+                let e_open = ent.clone();
+                menu.separator().item(
+                    GnMenuItem::new("打开主题设置…")
+                        .icon(icon_sparkles())
+                        .on_click(move |_, _, cx| {
+                            e_open.update(cx, |a, cx| {
+                                a.navigate_to_settings_section(SettingsSection::Appearance, cx);
+                            });
+                        }),
+                )
+            })
+    }
 }
 
 #[cfg(test)]

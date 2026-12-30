@@ -1,5 +1,8 @@
 use crate::app::{CommitDraftState, GitNestApp, SelectedChangeEntry};
 use crate::app_icons::{OpenInEntry, build_open_in_entries};
+use crate::diff_blame::{
+    BlameLiveContext, blame_source_for_section, render_diff_with_inline_blame,
+};
 use crate::icons::{
     icon_check, icon_close, icon_copy, icon_file_code, icon_history, icon_layers, icon_merge,
     icon_minus, icon_more, icon_plus, icon_sparkles, icon_undo,
@@ -2162,7 +2165,7 @@ impl GitNestApp {
 
     fn render_inline_stash_detail_pane(
         &self,
-        _target: &RepositoryTarget,
+        target: &RepositoryTarget,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = GitNestPalette::from_cx(cx);
@@ -2415,16 +2418,37 @@ impl GitNestApp {
                             .into_any_element()
                     }),
             )
-            .child(
-                div().flex_1().size_full().overflow_hidden().child(
-                    Diff::new(&self.stash_diff_state)
-                        .size_full()
-                        .line_number(true)
-                        .syntax_highlight(true)
-                        .header_visible(true)
-                        .change_indicator(DiffChangeIndicator::Signs),
-                ),
-            )
+            .child({
+                let stash_ctx = BlameLiveContext {
+                    target: target.clone(),
+                    source: gitnest_core::DiffBlameSource::Revision {
+                        commit_oid: stash.hash.clone(),
+                    },
+                    explicit_file_path: None,
+                    original_path: None,
+                    has_staged_and_unstaged: false,
+                    scope_key: format!("stash:{}:{}", target.key(), stash.hash),
+                };
+                div()
+                    .flex_1()
+                    .size_full()
+                    .overflow_hidden()
+                    .child(render_diff_with_inline_blame(
+                        "changes-stash-diff-blame-wrap",
+                        Diff::new(&self.stash_diff_state)
+                            .size_full()
+                            .line_number(true)
+                            .syntax_highlight(true)
+                            .header_visible(true)
+                            .change_indicator(DiffChangeIndicator::Signs),
+                        &self.stash_diff_state,
+                        &self.diff_blame.stash,
+                        stash_ctx,
+                        None,
+                        false,
+                        cx,
+                    ))
+            })
             .into_any_element()
     }
 
@@ -3150,26 +3174,67 @@ impl GitNestApp {
                     )
                 })
                 .child(
-                    div().flex_1().size_full().overflow_hidden().child(
-                        Diff::new(&self.diff_state)
-                            .size_full()
-                            .line_number(true)
-                            .syntax_highlight(true)
-                            .header_visible(false)
-                            .soft_wrap(false)
-                            .change_indicator(DiffChangeIndicator::Signs),
-                    ),
+                    div().flex_1().size_full().overflow_hidden().child({
+                        let (orig_path, both_sides) = self
+                            .runtime_snap
+                            .snapshots
+                            .get(&target.key())
+                            .and_then(|s| s.changes.iter().find(|c| c.path == sel.path))
+                            .map(|c| (c.original_path.clone(), c.is_staged() && c.is_unstaged()))
+                            .unwrap_or((None, false));
+                        let main_ctx = BlameLiveContext {
+                            target: target.clone(),
+                            source: blame_source_for_section(sel.section),
+                            explicit_file_path: Some(sel.path.clone()),
+                            original_path: orig_path,
+                            has_staged_and_unstaged: both_sides,
+                            scope_key: format!("work:{}:{:?}:{}", target.key(), sel.section, sel.path),
+                        };
+                        let patch_opt = (!*is_conflict).then_some(raw.as_str());
+                        render_diff_with_inline_blame(
+                            "changes-main-diff-blame-wrap",
+                            Diff::new(&self.diff_state)
+                                .size_full()
+                                .line_number(true)
+                                .syntax_highlight(true)
+                                .header_visible(false)
+                                .soft_wrap(false)
+                                .change_indicator(DiffChangeIndicator::Signs),
+                            &self.diff_state,
+                            &self.diff_blame.main,
+                            main_ctx,
+                            patch_opt,
+                            false,
+                            cx,
+                        )
+                    }),
                 )
                 .into_any_element();
         }
-        Diff::new(&self.diff_state)
-            .size_full()
-            .line_number(true)
-            .syntax_highlight(true)
-            .header_visible(false)
-            .soft_wrap(false)
-            .change_indicator(DiffChangeIndicator::Signs)
-            .into_any_element()
+        let main_ctx = BlameLiveContext {
+            target: target.clone(),
+            source: blame_source_for_section(sel.section),
+            explicit_file_path: Some(sel.path.clone()),
+            original_path: None,
+            has_staged_and_unstaged: false,
+            scope_key: format!("work:{}:{:?}:{}", target.key(), sel.section, sel.path),
+        };
+        render_diff_with_inline_blame(
+            "changes-main-diff-blame-wrap",
+            Diff::new(&self.diff_state)
+                .size_full()
+                .line_number(true)
+                .syntax_highlight(true)
+                .header_visible(false)
+                .soft_wrap(false)
+                .change_indicator(DiffChangeIndicator::Signs),
+            &self.diff_state,
+            &self.diff_blame.main,
+            main_ctx,
+            None,
+            false,
+            cx,
+        )
     }
 
     fn render_media_preview_card(
@@ -3830,6 +3895,8 @@ impl GitNestApp {
         }
         let fh = self.changes_diff_filter_input.read(cx).focus_handle(cx);
         window.focus(&fh, cx);
+        self.changes_diff_filter_input
+            .update(cx, |s, cx| s.select_all(window, cx));
         self.recompute_diff_search_hits(cx);
         cx.notify();
     }

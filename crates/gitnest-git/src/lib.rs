@@ -1,3 +1,4 @@
+pub mod blame;
 pub mod client;
 mod client_branches;
 mod client_changes;
