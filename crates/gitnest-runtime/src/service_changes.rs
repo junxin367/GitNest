@@ -1,8 +1,8 @@
 use crate::service::WorkspaceRuntime;
 use gitnest_core::{
-    CommitFileStat, DiffBlameSource, DiffBlameTargetSide, DiffMediaPreview, FileDiffBlameMap,
-    FileDiffBlamePreloadRequest, FileHistoryEntry, GitIgnoreScope, IgnoreTargetFile, LineBlameInfo,
-    LineBlameRequest, RepositoryTarget, Result, StashAction,
+    CommitFileStat, ConflictDiffPreview, DiffBlameSource, DiffBlameTargetSide, DiffMediaPreview,
+    FileDiffBlameMap, FileDiffBlamePreloadRequest, FileHistoryEntry, GitIgnoreScope,
+    IgnoreTargetFile, LineBlameInfo, LineBlameRequest, RepositoryTarget, Result, StashAction,
 };
 use gitnest_git::{ConflictWholeFileSide, IgnorePreflightPreview};
 
@@ -223,9 +223,78 @@ impl WorkspaceRuntime {
         context_lines: usize,
     ) -> Result<String> {
         let path = self.require_worktree_path(&target.worktree_id)?;
-        self.git
+        let patch = self
+            .git
             .read_working_diff_patch(&path, relative_path, staged, untracked, context_lines)
-            .await
+            .await?;
+        if let Some(rel) = relative_path {
+            let source = if untracked {
+                DiffBlameSource::WorkingUntracked
+            } else if staged {
+                DiffBlameSource::WorkingStaged
+            } else {
+                DiffBlameSource::WorkingUnstaged
+            };
+            let (orig, both) = self
+                .read_state()
+                .snapshots
+                .get(&target.key())
+                .and_then(|s| s.changes.iter().find(|c| c.path == rel))
+                .map(|c| (c.original_path.clone(), c.is_staged() && c.is_unstaged()))
+                .unwrap_or((None, false));
+            self.warm_patch_blame_streaming(target, source, rel, orig, both, &patch);
+        }
+        Ok(patch)
+    }
+
+    pub(crate) fn current_head_oid(&self, target: &RepositoryTarget) -> String {
+        self.read_state()
+            .snapshots
+            .get(&target.key())
+            .map(|s| s.head.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn make_blame_line_key(
+        target: &RepositoryTarget,
+        head_oid: &str,
+        source: &DiffBlameSource,
+        side: DiffBlameTargetSide,
+        file_path: &str,
+        line_number: u32,
+    ) -> String {
+        let norm = file_path.replace('\\', "/");
+        match source {
+            DiffBlameSource::Revision { commit_oid } => format!(
+                "rev:{}:{commit_oid}:{side:?}:{norm}:{line_number}",
+                target.repository_id
+            ),
+            _ => format!(
+                "wt:{}:{head_oid}:{source:?}:{side:?}:{norm}:{line_number}",
+                target.key()
+            ),
+        }
+    }
+
+    pub fn peek_diff_line_blame(
+        &self,
+        target: &RepositoryTarget,
+        request: &LineBlameRequest,
+    ) -> Option<LineBlameInfo> {
+        let head = self.current_head_oid(target);
+        let key = Self::make_blame_line_key(
+            target,
+            &head,
+            &request.source,
+            request.side,
+            &request.file_path,
+            request.line_number,
+        );
+        self.blame_cache.lock().ok()?.get(&key).cloned()
+    }
+
+    pub fn subscribe_blame_updates(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.blame_tx.subscribe()
     }
 
     pub async fn load_diff_line_blame(
@@ -233,53 +302,27 @@ impl WorkspaceRuntime {
         target: &RepositoryTarget,
         request: &LineBlameRequest,
     ) -> Result<LineBlameInfo> {
-        let path = self.require_worktree_path(&target.worktree_id)?;
-        let cache_key = match &request.source {
-            DiffBlameSource::Revision { commit_oid } => format!(
-                "rev:{}:{}:{:?}:{}:{}",
-                target.repository_id,
-                commit_oid,
-                request.side,
-                request.file_path,
-                request.line_number
-            ),
-            _ => {
-                let rev_stamp = self
-                    .read_state()
-                    .snapshots
-                    .get(&target.key())
-                    .map(|s| {
-                        format!(
-                            "{}:{}:{}",
-                            s.head,
-                            s.changes_revision.as_deref().unwrap_or(""),
-                            s.content_version
-                        )
-                    })
-                    .unwrap_or_default();
-                format!(
-                    "wt:{}:{}:{:?}:{:?}:{}:{}",
-                    target.key(),
-                    rev_stamp,
-                    request.source,
-                    request.side,
-                    request.file_path,
-                    request.line_number
-                )
-            }
-        };
-        if let Ok(guard) = self.blame_cache.lock()
-            && let Some(hit) = guard.get(&cache_key)
-        {
-            return Ok(hit.clone());
+        if let Some(hit) = self.peek_diff_line_blame(target, request) {
+            return Ok(hit);
         }
+        let path = self.require_worktree_path(&target.worktree_id)?;
+        let head = self.current_head_oid(target);
+        let key = Self::make_blame_line_key(
+            target,
+            &head,
+            &request.source,
+            request.side,
+            &request.file_path,
+            request.line_number,
+        );
         let info = self.git.read_line_blame(&path, request, None).await?;
         if let Ok(mut guard) = self.blame_cache.lock() {
-            if guard.len() >= 2048 {
+            if guard.len() >= 16_384 {
                 guard.clear();
             }
-            guard.insert(cache_key, info.clone());
+            guard.insert(key, info.clone());
         }
+        let _ = self.blame_tx.send_modify(|v| *v = v.wrapping_add(1));
         Ok(info)
     }
 
@@ -290,49 +333,35 @@ impl WorkspaceRuntime {
     ) -> Result<FileDiffBlameMap> {
         let path = self.require_worktree_path(&target.worktree_id)?;
         let map = self.git.preload_file_diff_blame(&path, req, None).await?;
-        let rev_stamp = self
-            .read_state()
-            .snapshots
-            .get(&target.key())
-            .map(|s| {
-                format!(
-                    "{}:{}:{}",
-                    s.head,
-                    s.changes_revision.as_deref().unwrap_or(""),
-                    s.content_version
-                )
-            })
-            .unwrap_or_default();
+        let head = self.current_head_oid(target);
         if let Ok(mut guard) = self.blame_cache.lock() {
-            if guard.len() + map.original_lines.len() + map.modified_lines.len() >= 4096 {
+            if guard.len() + map.original_lines.len() + map.modified_lines.len() >= 16_384 {
                 guard.clear();
             }
-            let store = |g: &mut std::collections::HashMap<String, LineBlameInfo>,
-                         side: DiffBlameTargetSide,
-                         ln: u32,
-                         info: &LineBlameInfo| {
-                let key = match &req.source {
-                    DiffBlameSource::Revision { commit_oid } => format!(
-                        "rev:{}:{}:{side:?}:{}:{ln}",
-                        target.repository_id, commit_oid, req.file_path
-                    ),
-                    _ => format!(
-                        "wt:{}:{}:{:?}:{side:?}:{}:{ln}",
-                        target.key(),
-                        rev_stamp,
-                        req.source,
-                        req.file_path
-                    ),
-                };
-                g.insert(key, info.clone());
-            };
             for (&ln, info) in &map.original_lines {
-                store(&mut guard, DiffBlameTargetSide::Original, ln, info);
+                let k = Self::make_blame_line_key(
+                    target,
+                    &head,
+                    &req.source,
+                    DiffBlameTargetSide::Original,
+                    &req.file_path,
+                    ln,
+                );
+                guard.insert(k, info.clone());
             }
             for (&ln, info) in &map.modified_lines {
-                store(&mut guard, DiffBlameTargetSide::Modified, ln, info);
+                let k = Self::make_blame_line_key(
+                    target,
+                    &head,
+                    &req.source,
+                    DiffBlameTargetSide::Modified,
+                    &req.file_path,
+                    ln,
+                );
+                guard.insert(k, info.clone());
             }
         }
+        let _ = self.blame_tx.send_modify(|v| *v = v.wrapping_add(1));
         Ok(map)
     }
 
@@ -341,19 +370,141 @@ impl WorkspaceRuntime {
         self.git.peek_cached_user_name(&path)
     }
 
-    pub fn spawn_preload_diff_file_blame(
-        self: &Arc<Self>,
-        target: RepositoryTarget,
-        req: FileDiffBlamePreloadRequest,
-        scope_key: String,
-        sink: Arc<std::sync::Mutex<Option<(String, FileDiffBlameMap)>>>,
+    pub fn warm_patch_blame_streaming(
+        &self,
+        target: &RepositoryTarget,
+        source: DiffBlameSource,
+        file_path: &str,
+        original_path: Option<String>,
+        has_staged_and_unstaged: bool,
+        raw_patch: &str,
     ) {
-        let rt = Arc::clone(self);
+        let Ok(wt_path) = self.require_worktree_path(&target.worktree_id) else {
+            return;
+        };
+        let plan = gitnest_core::extract_patch_blame_plan(raw_patch);
+        let head = self.current_head_oid(target);
+        if matches!(
+            source,
+            DiffBlameSource::WorkingUnstaged
+                | DiffBlameSource::WorkingStaged
+                | DiffBlameSource::WorkingUntracked
+        ) {
+            let user = self
+                .git
+                .peek_cached_user_name(&wt_path)
+                .unwrap_or_else(|| "你".to_string());
+            let hint = match source {
+                DiffBlameSource::WorkingStaged => "已暂存待提交的修改",
+                DiffBlameSource::WorkingUntracked => "未跟踪的新文件",
+                _ => "未提交的本地修改",
+            };
+            let added = gitnest_git::blame::build_uncommitted_blame(&user, hint);
+            if let Ok(mut g) = self.blame_cache.lock() {
+                for &ln in &plan.added_mod_lines {
+                    let k = Self::make_blame_line_key(
+                        target,
+                        &head,
+                        &source,
+                        DiffBlameTargetSide::Modified,
+                        file_path,
+                        ln,
+                    );
+                    g.insert(k, added.clone());
+                }
+            }
+        }
+        let req = FileDiffBlamePreloadRequest {
+            source,
+            file_path: file_path.to_string(),
+            original_path,
+            has_staged_and_unstaged,
+            plan,
+        };
+        let git = self.git.clone();
+        let cache = Arc::clone(&self.blame_cache);
+        let tx = self.blame_tx.clone();
+        let tgt = target.clone();
         self.tokio_rt.spawn(async move {
-            if let Ok(map) = rt.preload_diff_file_blame(&target, &req).await
-                && let Ok(mut guard) = sink.lock()
-            {
-                *guard = Some((scope_key, map));
+            let _ = git
+                .stream_file_diff_blame(&wt_path, &req, |side, ln, info| {
+                    if let Ok(mut g) = cache.lock() {
+                        if g.len() >= 16_384 {
+                            g.clear();
+                        }
+                        let k = Self::make_blame_line_key(
+                            &tgt,
+                            &head,
+                            &req.source,
+                            side,
+                            &req.file_path,
+                            ln,
+                        );
+                        g.insert(k, info.clone());
+                    }
+                    let _ = tx.send_modify(|v| *v = v.wrapping_add(1));
+                })
+                .await;
+        });
+    }
+
+    pub fn warm_default_target_blame_bg(self: &Arc<Self>) {
+        let tgt_opt = self.read_state().workspace.default_target();
+        if let Some(t) = tgt_opt {
+            self.warm_target_changes_blame_bg(&t);
+        }
+    }
+
+    /// 后台预热当前 Worktree 前 12 个变更文件的行级修改人缓存，使用户进入「变更」或点击任意文件前即已全部就绪
+    pub fn warm_target_changes_blame_bg(self: &Arc<Self>, target: &RepositoryTarget) {
+        let Ok(wt_path) = self.require_worktree_path(&target.worktree_id) else {
+            return;
+        };
+        let (head, changes, ctx_lines) = {
+            let guard = self.read_state();
+            let ctx = guard.settings.diff.context_lines;
+            match guard.snapshots.get(&target.key()) {
+                Some(s) => (s.head.clone(), s.changes.clone(), ctx),
+                None => return,
+            }
+        };
+        let rt = Arc::clone(self);
+        let tgt = target.clone();
+        self.tokio_rt.spawn(async move {
+            let _ = rt.git.read_local_git_user_name(&wt_path, None).await;
+            for c in changes.into_iter().take(12) {
+                let stamp = format!(
+                    "{}:{head}:{}:{}:{}",
+                    tgt.key(),
+                    c.path,
+                    c.index_status,
+                    c.worktree_status
+                );
+                let should_run = rt.warmed_blame_files.lock().ok().is_some_and(|mut set| {
+                    if set.len() >= 1024 {
+                        set.clear();
+                    }
+                    set.insert(stamp)
+                });
+                if !should_run {
+                    continue;
+                }
+                if c.is_conflicted() {
+                    let _ = rt
+                        .load_conflict_diff_preview(&tgt, &c.path, ctx_lines)
+                        .await;
+                    continue;
+                }
+                if c.is_staged() {
+                    let _ = rt
+                        .load_diff_patch(&tgt, Some(&c.path), true, false, ctx_lines)
+                        .await;
+                }
+                if c.is_unstaged() || c.is_untracked() {
+                    let _ = rt
+                        .load_diff_patch(&tgt, Some(&c.path), false, c.is_untracked(), ctx_lines)
+                        .await;
+                }
             }
         });
     }
@@ -391,6 +542,30 @@ impl WorkspaceRuntime {
     ) -> Result<String> {
         let path = self.require_worktree_path(&target.worktree_id)?;
         self.git.read_conflicted_file(&path, relative_path).await
+    }
+
+    pub async fn load_conflict_diff_preview(
+        self: &Arc<Self>,
+        target: &RepositoryTarget,
+        relative_path: &str,
+        context_lines: usize,
+    ) -> Result<ConflictDiffPreview> {
+        let path = self.require_worktree_path(&target.worktree_id)?;
+        let preview = self
+            .git
+            .read_conflict_diff_preview(&path, relative_path, context_lines)
+            .await?;
+        if !preview.patch.is_empty() {
+            self.warm_patch_blame_streaming(
+                target,
+                DiffBlameSource::WorkingConflicted,
+                relative_path,
+                None,
+                false,
+                &preview.patch,
+            );
+        }
+        Ok(preview)
     }
 
     pub async fn load_stash_files(
@@ -441,9 +616,21 @@ impl WorkspaceRuntime {
         previous_path: Option<&str>,
     ) -> Result<String> {
         let path = self.require_worktree_path(&target.worktree_id)?;
-        self.git
+        let patch = self
+            .git
             .read_file_commit_diff(&path, commit_hash, file_path, previous_path)
-            .await
+            .await?;
+        self.warm_patch_blame_streaming(
+            target,
+            DiffBlameSource::Revision {
+                commit_oid: commit_hash.to_string(),
+            },
+            file_path,
+            previous_path.map(str::to_string),
+            false,
+            &patch,
+        );
+        Ok(patch)
     }
 
     pub async fn preflight_ignore_rule(

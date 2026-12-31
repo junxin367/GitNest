@@ -69,7 +69,9 @@ pub struct WorkspaceRuntime {
     pub(crate) bg_fetch_cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub(crate) auto_fetch: AutoFetchCoordinator,
     pub(crate) watcher_queue: Mutex<crate::service_refresh::WatcherRefreshQueue>,
-    pub(crate) blame_cache: Mutex<HashMap<String, gitnest_core::LineBlameInfo>>,
+    pub(crate) blame_cache: Arc<Mutex<HashMap<String, gitnest_core::LineBlameInfo>>>,
+    pub(crate) warmed_blame_files: Arc<Mutex<std::collections::HashSet<String>>>,
+    pub(crate) blame_tx: watch::Sender<u64>,
     pub(crate) revision: AtomicU64,
     pub(crate) change_tx: watch::Sender<u64>,
 }
@@ -167,12 +169,15 @@ impl WorkspaceRuntime {
             bg_fetch_cancellations: Mutex::new(HashMap::new()),
             auto_fetch: AutoFetchCoordinator::new(),
             watcher_queue: Mutex::new(crate::service_refresh::WatcherRefreshQueue::default()),
-            blame_cache: Mutex::new(HashMap::new()),
+            blame_cache: Arc::new(Mutex::new(HashMap::new())),
+            warmed_blame_files: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            blame_tx: watch::channel(0).0,
             revision: AtomicU64::new(1),
             change_tx,
         });
 
         runtime.rebind_watchers();
+        runtime.warm_default_target_blame_bg();
         runtime.start_polling_fallback_loop();
         runtime.start_auto_fetch_loop();
         runtime.trigger_background_fetch_if_startup();

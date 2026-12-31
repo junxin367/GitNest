@@ -428,8 +428,10 @@ impl StandaloneDiffWindow {
                             return Ok((Some(m), String::new(), false));
                         }
                         if section == StagingSection::Conflicted {
-                            let raw = rt.load_conflict_source(&target, &path).await?;
-                            Ok::<_, gitnest_core::GitNestError>((None, raw, true))
+                            let prev = rt
+                                .load_conflict_diff_preview(&target, &path, ctx_lines)
+                                .await?;
+                            Ok::<_, gitnest_core::GitNestError>((None, prev.patch, false))
                         } else {
                             let staged = section == StagingSection::Staged;
                             let untracked = section == StagingSection::Untracked;
@@ -528,8 +530,10 @@ impl StandaloneDiffWindow {
                             return Ok((Some(m), String::new(), false));
                         }
                         if section == StagingSection::Conflicted {
-                            let raw = rt.load_conflict_source(&target, &path).await?;
-                            Ok::<_, gitnest_core::GitNestError>((None, raw, true))
+                            let prev = rt
+                                .load_conflict_diff_preview(&target, &path, ctx_lines)
+                                .await?;
+                            Ok::<_, gitnest_core::GitNestError>((None, prev.patch, false))
                         } else {
                             let staged = section == StagingSection::Staged;
                             let untracked = section == StagingSection::Untracked;

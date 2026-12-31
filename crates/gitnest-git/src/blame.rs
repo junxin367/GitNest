@@ -232,6 +232,115 @@ pub fn parse_porcelain_multi_line_blame(
     result
 }
 
+pub struct IncrementalBlameParser {
+    fallback_author: String,
+    uncommitted_summary: String,
+    seen_commits: HashMap<String, LineBlameInfo>,
+    cur_oid: Option<(String, u32, u32)>,
+    author: String,
+    author_email: Option<String>,
+    author_time: Option<i64>,
+    author_tz: Option<String>,
+    summary: String,
+    has_meta: bool,
+}
+
+impl IncrementalBlameParser {
+    pub fn new(fallback_author: &str, uncommitted_summary: &str) -> Self {
+        Self {
+            fallback_author: fallback_author.to_string(),
+            uncommitted_summary: uncommitted_summary.to_string(),
+            seen_commits: HashMap::new(),
+            cur_oid: None,
+            author: String::new(),
+            author_email: None,
+            author_time: None,
+            author_tz: None,
+            summary: String::new(),
+            has_meta: false,
+        }
+    }
+
+    pub fn feed_line(
+        &mut self,
+        raw_line: &[u8],
+        mut on_chunk: impl FnMut(u32, u32, &LineBlameInfo),
+    ) {
+        let line = decode_git_slice_lossless(raw_line);
+        let line = line.trim_end_matches(['\r', '\n']);
+        if self.cur_oid.is_none() {
+            let mut p = line.split_whitespace();
+            if let (Some(oid), Some(_), Some(fl), Some(cnt)) = (
+                p.next(),
+                p.next().and_then(|s| s.parse::<u32>().ok()),
+                p.next().and_then(|s| s.parse::<u32>().ok()),
+                p.next().and_then(|s| s.parse::<u32>().ok()),
+            ) && oid.len() >= 7
+                && oid.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                self.cur_oid = Some((oid.to_string(), fl, cnt.max(1)));
+                self.author.clear();
+                self.author_email = None;
+                self.author_time = None;
+                self.author_tz = None;
+                self.summary.clear();
+                self.has_meta = false;
+            }
+            return;
+        }
+        if let Some(v) = line.strip_prefix("author ") {
+            self.author = v.trim().to_string();
+            self.has_meta = true;
+        } else if let Some(v) = line.strip_prefix("author-mail ") {
+            let m = v.trim().trim_start_matches('<').trim_end_matches('>');
+            if !m.is_empty() {
+                self.author_email = Some(m.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("author-time ") {
+            self.author_time = v.trim().parse::<i64>().ok();
+        } else if let Some(v) = line.strip_prefix("author-tz ") {
+            self.author_tz = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("summary ") {
+            self.summary = v.trim().to_string();
+        } else if line.starts_with("filename ")
+            && let Some((oid, fl, cnt)) = self.cur_oid.take()
+        {
+            let info = if oid.chars().all(|c| c == '0') {
+                build_uncommitted_blame(&self.fallback_author, &self.uncommitted_summary)
+            } else if !self.has_meta
+                && let Some(c) = self.seen_commits.get(&oid)
+            {
+                c.clone()
+            } else {
+                let (d, f) = match self.author_time {
+                    Some(s) => {
+                        let (d, f) = format_blame_timestamp(s, self.author_tz.as_deref());
+                        (d, Some(f))
+                    }
+                    None => ("未知日期".to_string(), None),
+                };
+                let built = LineBlameInfo {
+                    short_oid: oid[..oid.len().min(8)].to_string(),
+                    commit_oid: oid.clone(),
+                    author: if self.author.is_empty() {
+                        "未知作者".into()
+                    } else {
+                        self.author.clone()
+                    },
+                    author_email: self.author_email.clone(),
+                    date_text: d,
+                    full_datetime_text: f,
+                    summary: self.summary.clone(),
+                    is_uncommitted: false,
+                };
+                self.seen_commits.insert(oid, built.clone());
+                built
+            };
+            on_chunk(fl, cnt, &info);
+        }
+    }
+}
+
 impl GitCliAdapter {
     pub fn peek_cached_user_name(&self, worktree_path: &Path) -> Option<String> {
         self.user_name_cache
@@ -747,6 +856,141 @@ impl GitCliAdapter {
         }
         Ok(map)
     }
+
+    /// 基于 `git blame --incremental` 的实时流式预热：每命中一个提交块即刻回调写入缓存，最新修改行 10~30ms 内直达内存
+    pub async fn stream_file_diff_blame<F>(
+        &self,
+        worktree_path: &Path,
+        req: &FileDiffBlamePreloadRequest,
+        mut on_entry: F,
+    ) -> Result<()>
+    where
+        F: FnMut(DiffBlameTargetSide, u32, &LineBlameInfo) + Send,
+    {
+        let fp = normalize_repo_rel_path(&req.file_path);
+        let op = req
+            .original_path
+            .as_deref()
+            .map(normalize_repo_rel_path)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fp.clone());
+        let orig_to_mod: HashMap<u32, u32> =
+            req.plan.unchanged_orig_to_mod.iter().copied().collect();
+
+        match &req.source {
+            DiffBlameSource::WorkingUntracked => {
+                let user = self.read_local_git_user_name(worktree_path, None).await;
+                let info = build_uncommitted_blame(&user, "未跟踪的新文件");
+                for &(s, e) in &req.plan.mod_ranges {
+                    for ln in s..=e {
+                        on_entry(DiffBlameTargetSide::Modified, ln, &info);
+                    }
+                }
+                for &ln in &req.plan.added_mod_lines {
+                    on_entry(DiffBlameTargetSide::Modified, ln, &info);
+                }
+            }
+            DiffBlameSource::WorkingStaged
+            | DiffBlameSource::WorkingUnstaged
+            | DiffBlameSource::WorkingConflicted => {
+                let is_staged = matches!(req.source, DiffBlameSource::WorkingStaged);
+                let hint = match req.source {
+                    DiffBlameSource::WorkingStaged => "已暂存待提交的修改",
+                    DiffBlameSource::WorkingConflicted => "合并冲突待解决",
+                    _ => "未提交的本地修改",
+                };
+                let user = self.read_local_git_user_name(worktree_path, None).await;
+                let added_info = build_uncommitted_blame(&user, hint);
+                for &ln in &req.plan.added_mod_lines {
+                    on_entry(DiffBlameTargetSide::Modified, ln, &added_info);
+                }
+                if req.plan.orig_ranges.is_empty() {
+                    return Ok(());
+                }
+                let mut parser = IncrementalBlameParser::new(&user, hint);
+                if !is_staged && req.has_staged_and_unstaged {
+                    let spec = format!(":0:{fp}");
+                    if let Ok(blob) = self
+                        .runner
+                        .run_readonly(worktree_path, &["cat-file", "blob", &spec], None)
+                        .await
+                        && self
+                            .path_exists_in_rev(worktree_path, "HEAD", &op, None)
+                            .await
+                    {
+                        let mut args = vec!["blame".to_string(), "--incremental".to_string()];
+                        for (s, e) in &req.plan.orig_ranges {
+                            args.push("-L".into());
+                            args.push(format!("{s},{e}"));
+                        }
+                        args.extend(["--contents".into(), "-".into(), "--".into(), op]);
+                        let _ = self
+                            .runner
+                            .run_readonly_streaming_lines(
+                                worktree_path,
+                                &args,
+                                Some(&blob.stdout),
+                                |raw| {
+                                    parser.feed_line(raw, |fl, cnt, info| {
+                                        for ln in fl..fl.saturating_add(cnt) {
+                                            on_entry(DiffBlameTargetSide::Original, ln, info);
+                                            if let Some(&m_ln) = orig_to_mod.get(&ln) {
+                                                on_entry(DiffBlameTargetSide::Modified, m_ln, info);
+                                            }
+                                        }
+                                    });
+                                },
+                            )
+                            .await;
+                        return Ok(());
+                    }
+                }
+                let mut args = vec!["blame".to_string(), "--incremental".to_string()];
+                for (s, e) in &req.plan.orig_ranges {
+                    args.push("-L".into());
+                    args.push(format!("{s},{e}"));
+                }
+                args.extend(["HEAD".into(), "--".into(), op]);
+                let mut emitted_any = false;
+                let res = self
+                    .runner
+                    .run_readonly_streaming_lines(worktree_path, &args, None, |raw| {
+                        parser.feed_line(raw, |fl, cnt, info| {
+                            emitted_any = true;
+                            for ln in fl..fl.saturating_add(cnt) {
+                                on_entry(DiffBlameTargetSide::Original, ln, info);
+                                if let Some(&m_ln) = orig_to_mod.get(&ln) {
+                                    on_entry(DiffBlameTargetSide::Modified, m_ln, info);
+                                }
+                            }
+                        });
+                    })
+                    .await;
+                if res.is_err() || !emitted_any {
+                    let fallback = build_uncommitted_blame(&user, hint);
+                    for &(s, e) in &req.plan.orig_ranges {
+                        for ln in s..=e {
+                            on_entry(DiffBlameTargetSide::Original, ln, &fallback);
+                            if let Some(&m_ln) = orig_to_mod.get(&ln) {
+                                on_entry(DiffBlameTargetSide::Modified, m_ln, &fallback);
+                            }
+                        }
+                    }
+                }
+            }
+            DiffBlameSource::Revision { .. } => {
+                if let Ok(map) = self.preload_file_diff_blame(worktree_path, req, None).await {
+                    for (ln, info) in &map.original_lines {
+                        on_entry(DiffBlameTargetSide::Original, *ln, info);
+                    }
+                    for (ln, info) in &map.modified_lines {
+                        on_entry(DiffBlameTargetSide::Modified, *ln, info);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -905,11 +1149,49 @@ mod tests {
             .unwrap();
         assert_eq!(u_mod.inline_label(), "俊鑫, 尚未提交 · 未提交的本地修改");
 
-        let patch = "@@ -1,3 +1,3 @@\n line1_base\n-line2_old\n+line2_new\n line3_keep\n";
+        let patch = "@@ -1,3 +1,3 @@\n line1_base\n-line2_staged\n+line2_worktree\n line3_dirty\n";
         let plan = gitnest_core::extract_patch_blame_plan(patch);
         assert_eq!(plan.orig_ranges, vec![(1, 3)]);
         assert_eq!(plan.unchanged_orig_to_mod, vec![(1, 1), (3, 3)]);
         assert_eq!(plan.added_mod_lines, vec![2]);
+
+        let mut streamed = HashMap::new();
+        adapter
+            .stream_file_diff_blame(
+                &dir,
+                &FileDiffBlamePreloadRequest {
+                    source: DiffBlameSource::WorkingUnstaged,
+                    file_path: "Demo.java".to_string(),
+                    original_path: None,
+                    has_staged_and_unstaged: false,
+                    plan,
+                },
+                |side, ln, info| {
+                    streamed.insert((side, ln), info.clone());
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            streamed
+                .get(&(DiffBlameTargetSide::Modified, 1))
+                .unwrap()
+                .author,
+            "wuyanting"
+        );
+        assert!(
+            streamed
+                .get(&(DiffBlameTargetSide::Modified, 2))
+                .unwrap()
+                .is_uncommitted
+        );
+        assert_eq!(
+            streamed
+                .get(&(DiffBlameTargetSide::Original, 3))
+                .unwrap()
+                .author,
+            "wuyanting"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

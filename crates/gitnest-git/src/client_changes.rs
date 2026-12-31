@@ -6,8 +6,9 @@ use crate::encoding::{
 };
 use crate::parsers::{parse_commit_log_z, parse_stash_list_z, resolve_git_dir};
 use gitnest_core::{
-    CommitFileStat, CommitSummary, DiffMediaPreview, FileHistoryEntry, GitIgnoreScope,
-    GitNestError, MediaPreviewKind, Result, StashAction, StashEntry,
+    CommitFileStat, CommitSummary, ConflictDiffBasis, ConflictDiffPreview, DiffMediaPreview,
+    FileHistoryEntry, GitIgnoreScope, GitNestError, MediaPreviewKind, Result, StashAction,
+    StashEntry, count_conflict_markers,
 };
 use std::path::Path;
 
@@ -328,6 +329,146 @@ impl GitCliAdapter {
         let verbatim = to_verbatim_disk_path(&full);
         let bytes = tokio::fs::read(&verbatim).await?;
         Ok(decode_raw_file_bytes_lossless(&bytes))
+    }
+
+    fn synthesize_deleted_blob_patch(rel: &str, bytes: &[u8]) -> String {
+        if is_probably_binary_bytes(bytes) {
+            return format!(
+                "diff --git a/{rel} b/{rel}\ndeleted file mode 100644\nBinary files a/{rel} and /dev/null differ\n"
+            );
+        }
+        let text = decode_raw_file_bytes_lossless(bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        let count = lines.len();
+        if count == 0 {
+            return format!(
+                "diff --git a/{rel} b/{rel}\ndeleted file mode 100644\n--- a/{rel}\n+++ /dev/null\n"
+            );
+        }
+        let mut patch = format!(
+            "diff --git a/{rel} b/{rel}\ndeleted file mode 100644\n--- a/{rel}\n+++ /dev/null\n@@ -1,{count} +0,0 @@\n"
+        );
+        for line in lines {
+            patch.push('-');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+        patch
+    }
+
+    /// 构建冲突文件标准 Unified Diff 预览（兼容含冲突标记、外部编辑器已保存待标记解决、双侧新增及删除/修改冲突）
+    pub async fn read_conflict_diff_preview(
+        &self,
+        worktree_path: &Path,
+        relative_path: &str,
+        context_lines: usize,
+    ) -> Result<ConflictDiffPreview> {
+        let full = resolve_contained_path(worktree_path, relative_path)?;
+        let verbatim = to_verbatim_disk_path(&full);
+        let rel = relative_path.replace('\\', "/");
+        let ctx_arg = format!("--unified={context_lines}");
+
+        let (exists_on_disk, marker_count) = match tokio::fs::read(&verbatim).await {
+            Ok(bytes) => {
+                let cnt = if is_probably_binary_bytes(&bytes) {
+                    0
+                } else {
+                    count_conflict_markers(&decode_raw_file_bytes_lossless(&bytes))
+                };
+                (true, cnt)
+            }
+            Err(_) => (false, 0),
+        };
+
+        if exists_on_disk
+            && let Ok(out) = self
+                .runner
+                .run_readonly(
+                    worktree_path,
+                    &[
+                        "diff",
+                        "--no-color",
+                        "--no-ext-diff",
+                        "--src-prefix=a/",
+                        "--dst-prefix=b/",
+                        &ctx_arg,
+                        "HEAD",
+                        "--",
+                        &rel,
+                    ],
+                    None,
+                )
+                .await
+        {
+            let patch = decode_git_stream_lossless(out.stdout);
+            if !patch.trim().is_empty() {
+                return Ok(ConflictDiffPreview {
+                    patch,
+                    marker_count,
+                    basis: ConflictDiffBasis::WorkingVsOurs,
+                });
+            }
+        }
+
+        let s2 = format!(":2:{rel}");
+        let s3 = format!(":3:{rel}");
+        if let Ok(out) = self
+            .runner
+            .run_readonly(
+                worktree_path,
+                &[
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    &ctx_arg,
+                    &s2,
+                    &s3,
+                ],
+                None,
+            )
+            .await
+        {
+            let patch = decode_git_stream_lossless(out.stdout);
+            if !patch.trim().is_empty() {
+                return Ok(ConflictDiffPreview {
+                    patch,
+                    marker_count,
+                    basis: ConflictDiffBasis::OursVsTheirs,
+                });
+            }
+        }
+
+        if exists_on_disk {
+            let patch = self.synthesize_untracked_patch(worktree_path, &rel).await?;
+            return Ok(ConflictDiffPreview {
+                patch,
+                marker_count,
+                basis: ConflictDiffBasis::WholeFileSnapshot,
+            });
+        }
+
+        for stage in [2u8, 3, 1] {
+            let spec = format!(":{stage}:{rel}");
+            if let Ok(out) = self
+                .runner
+                .run_readonly(worktree_path, &["cat-file", "blob", &spec], None)
+                .await
+            {
+                return Ok(ConflictDiffPreview {
+                    patch: Self::synthesize_deleted_blob_patch(&rel, &out.stdout),
+                    marker_count: 0,
+                    basis: ConflictDiffBasis::WholeFileSnapshot,
+                });
+            }
+        }
+
+        Ok(ConflictDiffPreview {
+            patch: String::new(),
+            marker_count: 0,
+            basis: ConflictDiffBasis::WholeFileSnapshot,
+        })
     }
 
     /// 将冲突解决结果写回磁盘并自动 `git add` 标记已解决
@@ -1197,6 +1338,90 @@ mod tests {
             map.get("Unstaged:docs/旧说明.md").map(String::as_str),
             Some("legacy TOKEN_SECRET migration note")
         );
+    }
+
+    #[tokio::test]
+    async fn read_conflict_diff_preview_renders_markers_and_editor_saved_conflicts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "gitnest_conflict_preview_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&to_verbatim_disk_path(&tmp));
+        std::fs::create_dir_all(&tmp).expect("create temp repo");
+        let g = GitCliAdapter::default();
+        g.runner
+            .run_writable(&tmp, &["init"], None, None)
+            .await
+            .unwrap();
+        g.runner
+            .run_writable(&tmp, &["config", "user.name", "T"], None, None)
+            .await
+            .unwrap();
+        g.runner
+            .run_writable(&tmp, &["config", "user.email", "t@t"], None, None)
+            .await
+            .unwrap();
+
+        let f = tmp.join("GraySchemeEnum.java");
+        std::fs::write(&f, "enum E {\n    BASE,\n}\n").unwrap();
+        g.runner
+            .run_writable(&tmp, &["add", "."], None, None)
+            .await
+            .unwrap();
+        g.runner
+            .run_writable(&tmp, &["commit", "-m", "base"], None, None)
+            .await
+            .unwrap();
+        g.runner
+            .run_writable(&tmp, &["checkout", "-b", "incoming"], None, None)
+            .await
+            .unwrap();
+        std::fs::write(&f, "enum E {\n    INCOMING_VAL,\n}\n").unwrap();
+        g.runner
+            .run_writable(&tmp, &["commit", "-am", "theirs"], None, None)
+            .await
+            .unwrap();
+        if g.runner
+            .run_writable(&tmp, &["checkout", "master"], None, None)
+            .await
+            .is_err()
+        {
+            g.runner
+                .run_writable(&tmp, &["checkout", "main"], None, None)
+                .await
+                .unwrap();
+        }
+        std::fs::write(&f, "enum E {\n    CURRENT_VAL,\n}\n").unwrap();
+        g.runner
+            .run_writable(&tmp, &["commit", "-am", "ours"], None, None)
+            .await
+            .unwrap();
+        let _ = g
+            .runner
+            .run_writable(&tmp, &["merge", "incoming"], None, None)
+            .await;
+
+        let p1 = g
+            .read_conflict_diff_preview(&tmp, "GraySchemeEnum.java", 3)
+            .await
+            .unwrap();
+        assert_eq!(p1.marker_count, 1);
+        assert_eq!(p1.basis, ConflictDiffBasis::WorkingVsOurs);
+        assert!(p1.patch.contains("+<<<<<<<"));
+        assert!(p1.patch.contains("+    INCOMING_VAL"));
+
+        // 模拟用户在外部编辑器清理冲突标记并保存为与当前分支一致，仍能看到 Ours vs Theirs 冲突对比而不折叠为空白
+        std::fs::write(&f, "enum E {\n    CURRENT_VAL,\n}\n").unwrap();
+        let p2 = g
+            .read_conflict_diff_preview(&tmp, "GraySchemeEnum.java", 3)
+            .await
+            .unwrap();
+        assert_eq!(p2.marker_count, 0);
+        assert_eq!(p2.basis, ConflictDiffBasis::OursVsTheirs);
+        assert!(p2.patch.contains("-    CURRENT_VAL"));
+        assert!(p2.patch.contains("+    INCOMING_VAL"));
+
+        let _ = std::fs::remove_dir_all(&to_verbatim_disk_path(&tmp));
     }
 }
 

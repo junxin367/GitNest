@@ -1,8 +1,8 @@
 use crate::theme::GitNestPalette;
 use crate::ui_primitives::{AppToastTone, push_app_toast};
 use gitnest_core::{
-    DiffBlameSource, DiffBlameTargetSide, FileDiffBlameMap, FileDiffBlamePreloadRequest,
-    LineBlameInfo, LineBlameRequest, RepositoryTarget, StagingSection, extract_patch_blame_plan,
+    DiffBlameSource, DiffBlameTargetSide, FileDiffBlameMap, LineBlameInfo, LineBlameRequest,
+    RepositoryTarget, StagingSection,
 };
 use gitnest_runtime::WorkspaceRuntime;
 use gpui_kit::base::TestSupportExt as _;
@@ -12,7 +12,6 @@ use gpui_kit::component::{
         Diff, DiffDecoration, DiffEvent, DiffFile, DiffFileStatus, DiffGutterMarker,
         DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
     },
-    tooltip::Tooltip,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -86,6 +85,7 @@ fn find_line_text_for_position(
     files: &[DiffFile],
     pos: &DiffLinePosition,
     hovered_text: Option<&(DiffLinePosition, SharedString)>,
+    raw_patch: Option<&str>,
 ) -> (Option<DiffFileStatus>, SharedString) {
     let file = files.iter().find(|f| f.path() == pos.path());
     if let Some((hp, txt)) = hovered_text
@@ -99,10 +99,22 @@ fn find_line_text_for_position(
                 return (Some(f.status()), txt.clone());
             }
         }
-        if pos.side() == DiffSide::Original && f.additions() == 0 && f.deletions() == 0 {
-            for (p, txt) in f.source_lines() {
-                if p.line() == pos.line() {
-                    return (Some(f.status()), txt.clone());
+        if pos.side() == DiffSide::Original {
+            let mapped_mod = if f.additions() == 0 && f.deletions() == 0 {
+                Some(pos.line())
+            } else {
+                raw_patch.and_then(|patch| {
+                    gitnest_core::extract_patch_blame_plan(patch)
+                        .unchanged_orig_to_mod
+                        .into_iter()
+                        .find_map(|(o, m)| (o as usize == pos.line()).then_some(m as usize))
+                })
+            };
+            if let Some(mod_ln) = mapped_mod {
+                for (p, txt) in f.source_lines() {
+                    if p.side() == DiffSide::Modified && p.line() == mod_ln {
+                        return (Some(f.status()), txt.clone());
+                    }
                 }
             }
         }
@@ -123,9 +135,10 @@ pub struct DiffBlameController {
     resolved: Option<LineBlameInfo>,
     error: Option<String>,
     request_seq: u64,
-    pub(crate) hovered_line: Rc<RefCell<Option<DiffLinePosition>>>,
+    pub(crate) hovered_line: Rc<RefCell<Option<(DiffLinePosition, Point<Pixels>)>>>,
     pub(crate) hovered_text: Rc<RefCell<Option<(DiffLinePosition, SharedString)>>>,
     pub(crate) mouse_down_pt: Rc<RefCell<Option<Point<Pixels>>>>,
+    pub(crate) viewport_metrics: Rc<RefCell<(Option<f32>, f32, f32)>>,
     _task: Option<Task<()>>,
     _sub: Subscription,
 }
@@ -141,14 +154,7 @@ impl DiffBlameController {
                 && range.side() == range.end_side()
                 && range.start() == range.end()
             {
-                let pos = this
-                    .hovered_line
-                    .borrow()
-                    .clone()
-                    .filter(|hp| hp.path() == range.path())
-                    .unwrap_or_else(|| {
-                        DiffLinePosition::new(range.path().clone(), range.side(), range.start())
-                    });
+                let pos = DiffLinePosition::new(range.path().clone(), range.side(), range.start());
                 this.select_line(pos, cx);
             }
         });
@@ -167,6 +173,7 @@ impl DiffBlameController {
             hovered_line: Rc::new(RefCell::new(None)),
             hovered_text: Rc::new(RefCell::new(None)),
             mouse_down_pt: Rc::new(RefCell::new(None)),
+            viewport_metrics: Rc::new(RefCell::new((None, 0.0, 0.0))),
             _task: None,
             _sub: sub,
         }
@@ -189,62 +196,26 @@ impl DiffBlameController {
     }
 
     pub fn ensure_preloaded(&self, ctx: &BlameLiveContext, raw_patch: Option<&str>) {
-        if self.queued_preload_scope.borrow().as_deref() == Some(ctx.scope_key.as_str()) {
-            return;
-        }
+        self.runtime.warm_target_changes_blame_bg(&ctx.target);
         let Some(patch) = raw_patch.filter(|s| !s.is_empty()) else {
             return;
         };
         let Some(ref fp) = ctx.explicit_file_path else {
             return;
         };
-        *self.queued_preload_scope.borrow_mut() = Some(ctx.scope_key.clone());
-        let plan = extract_patch_blame_plan(patch);
-        if matches!(
-            ctx.source,
-            DiffBlameSource::WorkingUnstaged
-                | DiffBlameSource::WorkingStaged
-                | DiffBlameSource::WorkingUntracked
-        ) {
-            let user = self
-                .runtime
-                .peek_local_user_name(&ctx.target)
-                .unwrap_or_else(|| "你".to_string());
-            let hint = match ctx.source {
-                DiffBlameSource::WorkingStaged => "已暂存待提交的修改",
-                DiffBlameSource::WorkingUntracked => "未跟踪的新文件",
-                _ => "未提交的本地修改",
-            };
-            let info = LineBlameInfo {
-                commit_oid: "0000000000000000000000000000000000000000".to_string(),
-                short_oid: "未提交".to_string(),
-                author: user,
-                author_email: None,
-                date_text: "尚未提交".to_string(),
-                full_datetime_text: None,
-                summary: hint.to_string(),
-                is_uncommitted: true,
-            };
-            let mut init_map = FileDiffBlameMap::default();
-            for &ln in &plan.added_mod_lines {
-                init_map.modified_lines.insert(ln, info.clone());
-            }
-            if let Ok(mut g) = self.preloaded_cache.lock() {
-                *g = Some((ctx.scope_key.clone(), init_map));
-            }
+        let dedup_key = format!("{}:{}", ctx.scope_key, patch.len());
+        if self.queued_preload_scope.borrow().as_deref() == Some(dedup_key.as_str()) {
+            return;
         }
-        let req = FileDiffBlamePreloadRequest {
-            source: ctx.source.clone(),
-            file_path: fp.clone(),
-            original_path: ctx.original_path.clone(),
-            has_staged_and_unstaged: ctx.has_staged_and_unstaged,
-            plan,
-        };
-        self.runtime.spawn_preload_diff_file_blame(
-            ctx.target.clone(),
-            req,
-            ctx.scope_key.clone(),
-            Arc::clone(&self.preloaded_cache),
+        *self.queued_preload_scope.borrow_mut() = Some(dedup_key);
+        let _ = &self.preloaded_cache;
+        self.runtime.warm_patch_blame_streaming(
+            &ctx.target,
+            ctx.source.clone(),
+            fp,
+            ctx.original_path.clone(),
+            ctx.has_staged_and_unstaged,
+            patch,
         );
     }
 
@@ -254,32 +225,10 @@ impl DiffBlameController {
         };
         if self.active_scope_key.as_deref() == Some(ctx.scope_key.as_str())
             && self.active_line.as_ref() == Some(&pos)
-            && (self.loading || self.resolved.is_some())
+            && self.resolved.is_some()
         {
             return;
         }
-        let line_u32 = pos.line() as u32;
-        let preloaded_hit = self.preloaded_cache.lock().ok().and_then(|g| {
-            let (scope, map) = g.as_ref()?;
-            if scope != &ctx.scope_key {
-                return None;
-            }
-            match pos.side() {
-                DiffSide::Original => map.original_lines.get(&line_u32).cloned(),
-                DiffSide::Modified => map.modified_lines.get(&line_u32).cloned(),
-            }
-        });
-        if let Some(hit) = preloaded_hit {
-            self.request_seq = self.request_seq.wrapping_add(1);
-            self.active_scope_key = Some(ctx.scope_key);
-            self.active_line = Some(pos);
-            self.loading = false;
-            self.resolved = Some(hit);
-            self.error = None;
-            cx.notify();
-            return;
-        }
-
         let file_orig = self
             .diff_state
             .read(cx)
@@ -304,6 +253,17 @@ impl DiffBlameController {
             line_number: pos.line() as u32,
         };
 
+        if let Some(hit) = self.runtime.peek_diff_line_blame(&ctx.target, &req) {
+            self.request_seq = self.request_seq.wrapping_add(1);
+            self.active_scope_key = Some(ctx.scope_key);
+            self.active_line = Some(pos);
+            self.loading = false;
+            self.resolved = Some(hit);
+            self.error = None;
+            cx.notify();
+            return;
+        }
+
         self.request_seq = self.request_seq.wrapping_add(1);
         let seq = self.request_seq;
         self.active_scope_key = Some(ctx.scope_key.clone());
@@ -318,7 +278,23 @@ impl DiffBlameController {
         self._task = Some(cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
-                    rt.block_on(async { rt.load_diff_line_blame(&target, &req).await })
+                    rt.block_on(async {
+                        let mut rx = rt.subscribe_blame_updates();
+                        let stream_wait = async {
+                            loop {
+                                if let Some(hit) = rt.peek_diff_line_blame(&target, &req) {
+                                    return Ok(hit);
+                                }
+                                if rx.changed().await.is_err() {
+                                    return std::future::pending().await;
+                                }
+                            }
+                        };
+                        tokio::select! {
+                            r = stream_wait => r,
+                            r = rt.load_diff_line_blame(&target, &req) => r,
+                        }
+                    })
                 })
                 .await;
             let _ = this.update(cx, |ctrl, cx| {
@@ -336,31 +312,17 @@ impl DiffBlameController {
     }
 }
 
-fn compute_inline_blame_left_px(
-    mode: DiffMode,
-    digits: usize,
-    file_status: Option<DiffFileStatus>,
-    raw_line_text: &str,
-    window: &mut Window,
-    cx: &App,
-) -> (f32, f32) {
+fn compute_inline_blame_left_px(raw_line_text: &str, window: &mut Window, cx: &App) -> (f32, f32) {
     let rem = f32::from(window.rem_size());
-    let font_size_px = cx.theme().mono_font_size;
+    let font_size_px = px(rem * (f32::from(cx.theme().mono_font_size) / 16.0));
     let fs = f32::from(font_size_px);
     let row_h = fs * 1.6;
-    let gutter_w = fs * 0.7 * (digits as f32) + rem;
-    let is_single_col = matches!(
-        file_status,
-        Some(DiffFileStatus::Unchanged | DiffFileStatus::Conflicted)
-    );
-    let gutter_count = if mode == DiffMode::Split || is_single_col {
-        1.0
-    } else {
-        2.0
-    };
-    let source_start_x = 0.5 * rem + gutter_count * gutter_w + row_h + rem;
+    // `#diff-inline-blame-label` 为 `#marker-lane` 内直属绝对定位子节点，Taffy 坐标原点即 `#marker-lane` 左边缘；
+    // 代码起始位置相对 `#marker-lane` 仅跨过 `#marker-lane` 自身宽度 (`row_h`) 与 `+/-` 标记列 (`1.0 * rem`)。
+    let source_offset_x = row_h + rem;
     let expanded = expand_diff_tabs(raw_line_text);
-    let text_w = if expanded.is_empty() {
+    let trimmed_end = expanded.trim_end_matches([' ', '\t', '\r', '\n']);
+    let text_w = if trimmed_end.is_empty() {
         0.0
     } else {
         let font = Font {
@@ -371,7 +333,7 @@ fn compute_inline_blame_left_px(
             style: FontStyle::Normal,
         };
         let run = TextRun {
-            len: expanded.len(),
+            len: trimmed_end.len(),
             font,
             color: cx.theme().foreground,
             background_color: None,
@@ -382,7 +344,7 @@ fn compute_inline_blame_left_px(
             window
                 .text_system()
                 .shape_line(
-                    SharedString::from(expanded.clone()),
+                    SharedString::from(trimmed_end.to_string()),
                     font_size_px,
                     &[run],
                     None,
@@ -390,31 +352,9 @@ fn compute_inline_blame_left_px(
                 .width,
         )
     };
-    let gap = if expanded.trim().is_empty() {
-        12.0
-    } else {
-        28.0
-    };
-    (source_start_x + text_w + gap, row_h)
-}
-
-fn build_blame_tooltip_text(info: &LineBlameInfo) -> String {
-    if info.is_uncommitted {
-        return format!("{} · {}\n{}", info.author, info.date_text, info.summary);
-    }
-    let mail_part = info
-        .author_email
-        .as_deref()
-        .map(|m| format!(" <{m}>"))
-        .unwrap_or_default();
-    let time_part = info
-        .full_datetime_text
-        .as_deref()
-        .unwrap_or(info.date_text.as_str());
-    format!(
-        "[{}] {}{} · {}\n{}（点击复制）",
-        info.short_oid, info.author, mail_part, time_part, info.summary
-    )
+    // 保留约 2~3 个汉字 / 3 个等宽字符的紧凑间距（22px）；空行保留 12px 起始间距
+    let gap = if trimmed_end.is_empty() { 12.0 } else { 22.0 };
+    (source_offset_x + text_w + gap, row_h)
 }
 
 pub fn render_diff_with_inline_blame(
@@ -428,7 +368,7 @@ pub fn render_diff_with_inline_blame(
     cx: &App,
 ) -> AnyElement {
     let p = GitNestPalette::from_cx(cx);
-    let (hovered_line, hovered_text, mouse_down_pt, active_snap) = {
+    let (hovered_line, hovered_text, mouse_down_pt, viewport_metrics, active_snap) = {
         let ctrl = blame_ctrl.read(cx);
         ctrl.ensure_preloaded(&live_ctx, raw_patch);
         *ctrl.live_context.borrow_mut() = Some(live_ctx.clone());
@@ -436,6 +376,7 @@ pub fn render_diff_with_inline_blame(
             ctrl.hovered_line.clone(),
             ctrl.hovered_text.clone(),
             ctrl.mouse_down_pt.clone(),
+            ctrl.viewport_metrics.clone(),
             ctrl.active_for_scope(&live_ctx.scope_key),
         )
     };
@@ -444,7 +385,7 @@ pub fn render_diff_with_inline_blame(
         let files = ds.files();
         let digits = max_line_digits(files);
         let meta = active_snap.as_ref().map(|(pos, _, _, _)| {
-            find_line_text_for_position(files, pos, hovered_text.borrow().as_ref())
+            find_line_text_for_position(files, pos, hovered_text.borrow().as_ref(), raw_patch)
         });
         (ds.mode(), digits, meta)
     };
@@ -489,6 +430,7 @@ pub fn render_diff_with_inline_blame(
         hovered_line,
         hovered_text,
         mouse_down_pt,
+        viewport_metrics,
     )
 }
 
@@ -508,15 +450,18 @@ fn attach_blame_handlers(
         Option<String>,
     )>,
     active_meta: Option<(Option<DiffFileStatus>, SharedString)>,
-    hovered_line: Rc<RefCell<Option<DiffLinePosition>>>,
+    hovered_line: Rc<RefCell<Option<(DiffLinePosition, Point<Pixels>)>>>,
     hovered_text: Rc<RefCell<Option<(DiffLinePosition, SharedString)>>>,
     mouse_down_pt: Rc<RefCell<Option<Point<Pixels>>>>,
+    viewport_metrics: Rc<RefCell<(Option<f32>, f32, f32)>>,
 ) -> AnyElement {
     let hl_hover = hovered_line.clone();
+    let hl_scroll = hovered_line.clone();
     let ht_hover = hovered_text;
     let ctrl_click = blame_ctrl.clone();
     let ctrl_blank = blame_ctrl.clone();
     let down_ref = mouse_down_pt.clone();
+    let vm_outer = viewport_metrics.clone();
 
     let diff_el = diff
         .render_gutter_marker(move |marker, win, cx| {
@@ -529,64 +474,151 @@ fn attach_blame_handlers(
             let (f_status, ref line_txt) = active_meta
                 .clone()
                 .unwrap_or((None, SharedString::default()));
-            let (left_x, row_h) =
-                compute_inline_blame_left_px(mode, digits, f_status, line_txt.as_ref(), win, cx);
-            let (label, tip_opt, copy_opt) = if let Some(info) = resolved {
+            let (left_x, row_h) = compute_inline_blame_left_px(line_txt.as_ref(), win, cx);
+            let (label, copy_opt) = if let Some(info) = resolved {
                 let inline = info.inline_label();
                 let copy_str = if info.is_uncommitted {
                     inline.clone()
                 } else {
                     format!("{} {}", info.short_oid, inline)
                 };
-                (inline, Some(build_blame_tooltip_text(info)), Some(copy_str))
+                (inline, Some(copy_str))
             } else if loading {
-                ("读取修改人…".to_string(), None, None)
+                return div().into_any_element();
             } else if let Some(e) = err_opt {
-                (format!("无法读取修改人: {e}"), None, None)
+                (format!("无法读取修改人: {e}"), None)
             } else {
                 return div().into_any_element();
             };
 
+            let (vw_opt, _, cur_scroll_x) = *viewport_metrics.borrow();
+            let ui_font = Font {
+                family: cx.theme().font_family.clone(),
+                features: FontFeatures::default(),
+                fallbacks: None,
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            };
+            let label_w = f32::from(
+                win.text_system()
+                    .shape_line(
+                        SharedString::from(label.clone()),
+                        px(12.0),
+                        &[TextRun {
+                            len: label.len(),
+                            font: ui_font,
+                            color: p.muted,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        None,
+                    )
+                    .width,
+            );
+            let rem_f = f32::from(win.rem_size());
+            let fs_f = rem_f * (f32::from(cx.theme().mono_font_size) / 16.0);
+            let gw_f = fs_f * 0.7 * (digits as f32) + rem_f;
+            let is_single = matches!(
+                f_status,
+                Some(DiffFileStatus::Unchanged | DiffFileStatus::Conflicted)
+            );
+            let g_cnt = if mode == DiffMode::Split || is_single {
+                1.0
+            } else {
+                2.0
+            };
+            let marker_local_x = 0.5 * rem_f + g_cnt * gw_f;
+            let min_left = row_h + rem_f + 8.0;
+            let (final_left, pin_pill) = if !soft_wrap && let Some(vw) = vw_opt {
+                let col_vis_right = if mode == DiffMode::Split {
+                    vw * 0.5 - marker_local_x
+                } else {
+                    vw + cur_scroll_x - marker_local_x
+                };
+                if left_x + 110.0 > col_vis_right - 16.0 {
+                    let cap_ratio = if mode == DiffMode::Split { 0.42 } else { 0.58 };
+                    let max_pill_w = (vw * cap_ratio).max(150.0);
+                    let target_w = (label_w + 18.0).min(max_pill_w);
+                    (
+                        (col_vis_right - target_w - 18.0).max(min_left),
+                        Some(target_w),
+                    )
+                } else {
+                    (left_x, None)
+                }
+            } else {
+                (left_x, None)
+            };
+            let vm_marker = viewport_metrics.clone();
+
             div()
-                .id("diff-inline-blame-label")
-                .test_support()
-                .absolute()
-                .top_0()
-                .h(px(row_h))
-                .left(px(left_x))
-                .when(mode == DiffMode::Split || soft_wrap, |el| {
-                    el.right_2().overflow_hidden().text_ellipsis()
-                })
-                .flex()
-                .items_center()
-                .whitespace_nowrap()
-                .font_family(cx.theme().font_family.clone())
-                .text_size(px(12.0))
-                .text_color(p.muted.opacity(0.85))
-                .when(copy_opt.is_some(), |el| {
-                    el.cursor_pointer().hover(|s| s.text_color(p.text_soft))
-                })
-                .when_some(tip_opt, |el, tip| {
-                    el.tooltip(move |w, c| Tooltip::new(tip.clone()).build(w, c))
-                })
-                .when_some(copy_opt, |el, cp| {
-                    el.on_click(move |_, w, c| {
-                        c.stop_propagation();
-                        c.write_to_clipboard(ClipboardItem::new_string(cp.clone()));
-                        push_app_toast(
-                            w,
-                            c,
-                            "已复制",
-                            "已复制当前行修改人及提交信息",
-                            AppToastTone::Success,
-                        );
-                    })
-                })
-                .child(label)
+                .size_full()
+                .child(
+                    canvas(
+                        move |b, _, _| {
+                            let mut m = vm_marker.borrow_mut();
+                            m.2 = (m.1 + marker_local_x - f32::from(b.origin.x)).max(0.0);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size_0(),
+                )
+                .child(
+                    div()
+                        .id("diff-inline-blame-label")
+                        .test_support()
+                        .absolute()
+                        .top_0()
+                        .h(px(row_h))
+                        .left(px(final_left))
+                        .when_some(pin_pill, |el, pw| {
+                            el.max_w(px(pw))
+                                .px_2()
+                                .rounded(px(4.0))
+                                .bg(p.surface_2.opacity(0.95))
+                                .border_1()
+                                .border_color(p.border_soft)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                        })
+                        .flex()
+                        .items_center()
+                        .whitespace_nowrap()
+                        .font_family(cx.theme().font_family.clone())
+                        .text_size(px(12.0))
+                        .text_color(p.muted.opacity(0.88))
+                        .when_some(copy_opt, |el, cp| {
+                            el.on_click(move |_, w, c| {
+                                c.stop_propagation();
+                                c.write_to_clipboard(ClipboardItem::new_string(cp.clone()));
+                                push_app_toast(
+                                    w,
+                                    c,
+                                    "已复制",
+                                    "已复制当前行修改人及提交信息",
+                                    AppToastTone::Success,
+                                );
+                            })
+                        })
+                        .child(label),
+                )
                 .into_any_element()
         })
-        .on_line_hover(move |pos, _, _| {
-            *hl_hover.borrow_mut() = pos.cloned();
+        .on_line_hover(move |pos, win, _| {
+            let pt = win.mouse_position();
+            let mut guard = hl_hover.borrow_mut();
+            match pos {
+                Some(p) => *guard = Some((p.clone(), pt)),
+                None => {
+                    if guard
+                        .as_ref()
+                        .is_none_or(|(_, entered_pt)| *entered_pt != pt)
+                    {
+                        *guard = None;
+                    }
+                }
+            }
         })
         .on_text_hover(move |hit, _, _, _| {
             if let Some(h) = hit {
@@ -600,18 +632,39 @@ fn attach_blame_handlers(
 
     div()
         .id(wrapper_id)
+        .relative()
         .size_full()
-        .on_mouse_down(MouseButton::Left, move |ev, _, _| {
-            *down_ref.borrow_mut() = Some(ev.position);
+        .on_scroll(move |_, _, _| {
+            *hl_scroll.borrow_mut() = None;
         })
-        .on_mouse_up(MouseButton::Left, move |ev, _, cx| {
+        .capture_any_mouse_down(move |ev, _, _| {
+            if ev.button == MouseButton::Left {
+                *down_ref.borrow_mut() = Some(ev.position);
+            }
+        })
+        .capture_any_mouse_up(move |ev, _, cx| {
+            if ev.button != MouseButton::Left {
+                return;
+            }
             let is_stationary = mouse_down_pt.borrow_mut().take().is_some_and(|d| {
                 (ev.position.x - d.x).abs() <= px(3.) && (ev.position.y - d.y).abs() <= px(3.)
             });
-            if is_stationary && let Some(pos) = hovered_line.borrow().clone() {
+            if is_stationary && let Some((pos, _)) = hovered_line.borrow().clone() {
                 ctrl_blank.update(cx, |c, cx| c.select_line(pos, cx));
             }
         })
+        .child(
+            canvas(
+                move |b, _, _| {
+                    let mut m = vm_outer.borrow_mut();
+                    m.0 = Some(f32::from(b.size.width));
+                    m.1 = f32::from(b.origin.x);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
         .child(diff_el)
         .into_any_element()
 }
@@ -665,5 +718,8 @@ mod tests {
         );
         let files = DiffFile::parse(patch).expect("parse sample patch");
         assert_eq!(max_line_digits(&files), 4);
+        let orig_unchanged = DiffLinePosition::new("Demo.java", DiffSide::Original, 1004);
+        let (_, txt) = find_line_text_for_position(&files, &orig_unchanged, None, Some(patch));
+        assert_eq!(txt.as_ref(), "keep2");
     }
 }

@@ -716,6 +716,43 @@ pub struct FileDiffBlameMap {
     pub modified_lines: std::collections::HashMap<u32, LineBlameInfo>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConflictDiffBasis {
+    /// 工作区文件 vs 当前分支 (HEAD / :2: Ours)，展示未解决冲突标记或编辑器修改后的差异
+    #[default]
+    WorkingVsOurs,
+    /// 当前分支 (:2: Ours) vs 传入修改 (:3: Theirs)，用于工作区已与当前分支一致或单侧删除时的对比
+    OursVsTheirs,
+    /// 单侧完整文件快照（如双侧新增无基线或单侧保留/删除）
+    WholeFileSnapshot,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictDiffPreview {
+    pub patch: String,
+    pub marker_count: usize,
+    pub basis: ConflictDiffBasis,
+}
+
+pub fn count_conflict_markers(text: &str) -> usize {
+    text.lines()
+        .enumerate()
+        .filter(|(ix, raw)| {
+            let clean = if *ix == 0 {
+                raw.trim_start_matches('\u{feff}')
+            } else {
+                *raw
+            };
+            let trimmed = clean.trim_end_matches(['\r', '\n']);
+            trimmed
+                .strip_prefix("<<<<<<<")
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        })
+        .count()
+}
+
 fn coalesce_blame_ranges(mut raw: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     if raw.len() <= 1 {
         return raw;
@@ -749,11 +786,16 @@ pub fn extract_patch_blame_plan(raw_patch: &str) -> PatchBlamePlan {
     let mut added_mod = Vec::new();
     let mut cur_orig = 0u32;
     let mut cur_mod = 0u32;
-    let mut in_hunk = false;
+    let mut rem_orig = 0u32;
+    let mut rem_mod = 0u32;
 
     for line in raw_patch.lines() {
-        if line.starts_with("diff --git ") || line.starts_with("--- ") || line.starts_with("+++ ") {
-            in_hunk = false;
+        if line.starts_with("diff --git ") {
+            rem_orig = 0;
+            rem_mod = 0;
+            continue;
+        }
+        if rem_orig == 0 && rem_mod == 0 && (line.starts_with("--- ") || line.starts_with("+++ ")) {
             continue;
         }
         if let Some(rest) = line.strip_prefix("@@ -") {
@@ -770,22 +812,30 @@ pub fn extract_patch_blame_plan(raw_patch: &str) -> PatchBlamePlan {
                 }
                 cur_orig = o_s.max(1);
                 cur_mod = m_s.max(1);
-                in_hunk = true;
+                rem_orig = o_c;
+                rem_mod = m_c;
             }
             continue;
         }
-        if !in_hunk {
+        if rem_orig == 0 && rem_mod == 0 {
             continue;
         }
-        if line.starts_with(' ') {
+        if line.starts_with('\\') {
+            continue;
+        }
+        if line.starts_with('-') && rem_orig > 0 {
+            cur_orig += 1;
+            rem_orig -= 1;
+        } else if line.starts_with('+') && rem_mod > 0 {
+            added_mod.push(cur_mod);
+            cur_mod += 1;
+            rem_mod -= 1;
+        } else if (line.starts_with(' ') || line.is_empty()) && rem_orig > 0 && rem_mod > 0 {
             unchanged.push((cur_orig, cur_mod));
             cur_orig += 1;
             cur_mod += 1;
-        } else if line.starts_with('-') {
-            cur_orig += 1;
-        } else if line.starts_with('+') {
-            added_mod.push(cur_mod);
-            cur_mod += 1;
+            rem_orig -= 1;
+            rem_mod -= 1;
         }
     }
 
@@ -794,5 +844,35 @@ pub fn extract_patch_blame_plan(raw_patch: &str) -> PatchBlamePlan {
         mod_ranges: coalesce_blame_ranges(mod_ranges),
         unchanged_orig_to_mod: unchanged,
         added_mod_lines: added_mod,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_patch_blame_plan_tracks_empty_context_and_dash_prefix_lines() {
+        let patch = concat!(
+            "diff --git a/Demo.sql b/Demo.sql\n",
+            "--- a/Demo.sql\n",
+            "+++ b/Demo.sql\n",
+            "@@ -10,5 +10,6 @@\n",
+            " SELECT 1;\n",
+            "\n",
+            "--- old sql comment\n",
+            "+-- new sql comment\n",
+            "+++ extra header-like line\n",
+            " SELECT 2;\n",
+            " \n",
+        );
+        let plan = extract_patch_blame_plan(patch);
+        assert_eq!(plan.orig_ranges, vec![(10, 14)]);
+        assert_eq!(plan.mod_ranges, vec![(10, 15)]);
+        assert_eq!(plan.added_mod_lines, vec![12, 13]);
+        assert_eq!(
+            plan.unchanged_orig_to_mod,
+            vec![(10, 10), (11, 11), (13, 14), (14, 15)]
+        );
     }
 }

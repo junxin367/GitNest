@@ -19,11 +19,11 @@ use crate::ui_primitives::{
     selectable_text_line, start_ellipsis_path, style_rect_button,
 };
 use gitnest_core::{
-    ChangedPath, CommitFileStat, DiffDisplayPreference, DiffFileView, DiffMediaPreview,
-    GitIgnoreScope, GitNestCommand, MAX_DIFF_COMMIT_PANEL_HEIGHT, MIN_DIFF_COMMIT_PANEL_HEIGHT,
-    MediaPreviewKind, RepositoryFileBrowsingPreference, RepositoryStatusSnapshot, RepositoryTarget,
-    StagingSection, StashAction, StashEntry, apply_tapd_keyword_to_commit_message,
-    is_test_change_path,
+    ChangedPath, CommitFileStat, ConflictDiffBasis, DiffDisplayPreference, DiffFileView,
+    DiffMediaPreview, GitIgnoreScope, GitNestCommand, MAX_DIFF_COMMIT_PANEL_HEIGHT,
+    MIN_DIFF_COMMIT_PANEL_HEIGHT, MediaPreviewKind, RepositoryFileBrowsingPreference,
+    RepositoryStatusSnapshot, RepositoryTarget, StagingSection, StashAction, StashEntry,
+    apply_tapd_keyword_to_commit_message, is_test_change_path,
 };
 use gitnest_runtime::{ConflictWholeFileSide, ExternalToolLauncher};
 use gpui_kit::base::TestSupportExt as _;
@@ -2805,21 +2805,16 @@ impl GitNestApp {
             .map(|(_, _, raw)| count_patch_line_stats(raw))
             .unwrap_or((0, 0));
 
-        let conflict_progress = self.selected_change.as_ref().and_then(|sel| {
+        let conflict_header_meta = self.selected_change.as_ref().and_then(|sel| {
             if sel.section != StagingSection::Conflicted {
                 return None;
             }
-            let ds = self.diff_state.read(cx);
-            let total = ds
-                .files()
-                .iter()
-                .find(|f| f.path().as_ref() == sel.path)
-                .map_or(0, |f| f.conflicts().len());
-            let resolved_count = (0..total)
-                .filter(|ix| ds.conflict_resolution(&sel.path, *ix).is_some())
-                .count();
-            let resolved_txt = ds.resolved_text(&sel.path);
-            Some((sel.path.clone(), total, resolved_count, resolved_txt))
+            let (markers, basis) = self
+                .conflict_diff_meta
+                .as_ref()
+                .filter(|(p, _, _)| p == &sel.path)
+                .map_or((0, ConflictDiffBasis::WorkingVsOurs), |(_, m, b)| (*m, *b));
+            Some((sel.path.clone(), markers, basis))
         });
 
         let t_resolve = target.clone();
@@ -2969,48 +2964,11 @@ impl GitNestApp {
                                     )
                                 },
                             )
-                            .when_some(
-                                conflict_progress,
-                                |this, (path, total, done, resolved_txt)| {
-                                    if let Some(txt) = resolved_txt {
-                                        this.child(
-                                            style_rect_button(
-                                                Button::new("btn-save-resolved-conflict").primary(),
-                                                CONTROL_H_COMPACT,
-                                                true,
-                                                1200.0,
-                                            )
-                                            .icon(IconName::Check)
-                                            .label("写回并标记已解决")
-                                            .on_click(
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.save_resolved_conflict(
-                                                        t_resolve.clone(),
-                                                        path.clone(),
-                                                        txt.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }),
-                                            ),
-                                        )
-                                    } else {
-                                        let remain = total.saturating_sub(done);
-                                        this.child(
-                                            Tag::danger().small().child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .child(icon_merge().xsmall())
-                                                    .child(format!(
-                                                        "冲突 {done}/{total} (剩 {remain})"
-                                                    )),
-                                            ),
-                                        )
-                                    }
-                                },
-                            )
+                            .when_some(conflict_header_meta, |el, (path, markers, basis)| {
+                                el.child(self.render_conflict_header_controls(
+                                    &t_resolve, &path, markers, basis, cx,
+                                ))
+                            })
                             .child(
                                 flat_icon_button(
                                     "diff-open-standalone",
@@ -3034,6 +2992,105 @@ impl GitNestApp {
                     ),
             )
             .child(body_with_menu)
+    }
+
+    fn render_conflict_header_controls(
+        &self,
+        target: &RepositoryTarget,
+        path: &str,
+        marker_count: usize,
+        basis: ConflictDiffBasis,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = GitNestPalette::from_cx(cx);
+        let (badge_txt, is_unresolved) = if marker_count > 0 {
+            (format!("{marker_count} 处冲突标记"), true)
+        } else if basis == ConflictDiffBasis::OursVsTheirs {
+            ("无冲突标记 · 当前 vs 传入".to_string(), false)
+        } else {
+            ("冲突标记已清理".to_string(), false)
+        };
+        let (t_ours, p_ours) = (target.clone(), path.to_string());
+        let (t_theirs, p_theirs) = (target.clone(), path.to_string());
+        let (t_mark, p_mark) = (target.clone(), path.to_string());
+        let badge = if is_unresolved {
+            Tag::danger().small().child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(icon_merge().xsmall())
+                    .child(badge_txt),
+            )
+        } else {
+            Tag::new()
+                .small()
+                .bg(p.surface_2)
+                .text_color(p.text_soft)
+                .border_color(p.border_soft)
+                .child(badge_txt)
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(badge)
+            .child(
+                flat_bordered_button("btn-conflict-ours", CONTROL_H_COMPACT, true, 1200.0, cx)
+                    .label("采用当前")
+                    .tooltip("整文件采用当前分支版本 (Ours) 并标记为已解决")
+                    .on_click(cx.listener(move |this, _, win, cx| {
+                        this.resolve_conflict_whole_file_action(
+                            t_ours.clone(),
+                            p_ours.clone(),
+                            ConflictWholeFileSide::Ours,
+                            win,
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                flat_bordered_button("btn-conflict-theirs", CONTROL_H_COMPACT, true, 1200.0, cx)
+                    .label("采用传入")
+                    .tooltip("整文件采用传入分支版本 (Theirs) 并标记为已解决")
+                    .on_click(cx.listener(move |this, _, win, cx| {
+                        this.resolve_conflict_whole_file_action(
+                            t_theirs.clone(),
+                            p_theirs.clone(),
+                            ConflictWholeFileSide::Theirs,
+                            win,
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                style_rect_button(
+                    Button::new("btn-conflict-mark-resolved").primary(),
+                    CONTROL_H_COMPACT,
+                    true,
+                    1200.0,
+                )
+                .icon(IconName::Check)
+                .label("标记已解决")
+                .gn_disabled(is_unresolved)
+                .tooltip(if is_unresolved {
+                    "文件内仍存在冲突标记，请先在编辑器中清理或点击「采用当前 / 采用传入」"
+                } else {
+                    "将当前工作区文件标记为冲突已解决"
+                })
+                .on_click(cx.listener(move |this, _, win, cx| {
+                    this.execute_workflow_command_direct(
+                        t_mark.clone(),
+                        GitNestCommand::MarkConflictsResolved {
+                            target: t_mark.clone(),
+                            paths: vec![p_mark.clone()],
+                        },
+                        win,
+                        cx,
+                    );
+                })),
+            )
+            .into_any_element()
     }
 
     fn render_diff_body_element(
@@ -3113,7 +3170,7 @@ impl GitNestApp {
             )
             .into_any_element();
         };
-        if let Some((is_conflict, _, raw)) = &self.last_diff_patch {
+        if let Some((is_conflict, patch_owner, raw)) = &self.last_diff_patch {
             if !*is_conflict && (raw.contains("Binary files ") || raw.contains("GIT binary patch"))
             {
                 return empty_state_block(
@@ -3190,7 +3247,7 @@ impl GitNestApp {
                             has_staged_and_unstaged: both_sides,
                             scope_key: format!("work:{}:{:?}:{}", target.key(), sel.section, sel.path),
                         };
-                        let patch_opt = (!*is_conflict).then_some(raw.as_str());
+                        let patch_opt = (!*is_conflict && patch_owner == &sel.path).then_some(raw.as_str());
                         render_diff_with_inline_blame(
                             "changes-main-diff-blame-wrap",
                             Diff::new(&self.diff_state)
@@ -3684,6 +3741,7 @@ impl GitNestApp {
             let had_prev = self.selected_change.take().is_some();
             self.selected_media_preview = None;
             self.last_diff_patch = None;
+            self.conflict_diff_meta = None;
             self.diff_load_error = None;
             self.diff_change_removed = false;
             if had_prev {
@@ -3775,29 +3833,31 @@ impl GitNestApp {
                         if section != StagingSection::Conflicted
                             && let Some(media) = rt.inspect_media_preview(&target, &path).await
                         {
-                            return Ok((Some(media), false, String::new()));
+                            return Ok((Some(media), None, String::new()));
                         }
                         if section == StagingSection::Conflicted {
-                            let src = rt.load_conflict_source(&target, &path).await?;
-                            Ok((None, true, src))
+                            let prev = rt
+                                .load_conflict_diff_preview(&target, &path, ctx_lines)
+                                .await?;
+                            Ok((None, Some((prev.marker_count, prev.basis)), prev.patch))
                         } else {
                             let staged = section == StagingSection::Staged;
                             let untracked = section == StagingSection::Untracked;
                             let patch = rt
                                 .load_diff_patch(&target, Some(&path), staged, untracked, ctx_lines)
                                 .await?;
-                            Ok::<_, gitnest_core::GitNestError>((None, false, patch))
+                            Ok::<_, gitnest_core::GitNestError>((None, None, patch))
                         }
                     })?;
-                    let (media_opt, is_conflict, raw) = loaded;
+                    let (media_opt, c_meta, raw) = loaded;
                     let (parsed_files, trunc_meta) = if media_opt.is_none() {
-                        parse_guarded_diff_files(&path, is_conflict, &raw, force_full)
+                        parse_guarded_diff_files(&path, false, &raw, force_full)
                     } else {
                         (Vec::new(), None)
                     };
                     Ok::<_, gitnest_core::GitNestError>((
                         media_opt,
-                        is_conflict,
+                        c_meta,
                         raw,
                         parsed_files,
                         trunc_meta,
@@ -3818,26 +3878,26 @@ impl GitNestApp {
                     Ok((Some(media), _, _, _, _)) => {
                         app.selected_media_preview = Some(media);
                         app.last_diff_patch = None;
+                        app.conflict_diff_meta = None;
                         app.diff_truncated_meta = None;
                         app.diff_load_error = None;
                         app.diff_state
                             .update(cx, |d, cx| d.set_files(Vec::<DiffFile>::new(), cx));
                     }
-                    Ok((None, is_conflict, raw, files, trunc_meta)) => {
+                    Ok((None, c_meta, raw, files, trunc_meta)) => {
                         app.selected_media_preview = None;
                         app.diff_load_error = None;
+                        app.conflict_diff_meta = c_meta.map(|(m, b)| (expected_path.clone(), m, b));
                         let unchanged =
                             app.last_diff_patch
                                 .as_ref()
                                 .is_some_and(|(old_c, old_p, old_raw)| {
-                                    *old_c == is_conflict
-                                        && old_p == &expected_path
-                                        && old_raw == &raw
+                                    !*old_c && old_p == &expected_path && old_raw == &raw
                                 })
                                 && app.diff_truncated_meta == trunc_meta;
                         if !unchanged {
                             app.diff_truncated_meta = trunc_meta;
-                            app.last_diff_patch = Some((is_conflict, expected_path.clone(), raw));
+                            app.last_diff_patch = Some((false, expected_path.clone(), raw));
                             let files_standalone = files.clone();
                             app.diff_state.update(cx, |d, cx| {
                                 let anchor = d
@@ -4108,29 +4168,31 @@ impl GitNestApp {
                         if section != StagingSection::Conflicted
                             && let Some(media) = rt.inspect_media_preview(&target, &path).await
                         {
-                            return Ok((Some(media), false, String::new()));
+                            return Ok((Some(media), None, String::new()));
                         }
                         if section == StagingSection::Conflicted {
-                            let src = rt.load_conflict_source(&target, &path).await?;
-                            Ok((None, true, src))
+                            let prev = rt
+                                .load_conflict_diff_preview(&target, &path, ctx_lines)
+                                .await?;
+                            Ok((None, Some((prev.marker_count, prev.basis)), prev.patch))
                         } else {
                             let staged = section == StagingSection::Staged;
                             let untracked = section == StagingSection::Untracked;
                             let patch = rt
                                 .load_diff_patch(&target, Some(&path), staged, untracked, ctx_lines)
                                 .await?;
-                            Ok::<_, gitnest_core::GitNestError>((None, false, patch))
+                            Ok::<_, gitnest_core::GitNestError>((None, None, patch))
                         }
                     })?;
-                    let (media_opt, is_conflict, raw) = loaded;
+                    let (media_opt, c_meta, raw) = loaded;
                     let (parsed_files, trunc_meta) = if media_opt.is_none() {
-                        parse_guarded_diff_files(&path, is_conflict, &raw, force_full)
+                        parse_guarded_diff_files(&path, false, &raw, force_full)
                     } else {
                         (Vec::new(), None)
                     };
                     Ok::<_, gitnest_core::GitNestError>((
                         media_opt,
-                        is_conflict,
+                        c_meta,
                         raw,
                         parsed_files,
                         trunc_meta,
@@ -4151,16 +4213,18 @@ impl GitNestApp {
                     Ok((Some(media), _, _, _, _)) => {
                         app.selected_media_preview = Some(media);
                         app.last_diff_patch = None;
+                        app.conflict_diff_meta = None;
                         app.diff_truncated_meta = None;
                         app.diff_load_error = None;
                         app.diff_state
                             .update(cx, |d, cx| d.set_files(Vec::<DiffFile>::new(), cx));
                     }
-                    Ok((None, is_conflict, raw, files, trunc_meta)) => {
+                    Ok((None, c_meta, raw, files, trunc_meta)) => {
                         app.selected_media_preview = None;
                         app.diff_load_error = None;
                         app.diff_truncated_meta = trunc_meta;
-                        app.last_diff_patch = Some((is_conflict, expected_path.clone(), raw));
+                        app.conflict_diff_meta = c_meta.map(|(m, b)| (expected_path.clone(), m, b));
+                        app.last_diff_patch = Some((false, expected_path.clone(), raw));
                         let files_standalone = files.clone();
                         app.diff_state.update(cx, |d, cx| {
                             d.set_context_lines(Some(ctx_lines), cx);
@@ -4243,44 +4307,6 @@ impl GitNestApp {
                     }
                 }
                 cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn save_resolved_conflict(
-        &mut self,
-        target: RepositoryTarget,
-        path: String,
-        resolved_content: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rt = Arc::clone(&self.runtime);
-        let t_refresh = target.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_spawn(async move {
-                    rt.block_on(async {
-                        rt.resolve_conflict_file(&target, &path, &resolved_content)
-                            .await
-                    })
-                })
-                .await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                app.sync_from_runtime(cx);
-                app.auto_select_first_change(&t_refresh, window, cx);
-                match res {
-                    Ok(()) => {
-                        window.push_notification(
-                            (NotificationType::Success, "已写回冲突解决结果并暂存文件"),
-                            cx,
-                        );
-                    }
-                    Err(e) => {
-                        window.push_notification((NotificationType::Error, e.to_string()), cx);
-                    }
-                }
             });
         })
         .detach();

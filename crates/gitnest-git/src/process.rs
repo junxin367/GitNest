@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
@@ -221,6 +221,75 @@ impl GitProcessRunner {
         cmd.stdin(Stdio::piped());
         self.spawn_and_collect_inner(cmd, Some(stdin_bytes), cancel, READONLY_GIT_TIMEOUT)
             .await
+    }
+
+    /// 流式逐行读取只读 Git 命令输出（用于 `git blame --incremental` 发现即推送，无需等待全历史扫描结束）
+    pub async fn run_readonly_streaming_lines<S, F>(
+        &self,
+        cwd: &Path,
+        args: &[S],
+        stdin_bytes: Option<&[u8]>,
+        mut on_line: F,
+    ) -> Result<()>
+    where
+        S: AsRef<OsStr>,
+        F: FnMut(&[u8]),
+    {
+        let mut cmd = self.build_readonly_command(cwd, args);
+        if stdin_bytes.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        let mut child = cmd.spawn().map_err(|err| GitNestError::Git {
+            code: "GIT_SPAWN_FAILED".to_string(),
+            message: format!("无法启动 Git 进程: {err}"),
+            stderr: None,
+        })?;
+        let job_guard = JobTreeGuard::attach(&child);
+        let stdin_pipe = child.stdin.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let work = async {
+            let write_fut = async move {
+                if let (Some(mut p), Some(b)) = (stdin_pipe, stdin_bytes) {
+                    let _ = p.write_all(b).await;
+                    let _ = p.shutdown().await;
+                }
+            };
+            let read_out = async {
+                if let Some(out) = stdout_pipe {
+                    let mut reader = BufReader::new(out);
+                    let mut buf = Vec::with_capacity(256);
+                    while reader.read_until(b'\n', &mut buf).await.unwrap_or(0) > 0 {
+                        on_line(&buf);
+                        buf.clear();
+                    }
+                }
+            };
+            let read_err = async {
+                if let Some(mut err) = stderr_pipe {
+                    let mut sink = Vec::new();
+                    let _ = err.read_to_end(&mut sink).await;
+                }
+            };
+            let (_, _, _, status) = tokio::join!(write_fut, read_out, read_err, child.wait());
+            status.map_err(GitNestError::from)
+        };
+        match tokio::time::timeout(READONLY_GIT_TIMEOUT, work).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => {
+                job_guard.terminate_tree();
+                Err(e)
+            }
+            Err(_) => {
+                job_guard.terminate_tree();
+                Err(GitNestError::Git {
+                    code: "GIT_TIMEOUT".to_string(),
+                    message: "Git 流式命令执行超时".to_string(),
+                    stderr: None,
+                })
+            }
+        }
     }
 
     pub(crate) fn build_readonly_command<S: AsRef<OsStr>>(
